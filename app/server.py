@@ -22,6 +22,7 @@ import threading
 import re
 import hmac
 import hashlib
+from html import escape as html_escape
 import ipaddress
 import struct
 import urllib.parse
@@ -123,6 +124,7 @@ DB_PATH = DEFAULT_DATA_DIR / "au1password.db"
 active_sessions = {}
 temp_2fa_sessions = {}
 temp_2fa_setups = {}
+oauth_states = {}
 
 def verify_totp(secret: str, code: str, window: int = 1) -> bool:
     """Verify standard RFC 6238 TOTP 6-digit code with +/- window steps."""
@@ -403,6 +405,9 @@ def prune_expired_sessions():
         expired_setups = [k for k, v in temp_2fa_setups.items() if v.get("expires_at", 0) < now]
         for k in expired_setups:
             temp_2fa_setups.pop(k, None)
+        expired_oauth = [k for k, v in oauth_states.items() if v.get("expires_at", 0) < now]
+        for k in expired_oauth:
+            oauth_states.pop(k, None)
         expired_sess = [k for k, v in active_sessions.items() if now - v.get("token_created_at", now) > 86400]
         for k in expired_sess:
             active_sessions.pop(k, None)
@@ -1633,7 +1638,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             raise self._BadRequestError("Invalid JSON request body")
 
         if not isinstance(parsed, dict):
-            raise self._BadRequestError("JSON request body must be an object")
+            raise self._BadRequestError("Request body must be a JSON object")
 
         self._cached_json_body = parsed
         return parsed
@@ -1670,6 +1675,116 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             except Exception as de:
                 print(f"[Au1Password] Decryption notice after pull: {de}")
         return unlocked_updated, items_count
+
+    def _authenticate_user_login(self, username: str, password: str, raw_totp_code, origin, include_session_token_field: bool = True):
+        if raw_totp_code is not None and not isinstance(raw_totp_code, str):
+            self._send_json({"error": "totp_code must be a string"}, 400, origin)
+            return
+        totp_code = (raw_totp_code or "").strip()
+
+        rl_key = f"user:{username.lower()}"
+        lock_rem = check_rate_limit(rl_key)
+        if lock_rem > 0:
+            self._send_json({
+                "error": f"Too many failed login attempts for this account. Retry in {lock_rem}s."
+            }, 429, origin)
+            return
+
+        prune_expired_sessions()
+        init_db()
+        with get_db() as conn:
+            cursor = conn.execute("SELECT username, salt, envelope, totp_secret, totp_enabled FROM users WHERE username = ?", (username,))
+            row = cursor.fetchone()
+
+        if not row:
+            record_failed_attempt(rl_key)
+            self._send_json({"error": "Invalid username or password"}, 401, origin)
+            return
+
+        username_db, salt_db, envelope_str, totp_secret, totp_enabled = row
+        try:
+            envelope = json.loads(envelope_str)
+            decrypted, key, salt = decrypt_vault(envelope, password)
+        except Exception:
+            record_failed_attempt(rl_key)
+            self._send_json({"error": "Invalid username or password"}, 401, origin)
+            return
+
+        if totp_enabled and totp_secret:
+            tfa_rl_key = f"2fa:{username_db.lower()}"
+            if not totp_code:
+                temp_token = secrets.token_hex(32)
+                with state_lock:
+                    temp_2fa_sessions[temp_token] = {
+                        "username": username_db,
+                        "derived_key": key,
+                        "salt": salt,
+                        "vault": decrypted,
+                        "totp_secret": totp_secret,
+                        "failed_attempts": 0,
+                        "expires_at": time.time() + 300
+                    }
+                self._send_json({
+                    "success": True,
+                    "requires_2fa": True,
+                    "temp_token": temp_token,
+                    "username": username_db,
+                    "message": "Two-factor authentication code required"
+                }, 200, origin)
+                return
+
+            tfa_err_payload = None
+            tfa_err_status = 401
+            with state_lock:
+                tfa_lock_rem = check_rate_limit(tfa_rl_key)
+                if tfa_lock_rem > 0:
+                    tfa_err_payload = {
+                        "error": f"Too many failed 2FA attempts. Rate limited for security. Retry in {tfa_lock_rem}s."
+                    }
+                    tfa_err_status = 429
+                elif not verify_totp(totp_secret, totp_code):
+                    record_failed_attempt(tfa_rl_key)
+                    tfa_lock_rem = check_rate_limit(tfa_rl_key)
+                    if tfa_lock_rem > 0:
+                        tfa_err_payload = {
+                            "error": f"Too many failed 2FA attempts. Rate limited for security. Retry in {tfa_lock_rem}s."
+                        }
+                        tfa_err_status = 429
+                    else:
+                        tfa_err_payload = {"error": "Invalid 2FA Authenticator code"}
+                        tfa_err_status = 401
+                else:
+                    reset_rate_limit(tfa_rl_key)
+
+            if tfa_err_payload is not None:
+                self._send_json(tfa_err_payload, tfa_err_status, origin)
+                return
+
+        session_token = secrets.token_hex(32)
+        sess = {
+            "username": username_db,
+            "unlocked": True,
+            "derived_key": key,
+            "salt": salt,
+            "vault": decrypted,
+            "session_token": session_token,
+            "token_created_at": time.time(),
+            "master_password": None
+        }
+        with state_lock:
+            reset_rate_limit(rl_key)
+            active_sessions[session_token] = sess
+
+        resp_payload = {
+            "success": True,
+            "token": session_token,
+            "username": username_db,
+            "items": decrypted.get("items", []),
+            "folders": decrypted.get("folders", [])
+        }
+        if include_session_token_field:
+            resp_payload["session_token"] = session_token
+        self._send_json(resp_payload, 200, origin)
 
     def _send_json(self, data, status=200, origin=None):
         self.send_response(status)
@@ -2102,15 +2217,34 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         if url.path == "/oauth/callback":
             code = params.get("code", [None])[0]
             error = params.get("error", [None])[0]
+            state = params.get("state", [None])[0]
             if error:
                 self.send_response(400)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self._apply_security_headers(origin)
                 self.end_headers()
-                self.wfile.write(f"<h2>Google OAuth Error: {error}</h2>".encode("utf-8"))
+                safe_err = html_escape(str(error), quote=True)
+                self.wfile.write(f"<h2>Google OAuth Error: {safe_err}</h2>".encode("utf-8"))
+                return
+
+            now = time.time()
+            with state_lock:
+                expired_oauth = [k for k, v in oauth_states.items() if v.get("expires_at", 0) < now]
+                for k in expired_oauth:
+                    oauth_states.pop(k, None)
+                st_rec = oauth_states.pop(state, None) if state else None
+            if not st_rec or st_rec.get("expires_at", 0) < now:
+                self.send_response(400)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self._apply_security_headers(origin)
+                self.end_headers()
+                self.wfile.write(b"<h2>Invalid or expired OAuth state parameter</h2>")
                 return
 
             if not code:
                 self.send_response(400)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self._apply_security_headers(origin)
                 self.end_headers()
                 self.wfile.write(b"Missing authorization code")
                 return
@@ -2149,8 +2283,10 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
 
+                safe_email = html_escape(str(email), quote=True) if email else "Authorized User"
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self._apply_security_headers(origin)
                 self.end_headers()
                 html = f"""
                 <!DOCTYPE html>
@@ -2167,7 +2303,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 <body>
                   <div class="card">
                     <h2>Google Drive Connected!</h2>
-                    <p>Connected account: <strong>{email or 'Authorized User'}</strong></p>
+                    <p>Connected account: <strong>{safe_email}</strong></p>
                     <p>You can close this tab now and return to Au1Password.</p>
                     <script>
                       setTimeout(() => {{ window.close(); }}, 2500);
@@ -2180,8 +2316,10 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 self.send_response(500)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self._apply_security_headers(origin)
                 self.end_headers()
-                self.wfile.write(f"<h2>OAuth Exchange Failed</h2><p>{str(e)}</p>".encode("utf-8"))
+                safe_exc = html_escape(str(e), quote=True)
+                self.wfile.write(f"<h2>OAuth Exchange Failed</h2><p>{safe_exc}</p>".encode("utf-8"))
             return
 
         elif url.path == "/api/config":
@@ -2532,16 +2670,23 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
     def _handle_post(self, url, body, origin):
         if url.path == "/api/send/create":
             ciphertext = body.get("ciphertext")
-            try:
-                expires_secs = int(body.get("expires_secs", 86400))
-                max_views = int(body.get("max_views", 1))
-            except (ValueError, TypeError):
-                self._send_json({"error": "Invalid expires_secs or max_views"}, 400, origin)
+            raw_expires = body.get("expires_secs", 86400)
+            raw_max_views = body.get("max_views", 1)
+            if isinstance(raw_expires, bool) or not isinstance(raw_expires, int):
+                self._send_json({"error": "expires_secs must be an integer"}, 400, origin)
                 return
-            if expires_secs < 1 or max_views < 1:
-                self._send_json({"error": "expires_secs and max_views must be positive integers"}, 400, origin)
+            if isinstance(raw_max_views, bool) or not isinstance(raw_max_views, int):
+                self._send_json({"error": "max_views must be an integer"}, 400, origin)
                 return
-            if not ciphertext:
+            if not (60 <= raw_expires <= 604800):
+                self._send_json({"error": "expires_secs must be between 60 and 604800"}, 400, origin)
+                return
+            if not (1 <= raw_max_views <= 100):
+                self._send_json({"error": "max_views must be between 1 and 100"}, 400, origin)
+                return
+            expires_secs = raw_expires
+            max_views = raw_max_views
+            if not isinstance(ciphertext, str) or not ciphertext:
                 self._send_json({"error": "Missing ciphertext"}, 400, origin)
                 return
             if len(ciphertext) > 10 * 1024 * 1024:  # 10 MB max for ephemeral encrypted secrets and files
@@ -2550,21 +2695,24 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
 
             # Prune expired entries to prevent memory exhaustion DoS
             now = time.time()
+            send_id = None
             with state_lock:
                 expired_keys = [k for k, v in ephemeral_sends.items() if v.get("expires_at", 0) < now or v.get("views_left", 0) <= 0]
                 for k in expired_keys:
                     ephemeral_sends.pop(k, None)
                 if len(ephemeral_sends) >= 100:
-                    self._send_json({"error": "Ephemeral send capacity reached. Please try again later."}, 503, origin)
-                    return
-
-                send_id = secrets.token_urlsafe(16)
-                ephemeral_sends[send_id] = {
-                    "ciphertext": ciphertext,
-                    "expires_at": now + expires_secs,
-                    "views_left": max_views,
-                    "created_at": now
-                }
+                    send_id = None
+                else:
+                    send_id = secrets.token_urlsafe(16)
+                    ephemeral_sends[send_id] = {
+                        "ciphertext": ciphertext,
+                        "expires_at": now + expires_secs,
+                        "views_left": max_views,
+                        "created_at": now
+                    }
+            if send_id is None:
+                self._send_json({"error": "Ephemeral send capacity reached. Please try again later."}, 503, origin)
+                return
             save_ephemeral_send(send_id, ciphertext, now + expires_secs, max_views, now)
             self._send_json({"success": True, "send_id": send_id}, 200, origin)
             return
@@ -2654,6 +2802,14 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "Google Client ID is not configured. Please paste it in Settings first."}, 400, origin)
                 return
 
+            oauth_state = secrets.token_urlsafe(24)
+            now = time.time()
+            with state_lock:
+                expired_oauth = [k for k, v in oauth_states.items() if v.get("expires_at", 0) < now]
+                for k in expired_oauth:
+                    oauth_states.pop(k, None)
+                oauth_states[oauth_state] = {"expires_at": now + 600}
+
             redirect_uri = "http://127.0.0.1:8765/oauth/callback"
             scope = "https://www.googleapis.com/auth/drive.appdata https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email"
             auth_url = (
@@ -2663,11 +2819,12 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 f"response_type=code&"
                 f"scope={urllib.parse.quote(scope)}&"
                 f"access_type=offline&"
-                f"prompt=consent"
+                f"prompt=consent&"
+                f"state={urllib.parse.quote(oauth_state)}"
             )
             # Directly launch system browser on Linux
             launched = open_system_browser(auth_url)
-            self._send_json({"auth_url": auth_url, "launched": launched}, 200, origin)
+            self._send_json({"auth_url": auth_url, "launched": launched, "state": oauth_state}, 200, origin)
 
         elif url.path == "/api/gdrive/disconnect":
             if not self._validate_session_token():
@@ -3004,8 +3161,13 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             }, 200, origin)
 
         elif url.path in ("/api/auth/register", "/api/auth/signup"):
-            username = body.get("username", "").strip()
-            password = body.get("password", "")
+            raw_username = body.get("username", "")
+            raw_password = body.get("password", "")
+            if not isinstance(raw_username, str) or not isinstance(raw_password, str):
+                self._send_json({"error": "Username and password must be strings"}, 400, origin)
+                return
+            username = raw_username.strip()
+            password = raw_password
             if not username or len(username) < 3 or len(username) > 32:
                 self._send_json({"error": "Username must be between 3 and 32 characters"}, 400, origin)
                 return
@@ -3068,166 +3230,91 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             }, 200, origin)
 
         elif url.path in ("/api/auth/login", "/api/auth/signin"):
-            username = body.get("username", "").strip()
-            password = body.get("password", "")
-            totp_code = str(body.get("totp_code", "")).strip()
+            raw_username = body.get("username", "")
+            raw_password = body.get("password", "")
+            if not isinstance(raw_username, str) or not isinstance(raw_password, str):
+                self._send_json({"error": "Username and password must be strings"}, 400, origin)
+                return
+            username = raw_username.strip()
+            password = raw_password
             if not username or not password:
                 self._send_json({"error": "Username and password are required"}, 400, origin)
                 return
-
-            rl_key = f"user:{username.lower()}"
-            lock_rem = check_rate_limit(rl_key)
-            if lock_rem > 0:
-                self._send_json({
-                    "error": f"Too many failed login attempts for this account. Retry in {lock_rem}s."
-                }, 429, origin)
-                return
-
-            prune_expired_sessions()
-            init_db()
-            with get_db() as conn:
-                cursor = conn.execute("SELECT username, salt, envelope, totp_secret, totp_enabled FROM users WHERE username = ?", (username,))
-                row = cursor.fetchone()
-
-            if not row:
-                record_failed_attempt(rl_key)
-                self._send_json({"error": "Invalid username or password"}, 401, origin)
-                return
-
-            username_db, salt_db, envelope_str, totp_secret, totp_enabled = row
-            try:
-                envelope = json.loads(envelope_str)
-                decrypted, key, salt = decrypt_vault(envelope, password)
-            except Exception:
-                record_failed_attempt(rl_key)
-                self._send_json({"error": "Invalid username or password"}, 401, origin)
-                return
-
-            # Check 2FA requirement
-            if totp_enabled and totp_secret:
-                if not totp_code:
-                    temp_token = secrets.token_hex(32)
-                    with state_lock:
-                        temp_2fa_sessions[temp_token] = {
-                            "username": username_db,
-                            "derived_key": key,
-                            "salt": salt,
-                            "vault": decrypted,
-                            "totp_secret": totp_secret,
-                            "failed_attempts": 0,
-                            "expires_at": time.time() + 300
-                        }
-                    reset_rate_limit(rl_key)
-                    self._send_json({
-                        "success": True,
-                        "requires_2fa": True,
-                        "temp_token": temp_token,
-                        "username": username_db,
-                        "message": "Two-factor authentication code required"
-                    }, 200, origin)
-                    return
-
-                if not verify_totp(totp_secret, totp_code):
-                    record_failed_attempt(rl_key)
-                    self._send_json({"error": "Invalid 2FA Authenticator code"}, 401, origin)
-                    return
-
-            reset_rate_limit(rl_key)
-            session_token = secrets.token_hex(32)
-            sess = {
-                "username": username_db,
-                "unlocked": True,
-                "derived_key": key,
-                "salt": salt,
-                "vault": decrypted,
-                "session_token": session_token,
-                "token_created_at": time.time(),
-                "master_password": None
-            }
-            with state_lock:
-                active_sessions[session_token] = sess
-
-            self._send_json({
-                "success": True,
-                "token": session_token,
-                "session_token": session_token,
-                "username": username_db,
-                "items": decrypted.get("items", []),
-                "folders": decrypted.get("folders", [])
-            }, 200, origin)
+            self._authenticate_user_login(username, password, body.get("totp_code"), origin, include_session_token_field=True)
 
         elif url.path == "/api/auth/2fa/verify":
-            temp_token = body.get("temp_token", "").strip()
-            totp_code = str(body.get("totp_code", "")).strip()
+            raw_temp_token = body.get("temp_token")
+            raw_totp_code = body.get("totp_code")
+            if not isinstance(raw_temp_token, str) or not isinstance(raw_totp_code, str):
+                self._send_json({"error": "temp_token and totp_code must be strings"}, 400, origin)
+                return
+            temp_token = raw_temp_token.strip()
+            totp_code = raw_totp_code.strip()
             if not temp_token or not totp_code:
                 self._send_json({"error": "temp_token and totp_code are required"}, 400, origin)
                 return
 
             now = time.time()
+            response_payload = None
+            response_status = 200
             with state_lock:
                 sess_2fa = temp_2fa_sessions.get(temp_token)
                 if not sess_2fa or sess_2fa.get("expires_at", 0) < now:
                     temp_2fa_sessions.pop(temp_token, None)
-                    self._send_json({"error": "2FA session expired. Please sign in again."}, 401, origin)
-                    return
-                username_2fa = sess_2fa["username"]
-                totp_secret_2fa = sess_2fa["totp_secret"]
-
-            rl_key = f"2fa:{username_2fa.lower()}"
-            lock_rem = check_rate_limit(rl_key)
-            if lock_rem > 0:
-                self._send_json({
-                    "error": f"Too many failed 2FA attempts. Rate limited for security. Retry in {lock_rem}s."
-                }, 429, origin)
-                return
-
-            if not verify_totp(totp_secret_2fa, totp_code):
-                invalidated = False
-                with state_lock:
-                    cur_2fa = temp_2fa_sessions.get(temp_token)
-                    if cur_2fa:
-                        cur_2fa["failed_attempts"] = cur_2fa.get("failed_attempts", 0) + 1
-                        if cur_2fa["failed_attempts"] >= 5:
+                    response_payload = {"error": "2FA session expired. Please sign in again."}
+                    response_status = 401
+                else:
+                    username_2fa = sess_2fa["username"]
+                    totp_secret_2fa = sess_2fa["totp_secret"]
+                    rl_key = f"2fa:{username_2fa.lower()}"
+                    lock_rem = check_rate_limit(rl_key)
+                    if lock_rem > 0:
+                        response_payload = {
+                            "error": f"Too many failed 2FA attempts. Rate limited for security. Retry in {lock_rem}s."
+                        }
+                        response_status = 429
+                    elif not verify_totp(totp_secret_2fa, totp_code):
+                        sess_2fa["failed_attempts"] = sess_2fa.get("failed_attempts", 0) + 1
+                        invalidated = False
+                        if sess_2fa["failed_attempts"] >= 5:
                             temp_2fa_sessions.pop(temp_token, None)
                             invalidated = True
-                record_failed_attempt(rl_key)
-                lock_rem = check_rate_limit(rl_key)
-                if invalidated or lock_rem > 0:
-                    self._send_json({
-                        "error": f"Too many failed 2FA attempts. Please sign in again."
-                    }, 429, origin)
-                    return
-                self._send_json({"error": "Invalid 2FA Authenticator code"}, 401, origin)
-                return
+                        record_failed_attempt(rl_key)
+                        lock_rem = check_rate_limit(rl_key)
+                        if invalidated or lock_rem > 0:
+                            response_payload = {
+                                "error": "Too many failed 2FA attempts. Please sign in again."
+                            }
+                            response_status = 429
+                        else:
+                            response_payload = {"error": "Invalid 2FA Authenticator code"}
+                            response_status = 401
+                    else:
+                        promoted = temp_2fa_sessions.pop(temp_token, None)
+                        session_token = secrets.token_hex(32)
+                        sess = {
+                            "username": promoted["username"],
+                            "unlocked": True,
+                            "derived_key": promoted["derived_key"],
+                            "salt": promoted["salt"],
+                            "vault": promoted["vault"],
+                            "session_token": session_token,
+                            "token_created_at": time.time(),
+                            "master_password": None
+                        }
+                        active_sessions[session_token] = sess
+                        reset_rate_limit(rl_key)
+                        response_payload = {
+                            "success": True,
+                            "token": session_token,
+                            "session_token": session_token,
+                            "username": promoted["username"],
+                            "items": promoted["vault"].get("items", []),
+                            "folders": promoted["vault"].get("folders", [])
+                        }
+                        response_status = 200
 
-            # Verification success - promote to active session atomically
-            session_token = secrets.token_hex(32)
-            with state_lock:
-                promoted = temp_2fa_sessions.pop(temp_token, None)
-                if not promoted or promoted.get("expires_at", 0) < time.time():
-                    self._send_json({"error": "2FA session expired. Please sign in again."}, 401, origin)
-                    return
-                sess = {
-                    "username": promoted["username"],
-                    "unlocked": True,
-                    "derived_key": promoted["derived_key"],
-                    "salt": promoted["salt"],
-                    "vault": promoted["vault"],
-                    "session_token": session_token,
-                    "token_created_at": time.time(),
-                    "master_password": None
-                }
-                active_sessions[session_token] = sess
-            reset_rate_limit(rl_key)
-
-            self._send_json({
-                "success": True,
-                "token": session_token,
-                "session_token": session_token,
-                "username": promoted["username"],
-                "items": promoted["vault"].get("items", []),
-                "folders": promoted["vault"].get("folders", [])
-            }, 200, origin)
+            self._send_json(response_payload, response_status, origin)
 
         elif url.path == "/api/auth/2fa/setup":
             if not self._validate_session_token():
@@ -3241,10 +3328,11 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
 
             # Generate standard Base32 secret (20 bytes = 32 base32 characters)
             secret = base64.b32encode(secrets.token_bytes(20)).decode("utf-8").replace("=", "")
-            temp_2fa_setups[username] = {
-                "secret": secret,
-                "expires_at": time.time() + 600
-            }
+            with state_lock:
+                temp_2fa_setups[username] = {
+                    "secret": secret,
+                    "expires_at": time.time() + 600
+                }
             otpauth_url = f"otpauth://totp/Au1Password:{urllib.parse.quote(username)}?secret={secret}&issuer=Au1Password&algorithm=SHA1&digits=6&period=30"
             self._send_json({
                 "success": True,
@@ -3262,7 +3350,11 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             if not sess.get("unlocked") or not username:
                 self._send_json({"error": "No user session"}, 401, origin)
                 return
-            code = str(body.get("code", "")).strip()
+            raw_code = body.get("code")
+            if not isinstance(raw_code, str):
+                self._send_json({"error": "2FA code must be a string"}, 400, origin)
+                return
+            code = raw_code.strip()
 
             with state_lock:
                 setup = temp_2fa_setups.get(username)
@@ -3301,7 +3393,14 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             if not sess.get("unlocked") or not username:
                 self._send_json({"error": "No user session"}, 401, origin)
                 return
-            code = str(body.get("code", "")).strip() if body.get("code") is not None else ""
+            raw_code = body.get("code")
+            if raw_code is None:
+                self._send_json({"error": "Current 2FA code is required"}, 400, origin)
+                return
+            if not isinstance(raw_code, str):
+                self._send_json({"error": "Current 2FA code must be a string"}, 400, origin)
+                return
+            code = raw_code.strip()
             if not code:
                 self._send_json({"error": "Current 2FA code is required"}, 400, origin)
                 return
@@ -3316,8 +3415,32 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 return
 
             secret = row[0]
-            if not verify_totp(secret, code):
-                self._send_json({"error": "Invalid 2FA code"}, 401, origin)
+            tfa_rl_key = f"2fa:{username.lower()}"
+            verify_err_payload = None
+            verify_err_status = 401
+            with state_lock:
+                lock_rem = check_rate_limit(tfa_rl_key)
+                if lock_rem > 0:
+                    verify_err_payload = {
+                        "error": f"Too many failed 2FA attempts. Rate limited for security. Retry in {lock_rem}s."
+                    }
+                    verify_err_status = 429
+                elif not verify_totp(secret, code):
+                    record_failed_attempt(tfa_rl_key)
+                    lock_rem = check_rate_limit(tfa_rl_key)
+                    if lock_rem > 0:
+                        verify_err_payload = {
+                            "error": f"Too many failed 2FA attempts. Rate limited for security. Retry in {lock_rem}s."
+                        }
+                        verify_err_status = 429
+                    else:
+                        verify_err_payload = {"error": "Invalid 2FA code"}
+                        verify_err_status = 401
+                else:
+                    reset_rate_limit(tfa_rl_key)
+
+            if verify_err_payload is not None:
+                self._send_json(verify_err_payload, verify_err_status, origin)
                 return
 
             now = time.time()
@@ -3348,8 +3471,15 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             self._send_json({"success": True, "message": "Signed out successfully"}, 200, origin)
 
         elif url.path == "/api/vault/init":
-            username = body.get("username", "").strip()
+            raw_username = body.get("username")
+            if raw_username is not None and not isinstance(raw_username, str):
+                self._send_json({"error": "Username must be a string"}, 400, origin)
+                return
+            username = (raw_username or "").strip()
             master_pass = body.get("password")
+            if master_pass is not None and not isinstance(master_pass, str):
+                self._send_json({"error": "Master password must be a string"}, 400, origin)
+                return
             if username:
                 if not master_pass or len(master_pass) < 4:
                     self._send_json({"error": "Master password must be at least 4 characters"}, 400, origin)
@@ -3426,88 +3556,21 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
 
         elif url.path == "/api/vault/unlock":
             now = time.time()
-            username = body.get("username", "").strip()
+            raw_username = body.get("username")
+            if raw_username is not None and not isinstance(raw_username, str):
+                self._send_json({"error": "Username must be a string"}, 400, origin)
+                return
+            username = (raw_username or "").strip()
             master_pass = body.get("password")
-            totp_code = str(body.get("totp_code", "")).strip()
+            if master_pass is not None and not isinstance(master_pass, str):
+                self._send_json({"error": "Password must be a string"}, 400, origin)
+                return
 
             if username:
-                rl_key = f"user:{username.lower()}"
-                lock_rem = check_rate_limit(rl_key)
-                if lock_rem > 0:
-                    self._send_json({
-                        "error": f"Too many failed unlock attempts. Rate limited for security. Retry in {lock_rem}s."
-                    }, 429, origin)
+                if not master_pass:
+                    self._send_json({"error": "Username and password are required"}, 400, origin)
                     return
-
-                prune_expired_sessions()
-                init_db()
-                with get_db() as conn:
-                    cursor = conn.execute("SELECT username, salt, envelope, totp_secret, totp_enabled FROM users WHERE username = ?", (username,))
-                    row = cursor.fetchone()
-
-                if not row:
-                    record_failed_attempt(rl_key)
-                    self._send_json({"error": "Invalid username or password"}, 401, origin)
-                    return
-
-                username_db, salt_db, envelope_str, totp_secret, totp_enabled = row
-                try:
-                    envelope = json.loads(envelope_str)
-                    decrypted, key, salt = decrypt_vault(envelope, master_pass)
-                except Exception:
-                    record_failed_attempt(rl_key)
-                    self._send_json({"error": "Invalid username or password"}, 401, origin)
-                    return
-
-                if totp_enabled and totp_secret:
-                    if not totp_code:
-                        temp_token = secrets.token_hex(32)
-                        with state_lock:
-                            temp_2fa_sessions[temp_token] = {
-                                "username": username_db,
-                                "derived_key": key,
-                                "salt": salt,
-                                "vault": decrypted,
-                                "totp_secret": totp_secret,
-                                "failed_attempts": 0,
-                                "expires_at": time.time() + 300
-                            }
-                        reset_rate_limit(rl_key)
-                        self._send_json({
-                            "success": True,
-                            "requires_2fa": True,
-                            "temp_token": temp_token,
-                            "username": username_db,
-                            "message": "Two-factor authentication code required"
-                        }, 200, origin)
-                        return
-                    if not verify_totp(totp_secret, totp_code):
-                        record_failed_attempt(rl_key)
-                        self._send_json({"error": "Invalid 2FA Authenticator code"}, 401, origin)
-                        return
-
-                reset_rate_limit(rl_key)
-                session_token = secrets.token_hex(32)
-                sess = {
-                    "username": username_db,
-                    "unlocked": True,
-                    "derived_key": key,
-                    "salt": salt,
-                    "vault": decrypted,
-                    "session_token": session_token,
-                    "token_created_at": time.time(),
-                    "master_password": None
-                }
-                with state_lock:
-                    active_sessions[session_token] = sess
-
-                self._send_json({
-                    "success": True,
-                    "token": session_token,
-                    "username": username_db,
-                    "items": decrypted.get("items", []),
-                    "folders": decrypted.get("folders", [])
-                }, 200, origin)
+                self._authenticate_user_login(username, master_pass, body.get("totp_code"), origin, include_session_token_field=False)
                 return
 
             remaining = check_single_user_rate_limit()

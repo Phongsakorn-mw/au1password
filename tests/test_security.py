@@ -527,6 +527,254 @@ def run_tests():
                 iso_proc.kill()
         shutil.rmtree(iso_dir, ignore_errors=True)
 
+    # Test 22: WP2 Rework & WP3 Security Hardening (Isolated Server)
+    wp2_dir = tempfile.mkdtemp(prefix="au1_sec_wp2_")
+    wp2_proc = None
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            wp2_port = s.getsockname()[1]
+        wp2_env = os.environ.copy()
+        wp2_env["AU1_DATA_DIR"] = wp2_dir
+        wp2_env["PORT"] = str(wp2_port)
+        wp2_proc = subprocess.Popen(
+            [sys.executable, str(Path("app/server.py").resolve()), "--headless"],
+            env=wp2_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL
+        )
+        wp2_base = f"http://127.0.0.1:{wp2_port}"
+        wp2_ready = False
+        for _ in range(40):
+            try:
+                st_r, _ = http_json(f"{wp2_base}/api/vault/status")
+                if st_r == 200:
+                    wp2_ready = True
+                    break
+            except Exception:
+                time.sleep(0.1)
+        assert wp2_ready, "WP2 isolated server did not become ready"
+
+        def setup_2fa_user(uname):
+            pw = "ReworkPass!2026"
+            st_r, reg_r = http_json(f"{wp2_base}/api/auth/register", "POST", {"username": uname, "password": pw})
+            assert st_r == 200 and reg_r.get("session_token"), f"Register {uname} failed: {st_r} {reg_r}"
+            tok_u = reg_r["session_token"]
+            st_s, set_r = http_json(f"{wp2_base}/api/auth/2fa/setup", "POST", {}, {"Authorization": f"Bearer {tok_u}"})
+            assert st_s == 200 and set_r.get("secret")
+            sec_u = set_r["secret"]
+            st_e, en_r = http_json(f"{wp2_base}/api/auth/2fa/enable", "POST", {"code": totp_now(sec_u)}, {"Authorization": f"Bearer {tok_u}"})
+            assert st_e == 200 and en_r.get("success")
+            return pw, tok_u, sec_u
+
+        # 22a: 25-thread concurrent burst against /api/auth/2fa/verify
+        try:
+            pw_c, _, sec_c = setup_2fa_user("burst_2fa_user")
+            st_ch, ch_res = http_json(f"{wp2_base}/api/auth/login", "POST", {"username": "burst_2fa_user", "password": pw_c})
+            assert st_ch == 200 and ch_res.get("temp_token")
+            burst_tok = ch_res["temp_token"]
+            valid_c = totp_now(sec_c)
+            wrong_c = "111111" if valid_c != "111111" else "222222"
+
+            burst_results = []
+            burst_lock = threading.Lock()
+            barrier = threading.Barrier(25)
+
+            def burst_verify():
+                barrier.wait()
+                code_v, body_v = http_json(
+                    f"{wp2_base}/api/auth/2fa/verify",
+                    "POST",
+                    {"temp_token": burst_tok, "totp_code": wrong_c},
+                )
+                with burst_lock:
+                    burst_results.append((code_v, body_v.get("error", "")))
+
+            burst_threads = [threading.Thread(target=burst_verify) for _ in range(25)]
+            for t in burst_threads:
+                t.start()
+            for t in burst_threads:
+                t.join(timeout=15)
+
+            invalid_code_401s = [r for r in burst_results if r[0] == 401 and "Invalid 2FA" in r[1]]
+            rate_limit_429s = [r for r in burst_results if r[0] == 429]
+            assert len(burst_results) == 25, f"Expected 25 responses, got {len(burst_results)}"
+            assert len(invalid_code_401s) <= 4, f"Too many wrong-code 401 evaluations in 25-thread burst: {len(invalid_code_401s)} ({burst_results})"
+            assert len(rate_limit_429s) >= 1, f"Expected at least one 429 in 25-thread burst: {burst_results}"
+
+            # Fresh temp_token must immediately return 429 even with valid code
+            st_fresh, fresh_res = http_json(f"{wp2_base}/api/auth/login", "POST", {"username": "burst_2fa_user", "password": pw_c})
+            assert st_fresh == 200 and fresh_res.get("temp_token")
+            st_locked, _ = http_json(
+                f"{wp2_base}/api/auth/2fa/verify",
+                "POST",
+                {"temp_token": fresh_res["temp_token"], "totp_code": valid_c},
+            )
+            assert st_locked == 429, f"Expected 429 on fresh temp_token after burst lockout, got {st_locked}"
+            log_test("2FA Concurrency Hardening: 25-thread verify burst serialized (<=4 invalid 401s, 429 enforced)", True)
+        except Exception as e:
+            log_test("2FA Concurrency Hardening: 25-thread verify burst", False, str(e))
+
+        # 22b: Password-only challenge cannot reset 2fa:<username>; direct totp_code brute-force triggers 429 on login & unlock
+        try:
+            pw_b, _, sec_b = setup_2fa_user("direct_2fa_user")
+            valid_b = totp_now(sec_b)
+            wrong_b = "111111" if valid_b != "111111" else "222222"
+
+            for i in range(4):
+                st_d, _ = http_json(
+                    f"{wp2_base}/api/auth/login",
+                    "POST",
+                    {"username": "direct_2fa_user", "password": pw_b, "totp_code": wrong_b},
+                )
+                assert st_d == 401, f"Attempt {i+1} expected 401, got {st_d}"
+
+            # Password-only challenges to login & unlock must NOT reset 2fa:<username>
+            st_p1, res_p1 = http_json(f"{wp2_base}/api/auth/login", "POST", {"username": "direct_2fa_user", "password": pw_b})
+            assert st_p1 == 200 and res_p1.get("requires_2fa") is True
+            st_p2, res_p2 = http_json(f"{wp2_base}/api/vault/unlock", "POST", {"username": "direct_2fa_user", "password": pw_b})
+            assert st_p2 == 200 and res_p2.get("requires_2fa") is True
+
+            # 5th wrong TOTP attempt must immediately trigger 429
+            st_5, _ = http_json(
+                f"{wp2_base}/api/auth/login",
+                "POST",
+                {"username": "direct_2fa_user", "password": pw_b, "totp_code": wrong_b},
+            )
+            assert st_5 == 429, f"Password-only challenge reset 2FA rate limit! 5th attempt returned {st_5}"
+
+            # Valid TOTP on /api/vault/unlock must also be blocked with 429 while locked
+            st_ul, _ = http_json(
+                f"{wp2_base}/api/vault/unlock",
+                "POST",
+                {"username": "direct_2fa_user", "password": pw_b, "totp_code": valid_b},
+            )
+            assert st_ul == 429, f"Expected 429 on /api/vault/unlock with valid code during 2FA lockout, got {st_ul}"
+
+            # Also verify brute-force via /api/vault/unlock directly
+            pw_u2, _, sec_u2 = setup_2fa_user("unlock_2fa_user")
+            valid_u2 = totp_now(sec_u2)
+            wrong_u2 = "111111" if valid_u2 != "111111" else "222222"
+            unlock_tfa_statuses = []
+            for _ in range(5):
+                st_ut, _ = http_json(
+                    f"{wp2_base}/api/vault/unlock",
+                    "POST",
+                    {"username": "unlock_2fa_user", "password": pw_u2, "totp_code": wrong_u2},
+                )
+                unlock_tfa_statuses.append(st_ut)
+            assert 429 in unlock_tfa_statuses, f"Expected 429 on /api/vault/unlock TOTP brute-force, got {unlock_tfa_statuses}"
+            log_test("2FA Bypass Defense: Password-only challenges do not reset 2FA limit; login/unlock enforce 429", True)
+        except Exception as e:
+            log_test("2FA Bypass Defense: login/unlock TOTP rate-limit isolation", False, str(e))
+
+        # 22c: /api/auth/2fa/disable rejects non-string code & enforces rate limiting
+        try:
+            _, tok_dis, sec_dis = setup_2fa_user("disable_2fa_user")
+            valid_dis = totp_now(sec_dis)
+            wrong_dis = "111111" if valid_dis != "111111" else "222222"
+
+            for bad_code in (123456, True, ["123456"]):
+                st_bc, _ = http_json(
+                    f"{wp2_base}/api/auth/2fa/disable",
+                    "POST",
+                    {"code": bad_code},
+                    {"Authorization": f"Bearer {tok_dis}"},
+                )
+                assert st_bc == 400, f"Expected 400 for non-string disable code {bad_code!r}, got {st_bc}"
+
+            dis_statuses = []
+            for _ in range(5):
+                st_ds, _ = http_json(
+                    f"{wp2_base}/api/auth/2fa/disable",
+                    "POST",
+                    {"code": wrong_dis},
+                    {"Authorization": f"Bearer {tok_dis}"},
+                )
+                dis_statuses.append(st_ds)
+            assert 429 in dis_statuses, f"Expected 429 on /api/auth/2fa/disable brute-force, got {dis_statuses}"
+
+            st_dis_valid_locked, _ = http_json(
+                f"{wp2_base}/api/auth/2fa/disable",
+                "POST",
+                {"code": valid_dis},
+                {"Authorization": f"Bearer {tok_dis}"},
+            )
+            assert st_dis_valid_locked == 429, f"Expected 429 even for valid code during disable lockout, got {st_dis_valid_locked}"
+            log_test("2FA Disable Hardening: rejects non-string code (400) & enforces 429 rate limit", True)
+        except Exception as e:
+            log_test("2FA Disable Hardening: non-string & rate-limit check", False, str(e))
+
+        # 22d: Non-dict JSON bodies & non-string temp_token return 400 (never 500)
+        try:
+            for non_dict in ([1, 2, 3], 123, "abc", None):
+                req_nd = urllib.request.Request(
+                    f"{wp2_base}/api/auth/login",
+                    data=json.dumps(non_dict).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    urllib.request.urlopen(req_nd, timeout=5)
+                    raise AssertionError(f"Expected 400 for non-dict JSON {non_dict!r}")
+                except urllib.error.HTTPError as he:
+                    assert he.code == 400, f"Expected 400 for non-dict JSON {non_dict!r}, got {he.code}"
+
+            st_nt, _ = http_json(f"{wp2_base}/api/auth/2fa/verify", "POST", {"temp_token": 123, "totp_code": "123456"})
+            assert st_nt == 400, f"Expected 400 for non-string temp_token, got {st_nt}"
+            st_nc, _ = http_json(f"{wp2_base}/api/auth/2fa/verify", "POST", {"temp_token": "abc", "totp_code": 123456})
+            assert st_nc == 400, f"Expected 400 for non-string totp_code, got {st_nc}"
+            log_test("Input Type Hardening: Non-dict JSON & non-string 2FA fields return 400 cleanly", True)
+        except Exception as e:
+            log_test("Input Type Hardening: Non-dict JSON & non-string fields", False, str(e))
+
+        # 22e: POST /api/send/create bounds & /oauth/callback XSS/state validation
+        try:
+            bad_send_payloads = [
+                {"ciphertext": "abc", "expires_secs": 10},
+                {"ciphertext": "abc", "expires_secs": 9999999},
+                {"ciphertext": "abc", "expires_secs": True},
+                {"ciphertext": "abc", "expires_secs": "3600"},
+                {"ciphertext": "abc", "max_views": 0},
+                {"ciphertext": "abc", "max_views": 101},
+                {"ciphertext": "abc", "max_views": True},
+                {"ciphertext": "abc", "max_views": "1"},
+            ]
+            for pl in bad_send_payloads:
+                st_sp, _ = http_json(f"{wp2_base}/api/send/create", "POST", pl)
+                assert st_sp == 400, f"Expected 400 for /api/send/create payload {pl!r}, got {st_sp}"
+
+            # /oauth/callback error XSS escaping
+            req_oa_err = urllib.request.Request(f"{wp2_base}/oauth/callback?error=%3Cscript%3Ealert(1)%3C/script%3E")
+            try:
+                urllib.request.urlopen(req_oa_err, timeout=5)
+                raise AssertionError("Expected 400 for /oauth/callback?error=...")
+            except urllib.error.HTTPError as he:
+                assert he.code == 400
+                err_html = he.read().decode("utf-8")
+                assert "<script>" not in err_html and "&lt;script&gt;" in err_html, f"Unescaped error HTML: {err_html}"
+
+            # /oauth/callback missing/invalid state rejected
+            for bad_cb in ("/oauth/callback?code=fake", "/oauth/callback?code=fake&state=invalid_state"):
+                req_cb = urllib.request.Request(f"{wp2_base}{bad_cb}")
+                try:
+                    urllib.request.urlopen(req_cb, timeout=5)
+                    raise AssertionError(f"Expected 400 for {bad_cb}")
+                except urllib.error.HTTPError as he:
+                    assert he.code == 400, f"Expected 400 for {bad_cb}, got {he.code}"
+
+            log_test("Au1Send & OAuth Hardening: send bounds validated (400), callback escapes HTML & checks state", True)
+        except Exception as e:
+            log_test("Au1Send & OAuth Hardening", False, str(e))
+    finally:
+        if wp2_proc:
+            wp2_proc.terminate()
+            try:
+                wp2_proc.wait(timeout=2)
+            except Exception:
+                wp2_proc.kill()
+        shutil.rmtree(wp2_dir, ignore_errors=True)
+
     return passed, failed, errors
 
 if __name__ == "__main__":
