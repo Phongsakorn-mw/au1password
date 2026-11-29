@@ -97,6 +97,55 @@ function domainMatches(itemUrl, targetHost) {
   return false;
 }
 
+// Verify sender origin and derive canonical target host for tab-originated queries
+function resolveVerifiedSenderHost(sender, requestedHost = "") {
+  const reqHost = String(requestedHost || "").toLowerCase().trim();
+  const isExtensionInternal = Boolean(sender?.url && sender.url.startsWith("chrome-extension://"));
+
+  if (isExtensionInternal) {
+    return {
+      ok: true,
+      isExtensionInternal: true,
+      host: extractDomainHostname(reqHost) || reqHost
+    };
+  }
+
+  if (!(sender && sender.tab && sender.tab.url)) {
+    return { ok: false, error: "Missing sender tab URL" };
+  }
+
+  let tabUrl;
+  try {
+    tabUrl = new URL(sender.tab.url);
+  } catch (e) {
+    return { ok: false, error: "Invalid tab URL" };
+  }
+
+  const tabHost = (tabUrl.hostname || "").toLowerCase().trim();
+  if (!tabHost) {
+    return { ok: false, error: "Invalid tab host" };
+  }
+
+  if (sender.url && sender.url !== "null") {
+    let frameUrl;
+    try {
+      frameUrl = new URL(sender.url);
+    } catch (e) {
+      return { ok: false, error: "Invalid sender frame URL" };
+    }
+    if (frameUrl.origin !== "null" && frameUrl.origin !== tabUrl.origin) {
+      return { ok: false, error: "Security violation: Frame origin mismatch with tab origin" };
+    }
+  }
+
+  if (reqHost && tabHost !== reqHost && !tabHost.endsWith("." + reqHost) && !reqHost.endsWith("." + tabHost)) {
+    console.warn(`[Security Alert] Rejected spoofed credential query. Tab origin: ${tabHost}, Requested host: ${reqHost}`);
+    return { ok: false, error: "Security violation: Host mismatch between tab and query" };
+  }
+
+  return { ok: true, isExtensionInternal: false, host: tabHost };
+}
+
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   // Wrap async execution inside an immediately-invoked function expression
   (async () => {
@@ -113,16 +162,27 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         const rawInput = request.serverUrl === undefined || request.serverUrl === null
           ? DEFAULT_SERVER_URL
           : String(request.serverUrl);
-        const newUrl = rawInput.trim().replace(/\/+$/, "");
-        if (!newUrl) {
-          sendResponse({ success: false, error: "Invalid server URL" });
+        const rawTrimmed = rawInput.trim();
+        if (!rawTrimmed || !/^https?:\/\//i.test(rawTrimmed)) {
+          sendResponse({
+            success: false,
+            error: "Invalid server URL: must start with https:// (or http:// for localhost, 127.0.0.1, or [::1])"
+          });
           return;
         }
         let parsedUrl;
         try {
-          parsedUrl = new URL(newUrl);
+          parsedUrl = new URL(rawTrimmed);
         } catch (e) {
           sendResponse({ success: false, error: "Invalid server URL format" });
+          return;
+        }
+        if (parsedUrl.username || parsedUrl.password) {
+          sendResponse({ success: false, error: "Server URL must not include credentials" });
+          return;
+        }
+        if (parsedUrl.search || parsedUrl.hash || rawTrimmed.includes("?") || rawTrimmed.includes("#")) {
+          sendResponse({ success: false, error: "Server URL must not include query parameters or fragments" });
           return;
         }
         const hostLower = (parsedUrl.hostname || "").toLowerCase();
@@ -138,11 +198,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           });
           return;
         }
+        const cleanPath = parsedUrl.pathname.replace(/\/+$/, "");
+        const normalizedUrl = `${parsedUrl.origin}${cleanPath}`;
         if (chrome.storage?.local) {
-          await chrome.storage.local.set({ serverUrl: newUrl });
+          await chrome.storage.local.set({ serverUrl: normalizedUrl });
         }
         await setSessionToken(null);
-        sendResponse({ success: true, serverUrl: newUrl });
+        sendResponse({ success: true, serverUrl: normalizedUrl });
         return;
       }
 
@@ -311,27 +373,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
       // 7. Get Logins For Specific Host
       if (request.action === "getLoginsForHost") {
-        let targetHost = (request.host || "").toLowerCase().trim();
-
-        // Check if query comes from extension popup/internal page vs external web tab
-        const isExtensionInternal = (sender?.url && sender.url.startsWith("chrome-extension://")) ||
-                                    (sender?.tab?.url && sender.tab.url.startsWith("chrome-extension://"));
-
-        if (!isExtensionInternal && sender.tab && sender.tab.url) {
-          try {
-            const tabHost = new URL(sender.tab.url).hostname.toLowerCase().trim();
-            // Disallow a tab on evil.com from asking credentials for bank.com
-            if (targetHost && tabHost !== targetHost && !tabHost.endsWith("." + targetHost) && !targetHost.endsWith("." + tabHost)) {
-              console.warn(`[Security Alert] Rejected spoofed credential query. Tab origin: ${tabHost}, Requested host: ${targetHost}`);
-              sendResponse({ success: false, error: "Security violation: Host mismatch between tab and query", matched: [] });
-              return;
-            }
-            targetHost = tabHost;
-          } catch (e) {
-            sendResponse({ success: false, error: "Invalid tab URL", matched: [] });
-            return;
-          }
+        const resolved = resolveVerifiedSenderHost(sender, request.host);
+        if (!resolved.ok) {
+          sendResponse({ success: false, error: resolved.error, matched: [] });
+          return;
         }
+        const targetHost = resolved.host;
 
         const headers = await getAuthHeaders();
         const res = await fetchWithTimeout(`${serverUrl}/api/vault/items`, { headers });
@@ -451,38 +498,15 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           return;
         }
 
-        const isExtensionInternal = (sender?.url && sender.url.startsWith("chrome-extension://")) ||
-                                    (sender?.tab?.url && sender.tab.url.startsWith("chrome-extension://"));
-        let host = "";
-        const requestedHost = (creds.host || "").toLowerCase().trim();
-
-        if (!isExtensionInternal) {
-          if (!sender?.tab?.url) {
-            sendResponse({ success: false, error: "Missing sender tab URL" });
-            return;
-          }
-          try {
-            const tabHost = new URL(sender.tab.url).hostname.toLowerCase().trim();
-            if (!tabHost) {
-              sendResponse({ success: false, error: "Invalid tab host" });
-              return;
-            }
-            if (requestedHost && tabHost !== requestedHost && !tabHost.endsWith("." + requestedHost) && !requestedHost.endsWith("." + tabHost)) {
-              console.warn(`[Security Alert] Rejected spoofed login submit. Tab origin: ${tabHost}, Requested host: ${requestedHost}`);
-              sendResponse({ success: false, error: "Security violation: Host mismatch between tab and submission" });
-              return;
-            }
-            host = tabHost;
-          } catch (e) {
-            sendResponse({ success: false, error: "Invalid tab URL" });
-            return;
-          }
-        } else {
-          host = extractDomainHostname(requestedHost) || requestedHost;
-          if (!host) {
-            sendResponse({ success: false, error: "Invalid host" });
-            return;
-          }
+        const resolved = resolveVerifiedSenderHost(sender, creds.host);
+        if (!resolved.ok) {
+          sendResponse({ success: false, error: resolved.error });
+          return;
+        }
+        const host = resolved.host;
+        if (!host) {
+          sendResponse({ success: false, error: "Invalid host" });
+          return;
         }
 
         const headers = await getAuthHeaders();

@@ -16,8 +16,8 @@ const THAI_COLORS = ["แดง", "เหลือง", "ชมพู", "เข�
 
 // Cryptographically Secure Random Helpers (Unbiased rejection sampling & Fisher-Yates)
 function cryptoRandInt(maxExclusive) {
-  if (!Number.isInteger(maxExclusive) || maxExclusive <= 0) {
-    throw new RangeError("maxExclusive must be a positive integer");
+  if (!Number.isInteger(maxExclusive) || maxExclusive <= 0 || maxExclusive > 0x100000000) {
+    throw new RangeError("maxExclusive must be an integer between 1 and 2^32");
   }
   const maxUint32 = 0x100000000;
   const limit = maxUint32 - (maxUint32 % maxExclusive);
@@ -185,10 +185,11 @@ function domainMatches(itemUrl, targetHost) {
 }
 
 // Toast helper
-function showToast(text) {
+function showToast(text, isError = false) {
   const t = document.getElementById("toast");
   if (!t) return;
   t.textContent = text;
+  t.classList.toggle("toast-error", !!isError);
   t.classList.add("show");
   setTimeout(() => t.classList.remove("show"), 1800);
 }
@@ -207,7 +208,12 @@ function copyToClipboard(val, label) {
 // Autofill helper
 function autofillCredentials(username, password, totp) {
   if (window.chrome?.runtime?.sendMessage) {
-    chrome.runtime.sendMessage({ action: "autofill", username, password, totp }, () => {
+    chrome.runtime.sendMessage({ action: "autofill", username, password, totp }, (res) => {
+      const runtimeErr = chrome.runtime.lastError;
+      if (runtimeErr || !res?.success) {
+        showToast(res?.error || runtimeErr?.message || "Autofill failed", true);
+        return;
+      }
       showToast("Autofilled login credentials!");
     });
   } else {
@@ -1197,7 +1203,7 @@ function loadVaultData() {
     }
 
     const st = res.data;
-    if (st.unlocked) {
+    if (st && st.unlocked) {
       setExtensionLockedState(false);
 
       chrome.runtime.sendMessage({ action: "getItems" }, (itemRes) => {
@@ -1298,25 +1304,30 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // Server setting controls
+  function applyServerUrlSetting(val, successMsg) {
+    if (window.chrome?.runtime?.sendMessage) {
+      chrome.runtime.sendMessage({ action: "setServerUrl", serverUrl: val }, (res) => {
+        const runtimeErr = chrome.runtime.lastError;
+        if (runtimeErr || !res || !res.success) {
+          showToast(res?.error || runtimeErr?.message || "Invalid server URL", true);
+          return;
+        }
+        updateServerUrlUI(res.serverUrl);
+        showToast(successMsg || `Server updated: ${res.serverUrl}`);
+        loadVaultData();
+      });
+    } else {
+      updateServerUrlUI(val);
+      showToast(successMsg || `Server updated: ${val}`);
+    }
+  }
+
   const btnSaveServerUrl = document.getElementById("btnSaveServerUrl");
   if (btnSaveServerUrl) {
     btnSaveServerUrl.addEventListener("click", () => {
       const val = (document.getElementById("settingServerUrl")?.value || "").trim();
       if (!val) return;
-      if (window.chrome?.runtime?.sendMessage) {
-        chrome.runtime.sendMessage({ action: "setServerUrl", serverUrl: val }, (res) => {
-          if (res && res.success) {
-            updateServerUrlUI(res.serverUrl);
-            showToast(`Server updated: ${res.serverUrl}`);
-            loadVaultData();
-          } else {
-            showToast(res?.error || "Invalid server URL");
-          }
-        });
-      } else {
-        updateServerUrlUI(val);
-        showToast(`Server updated: ${val}`);
-      }
+      applyServerUrlSetting(val);
     });
   }
 
@@ -1326,13 +1337,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const val = "https://au1password.onrender.com";
       const inp = document.getElementById("settingServerUrl");
       if (inp) inp.value = val;
-      if (window.chrome?.runtime?.sendMessage) {
-        chrome.runtime.sendMessage({ action: "setServerUrl", serverUrl: val }, (res) => {
-          updateServerUrlUI(res.serverUrl);
-          showToast("Switched to Render Cloud Server");
-          loadVaultData();
-        });
-      }
+      applyServerUrlSetting(val, "Switched to Render Cloud Server");
     });
   }
 
@@ -1342,13 +1347,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const val = "http://127.0.0.1:8765";
       const inp = document.getElementById("settingServerUrl");
       if (inp) inp.value = val;
-      if (window.chrome?.runtime?.sendMessage) {
-        chrome.runtime.sendMessage({ action: "setServerUrl", serverUrl: val }, (res) => {
-          updateServerUrlUI(res.serverUrl);
-          showToast("Switched to Local Daemon (port 8765)");
-          loadVaultData();
-        });
-      }
+      applyServerUrlSetting(val, "Switched to Local Daemon (port 8765)");
     });
   }
 
@@ -1460,15 +1459,16 @@ document.addEventListener("DOMContentLoaded", () => {
     const raw = (document.getElementById("editUrl").value || "").trim();
     if (!raw) return;
     try {
-      const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw);
+      const isHostPort = /^[a-zA-Z][a-zA-Z0-9+.-]*:\d+(?:[/?#]|$)/.test(raw);
+      const hasScheme = !isHostPort && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw);
       const parsed = new URL(hasScheme ? raw : `https://${raw}`);
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-        showToast("Only http:// and https:// URLs can be opened");
+        showToast("Only http:// and https:// URLs can be opened", true);
         return;
       }
       window.open(parsed.href, "_blank", "noopener,noreferrer");
     } catch (e) {
-      showToast("Invalid URL");
+      showToast("Invalid URL", true);
     }
   });
 

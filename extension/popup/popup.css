@@ -1170,3 +1170,9 @@ body.vault-locked #lockedView {
   transform: translateX(-50%) translateY(0);
   opacity: 1;
 }
+
+.toast.toast-error {
+  background: rgba(127, 29, 29, 0.95);
+  border-color: #ef4444;
+  color: #fecaca;
+}

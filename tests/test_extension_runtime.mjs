@@ -116,7 +116,6 @@ function createBackgroundHarness() {
 
   function sendMessage(request, sender = { url: "chrome-extension://test-ext/popup.html" }) {
     return new Promise((resolve, reject) => {
-      let respondedSync = false;
       let resolved = false;
       const timer = setTimeout(() => {
         if (!resolved) reject(new Error(`Timed out waiting for sendResponse on action=${request.action}`));
@@ -125,11 +124,8 @@ function createBackgroundHarness() {
       const ret = messageListener(request, sender, (resp) => {
         resolved = true;
         clearTimeout(timer);
-        resolve({ resp, respondedSync });
+        resolve({ resp });
       });
-      if (!resolved) {
-        respondedSync = false;
-      }
       if (ret !== true) {
         clearTimeout(timer);
         reject(new Error(`onMessage listener must return true for async action=${request.action}`));
@@ -230,6 +226,10 @@ function createPopupHarness() {
   const openedUrls = [];
   let mathRandomCalls = 0;
   let getRandomValuesCalls = 0;
+  let runtimeLastError = null;
+  let sendMessageResponder = (_msg, cb) => {
+    if (cb) cb({ success: false });
+  };
 
   const getEl = (id) => {
     if (!elements.has(id)) elements.set(id, makeMockElement("div", id));
@@ -269,8 +269,11 @@ function createPopupHarness() {
     location: { search: "" },
     chrome: {
       runtime: {
-        sendMessage(_msg, cb) {
-          if (cb) cb({ success: false });
+        get lastError() {
+          return runtimeLastError;
+        },
+        sendMessage(msg, cb) {
+          sendMessageResponder(msg, cb);
         }
       },
       storage: {
@@ -330,6 +333,8 @@ function createPopupHarness() {
     sandbox,
     getEl,
     openedUrls,
+    setRuntimeLastError(err) { runtimeLastError = err; },
+    setSendMessageResponder(fn) { sendMessageResponder = fn; },
     getMathRandomCalls: () => mathRandomCalls,
     getRandomValuesCalls: () => getRandomValuesCalls
   };
@@ -341,6 +346,8 @@ function createAutofillHarness({ origin = "http://localhost:8765", href = "http:
   const sentMessages = [];
   let runtimeLastError = null;
   let sendMessageResponder = (_msg, cb) => cb({ success: true });
+  let onMessageListener = null;
+  let querySelectorAllImpl = () => [];
 
   const bodyEl = {
     appendChild(el) {
@@ -365,7 +372,7 @@ function createAutofillHarness({ origin = "http://localhost:8765", href = "http:
     createElement: (tag) => makeMockElement(tag),
     getElementById: (id) => byId.get(id) || null,
     querySelector: () => null,
-    querySelectorAll: () => [],
+    querySelectorAll: (sel) => querySelectorAllImpl(sel),
     addEventListener() {}
   };
 
@@ -390,7 +397,11 @@ function createAutofillHarness({ origin = "http://localhost:8765", href = "http:
       get lastError() {
         return runtimeLastError;
       },
-      onMessage: { addListener() {} },
+      onMessage: {
+        addListener(fn) {
+          onMessageListener = fn;
+        }
+      },
       sendMessage(msg, cb) {
         sentMessages.push(msg);
         sendMessageResponder(msg, cb);
@@ -427,6 +438,8 @@ function createAutofillHarness({ origin = "http://localhost:8765", href = "http:
     byId,
     appendedToBody,
     sentMessages,
+    getOnMessageListener: () => onMessageListener,
+    setQuerySelectorAll(fn) { querySelectorAllImpl = fn; },
     setRuntimeLastError(err) { runtimeLastError = err; },
     setSendMessageResponder(fn) { sendMessageResponder = fn; }
   };
@@ -468,23 +481,32 @@ async function main() {
     );
   });
 
-  await test("background: setServerUrl allows https and loopback http only, rejects others", async () => {
+  await test("background: setServerUrl allows https and loopback http only, rejects credentials/query/hash/authority-less", async () => {
     const bg = createBackgroundHarness();
 
-    for (const validUrl of [
-      "https://vault.example.com/",
-      "http://localhost:8765/",
-      "http://127.0.0.1:8765",
-      "http://[::1]:8765"
+    for (const [inputUrl, expectedUrl] of [
+      ["https://vault.example.com/", "https://vault.example.com"],
+      ["https://vault.example.com/api/", "https://vault.example.com/api"],
+      ["http://localhost:8765/", "http://localhost:8765"],
+      ["http://127.0.0.1:8765", "http://127.0.0.1:8765"],
+      ["http://[::1]:8765", "http://[::1]:8765"]
     ]) {
-      const { resp } = await bg.sendMessage({ action: "setServerUrl", serverUrl: validUrl });
-      assert.equal(resp.success, true, `Expected valid serverUrl to succeed: ${validUrl}`);
-      assert.equal(resp.serverUrl, validUrl.replace(/\/+$/, ""));
+      const { resp } = await bg.sendMessage({ action: "setServerUrl", serverUrl: inputUrl });
+      assert.equal(resp.success, true, `Expected valid serverUrl to succeed: ${inputUrl}`);
+      assert.equal(resp.serverUrl, expectedUrl);
     }
 
     for (const invalidUrl of [
       "http://example.com:8765",
       "http://evil.localhost.attacker.com",
+      "https://user:pass@vault.example.com",
+      "https://vault.example.com?token=1",
+      "https://vault.example.com?",
+      "https://vault.example.com#frag",
+      "https://vault.example.com#",
+      "https:example.com",
+      "http:localhost:8765",
+      "//vault.example.com",
       "ftp://files.example.com",
       "javascript:alert(1)",
       "not-a-valid-url",
@@ -605,10 +627,34 @@ async function main() {
     assert.equal(spoofedGet.success, false);
     assert.match(spoofedGet.error, /Security violation/i);
 
+    // Web iframe inside an extension tab must NOT be treated as extension-internal
+    const extIframeSpoof = (await bg.sendMessage(
+      { action: "getLoginsForHost", host: "bank.com" },
+      { url: "https://evil.com/embed", tab: { url: "chrome-extension://test-ext/popup.html" } }
+    )).resp;
+    assert.equal(extIframeSpoof.success, false);
+    assert.match(extIframeSpoof.error, /Frame origin mismatch/i);
+
+    // Cross-origin web iframe inside a legitimate web tab must be rejected
+    const webIframeSpoof = (await bg.sendMessage(
+      { action: "getLoginsForHost", host: "bank.com" },
+      { url: "https://evil.com/iframe", tab: { url: "https://bank.com/login" } }
+    )).resp;
+    assert.equal(webIframeSpoof.success, false);
+    assert.match(webIframeSpoof.error, /Frame origin mismatch/i);
+
+    // Missing sender.tab.url for non-extension caller must be rejected in getLoginsForHost
+    const missingTabGet = (await bg.sendMessage(
+      { action: "getLoginsForHost", host: "bank.com" },
+      {}
+    )).resp;
+    assert.equal(missingTabGet.success, false);
+    assert.match(missingTabGet.error, /Missing sender tab URL/i);
+
     // Valid getLoginsForHost
     const validGet = (await bg.sendMessage(
       { action: "getLoginsForHost", host: "bank.com" },
-      { tab: { url: "https://app.bank.com/signin" } }
+      { url: "https://app.bank.com/signin", tab: { url: "https://app.bank.com/signin" } }
     )).resp;
     assert.equal(validGet.success, true);
     assert.equal(validGet.matched.length, 1);
@@ -700,11 +746,67 @@ async function main() {
     const id = pop.sandbox.generateItemId();
     assert.match(id, /^item_\d+_[0-9a-f]{12}$/);
 
+    assert.throws(() => pop.sandbox.cryptoRandInt(0), RangeError);
+    assert.throws(() => pop.sandbox.cryptoRandInt(-1), RangeError);
+    assert.throws(() => pop.sandbox.cryptoRandInt(0x100000001), RangeError);
+
     assert.equal(pop.getMathRandomCalls(), 0);
     assert.ok(pop.getRandomValuesCalls() > beforeCrypto, "Expected crypto.getRandomValues to be called");
   });
 
-  await test("popup: btnOpenEditUrl validates http/https only and opens with noopener,noreferrer", async () => {
+  await test("popup: autofillCredentials handles lastError and {success:false} without showing success toast", async () => {
+    const pop = createPopupHarness();
+    const toastEl = pop.getEl("toast");
+
+    pop.setRuntimeLastError({ message: "Receiving end does not exist" });
+    pop.setSendMessageResponder((_msg, cb) => cb(undefined));
+    pop.sandbox.autofillCredentials("alice", "pw", "");
+    assert.equal(toastEl.textContent, "Receiving end does not exist");
+    assert.equal(toastEl.classList.contains("toast-error"), true);
+
+    pop.setRuntimeLastError(null);
+    pop.setSendMessageResponder((_msg, cb) => cb({ success: false, error: "No login fields found on page" }));
+    pop.sandbox.autofillCredentials("alice", "pw", "");
+    assert.equal(toastEl.textContent, "No login fields found on page");
+    assert.equal(toastEl.classList.contains("toast-error"), true);
+
+    pop.setSendMessageResponder((_msg, cb) => cb({ success: true }));
+    pop.sandbox.autofillCredentials("alice", "pw", "");
+    assert.equal(toastEl.textContent, "Autofilled login credentials!");
+    assert.equal(toastEl.classList.contains("toast-error"), false);
+  });
+
+  await test("popup: btnPresetCloud and btnPresetLocal guard against runtime error and failure response", async () => {
+    const pop = createPopupHarness();
+    const toastEl = pop.getEl("toast");
+    const serverLabel = pop.getEl("currentServerLabel");
+    serverLabel.textContent = "https://initial.example.com";
+
+    pop.setRuntimeLastError({ message: "Background unavailable" });
+    pop.setSendMessageResponder((_msg, cb) => cb(undefined));
+    pop.getEl("btnPresetCloud").click();
+    assert.equal(toastEl.textContent, "Background unavailable");
+    assert.equal(toastEl.classList.contains("toast-error"), true);
+    assert.equal(serverLabel.textContent, "https://initial.example.com");
+
+    pop.setRuntimeLastError(null);
+    pop.setSendMessageResponder((_msg, cb) => cb({ success: false, error: "Rejected URL" }));
+    pop.getEl("btnPresetLocal").click();
+    assert.equal(toastEl.textContent, "Rejected URL");
+    assert.equal(toastEl.classList.contains("toast-error"), true);
+    assert.equal(serverLabel.textContent, "https://initial.example.com");
+
+    pop.setSendMessageResponder((msg, cb) => {
+      if (msg.action === "setServerUrl") return cb({ success: true, serverUrl: msg.serverUrl });
+      if (msg.action === "getStatus") return cb({ success: true, data: { unlocked: false } });
+      return cb({ success: false });
+    });
+    pop.getEl("btnPresetLocal").click();
+    assert.equal(serverLabel.textContent, "http://127.0.0.1:8765");
+    assert.equal(toastEl.classList.contains("toast-error"), false);
+  });
+
+  await test("popup: btnOpenEditUrl validates http/https, handles host:port, and popup.html uses noopener", async () => {
     const pop = createPopupHarness();
     const editUrlEl = pop.getEl("editUrl");
     const openBtn = pop.getEl("btnOpenEditUrl");
@@ -733,12 +835,24 @@ async function main() {
     assert.equal(pop.openedUrls.length, 2);
     assert.equal(pop.openedUrls[1].url, "https://github.com/login");
     assert.equal(pop.openedUrls[1].features, "noopener,noreferrer");
+
+    editUrlEl.value = "localhost:8765/login";
+    openBtn.click();
+    assert.equal(pop.openedUrls.length, 3);
+    assert.equal(pop.openedUrls[2].url, "https://localhost:8765/login");
+    assert.equal(pop.openedUrls[2].features, "noopener,noreferrer");
+
+    const popupHtml = fs.readFileSync(path.join(repoRoot, "extension/popup/popup.html"), "utf8");
+    assert.match(popupHtml, /id="linkOpenApp"[^>]*rel="noopener noreferrer"|rel="noopener noreferrer"[^>]*id="linkOpenApp"/);
+    assert.match(popupHtml, /id="linkOpenAppSettings"[^>]*rel="noopener noreferrer"|rel="noopener noreferrer"[^>]*id="linkOpenAppSettings"/);
   });
 
-  await test("autofill: single showInlineToast, isTrusted save check, actual origin URL, and lastError handling", async () => {
+  await test("autofill: single showInlineToast, isTrusted save check, origin URL, lastError, fillCredentials, and nativeCryptoRand", async () => {
     const afSource = fs.readFileSync(path.join(repoRoot, "extension/scripts/autofill.js"), "utf8");
     const toastDecls = afSource.match(/function\s+showInlineToast\s*\(/g) || [];
     assert.equal(toastDecls.length, 1, "autofill.js must declare showInlineToast exactly once");
+    assert.match(afSource, /const maxUint32 = 0x100000000;/);
+    assert.doesNotMatch(afSource, /const maxUint32 = 0xFFFFFFFF;/);
 
     const af = createAutofillHarness({ origin: "http://localhost:3000", href: "http://localhost:3000/login" });
     af.exports.showSmartSaveBanner({
@@ -777,6 +891,36 @@ async function main() {
     af.exports.toggleDropdown(makeMockElement("input"), makeMockElement("div"));
     const dd = af.appendedToBody[af.appendedToBody.length - 1];
     assert.match(dd.innerHTML, /Service worker inactive/);
+
+    // toggleDropdown surfaces escaped res.error when !lastError && res?.error
+    af.setRuntimeLastError(null);
+    af.setSendMessageResponder((_msg, cb) => cb({ success: false, error: "Host mismatch <script>" }));
+    af.exports.toggleDropdown(makeMockElement("input"), makeMockElement("div")); // closes previous dropdown
+    af.exports.toggleDropdown(makeMockElement("input"), makeMockElement("div")); // opens new dropdown
+    const ddErr = af.appendedToBody[af.appendedToBody.length - 1];
+    assert.match(ddErr.innerHTML, /Host mismatch &lt;script&gt;/);
+
+    // fillCredentials returns { filled: false, error } when no login fields exist on page
+    const msgListener = af.getOnMessageListener();
+    assert.equal(typeof msgListener, "function");
+    af.setQuerySelectorAll(() => []);
+    const emptyFillResp = await new Promise((resolve) => {
+      const ret = msgListener({ action: "fillCredentials", username: "a", password: "b" }, {}, resolve);
+      assert.equal(ret, true);
+    });
+    assert.equal(emptyFillResp.filled, false);
+    assert.match(emptyFillResp.error, /No login fields found on page/);
+
+    // fillCredentials returns { filled: true } when a visible password field exists
+    const passEl = makeMockElement("input");
+    passEl.type = "password";
+    af.setQuerySelectorAll((sel) => (sel.includes("password") ? [passEl] : []));
+    const okFillResp = await new Promise((resolve) => {
+      const ret = msgListener({ action: "fillCredentials", username: "a", password: "secret_pw" }, {}, resolve);
+      assert.equal(ret, true);
+    });
+    assert.equal(okFillResp.filled, true);
+    assert.equal(passEl.value, "secret_pw");
   });
 
   console.log(`\nExtension Runtime QA Summary: ${passed} passed, ${failed} failed`);
