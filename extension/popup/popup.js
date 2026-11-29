@@ -1,5 +1,7 @@
 // Au1Password Extension - Popup Script
 let allItems = [];
+let vaultStateVersion = 0;
+let popupVaultLocked = true;
 let currentHost = "";
 let currentFullUrl = "";
 let rootHost = "";
@@ -1025,6 +1027,9 @@ function loadAutoLockSetting() {
 }
 
 function setExtensionLockedState(locked) {
+  popupVaultLocked = Boolean(locked);
+  vaultStateVersion += 1;
+
   if (locked) allItems = [];
 
   const badge = document.getElementById("vaultStatusBadge");
@@ -1382,7 +1387,10 @@ function loadVaultData() {
   }
 
   // Real Chrome Extension Runtime Call
+  const statusRequestVersion = vaultStateVersion;
   chrome.runtime.sendMessage({ action: "getStatus" }, (res) => {
+    if (statusRequestVersion !== vaultStateVersion) return;
+
     if (!res || !res.success) {
       if (statusBadge) {
         statusBadge.textContent = "Offline";
@@ -1402,8 +1410,11 @@ function loadVaultData() {
     if (st && st.unlocked) {
       isSingleUserServer = Boolean(st.mode === "single_user" && st.user_count === 0);
       setExtensionLockedState(false);
+      const itemRequestVersion = vaultStateVersion;
 
       chrome.runtime.sendMessage({ action: "getItems" }, (itemRes) => {
+        if (itemRequestVersion !== vaultStateVersion || popupVaultLocked) return;
+
         if (itemRes && itemRes.success) {
           allItems = itemRes.items || [];
           renderAllItems(document.getElementById("searchInput").value);

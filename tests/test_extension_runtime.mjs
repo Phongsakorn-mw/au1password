@@ -1123,7 +1123,7 @@ async function main() {
     }
   });
 
-  await test("background: popup-only actions reject content-script senders while content-script save remains valid", async () => {
+  await test("background: popup-only actions reject content-script and external senders while content-script save remains valid", async () => {
     const masterPw = "SenderGuardMaster!2026";
     const srv = await createMockZkServer({
       username: "alice",
@@ -1166,15 +1166,26 @@ async function main() {
       { action: "getSyncStatus" },
       { action: "syncPush" },
       { action: "syncPull" },
-      { action: "autofill", itemId: "bank-login" }
+      { action: "autofill", itemId: "bank-login" },
+      { action: "register", username: "attacker", password: "OtherMaster!2026" },
+      { action: "unlock", username: "alice", password: masterPw },
+      { action: "verify2faAndDecrypt", temp_token: "tmp_2fa_999", totp_code: "123456", username: "alice", password: masterPw },
+      { action: "lock" }
     ];
     const callsBeforeRejectedMessages = srv.fetchCalls.length;
-    for (const request of popupOnlyRequests) {
-      const response = (await bg.sendMessage(request, contentSender)).resp;
-      assert.equal(response.success, false, `${request.action} must reject a content-script sender`);
-      assert.match(response.error, /extension/i, `${request.action} should explain the sender restriction`);
+    const untrustedSenders = [
+      contentSender,
+      { id: "attacker-extension-id", url: "chrome-extension://attacker-extension-id/popup/popup.html" }
+    ];
+    for (const sender of untrustedSenders) {
+      for (const request of popupOnlyRequests) {
+        const response = (await bg.sendMessage(request, sender)).resp;
+        assert.equal(response.success, false, `${request.action} must reject an untrusted sender`);
+        assert.match(response.error, /extension/i, `${request.action} should explain the sender restriction`);
+      }
     }
     assert.equal(srv.fetchCalls.length, callsBeforeRejectedMessages, "rejected messages must not reach server APIs");
+    assert.equal(bg.sessionStore.lockState, "unlocked", "untrusted lock messages must not clear the active session");
     assert.equal(bg.localStore.serverUrl, undefined);
     assert.equal(bg.localStore.autoLockMins, undefined);
     assert.equal(tabQueries, 0, "rejected autofill must not inspect or target the active tab");
@@ -1855,6 +1866,34 @@ async function main() {
     pop.sandbox.loadVaultData();
     assert.equal(vm.runInContext("allItems.length", pop.sandbox), 0);
     assert.equal(pop.getEl("allItemsList").children.length, 0);
+    assert.equal(pop.bodyEl.classList.contains("vault-locked"), true);
+  });
+
+  await test("popup: delayed getItems success cannot repopulate items after the vault locks", async () => {
+    const pop = createPopupHarness();
+    let finishGetItems;
+    pop.setSendMessageResponder((msg, cb) => {
+      if (msg.action === "getStatus") {
+        return cb({ success: true, data: { unlocked: true, mode: "multi_user", user_count: 1 } });
+      }
+      if (msg.action === "getItems") {
+        finishGetItems = cb;
+        return;
+      }
+      return cb({ success: false });
+    });
+
+    pop.sandbox.loadVaultData();
+    assert.equal(typeof finishGetItems, "function", "unlocked status should start an item read");
+
+    pop.sandbox.setExtensionLockedState(true);
+    finishGetItems({
+      success: true,
+      items: [{ id: "stale-secret", title: "Stale item", username: "alice", password: "must-not-return" }]
+    });
+
+    assert.equal(vm.runInContext("allItems.length", pop.sandbox), 0, "stale reads must not restore cached secrets");
+    assert.equal(pop.getEl("allItemsList").children.length, 0, "stale reads must not render credentials while locked");
     assert.equal(pop.bodyEl.classList.contains("vault-locked"), true);
   });
 

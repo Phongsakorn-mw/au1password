@@ -10,6 +10,10 @@ const ALLOWED_AUTO_LOCK_MINS = new Set([0, 5, 15, 30, 60]);
 const USERNAME_PATTERN = /^[a-zA-Z0-9_.-]{3,32}$/;
 const MAX_CONFLICT_RETRIES = 2;
 const POPUP_ONLY_ACTIONS = new Set([
+  "lock",
+  "register",
+  "unlock",
+  "verify2faAndDecrypt",
   "getItems",
   "deleteItem",
   "setServerUrl",
