@@ -6,6 +6,7 @@ Multi-Cloud Sync (GitHub, GitLab, SafeHost), and local REST API.
 """
 
 import os
+import copy
 import secrets
 import sys
 import json
@@ -324,6 +325,38 @@ unlock_rate_limiter = {
     "lockout_until": 0.0,
     "last_attempt": 0.0
 }
+
+def check_single_user_rate_limit() -> int:
+    """Thread-safe check for single-user unlock lockout remaining seconds."""
+    now = time.time()
+    with state_lock:
+        if now < unlock_rate_limiter["lockout_until"]:
+            return int(unlock_rate_limiter["lockout_until"] - now) + 1
+        return 0
+
+def record_single_user_failed_attempt() -> int:
+    """Thread-safe failure recorder for single-user unlock; returns lockout penalty seconds if triggered."""
+    now = time.time()
+    with state_lock:
+        if now - unlock_rate_limiter.get("last_attempt", 0.0) > 900:
+            unlock_rate_limiter["failed_attempts"] = 0
+        unlock_rate_limiter["failed_attempts"] += 1
+        unlock_rate_limiter["last_attempt"] = now
+        attempts = unlock_rate_limiter["failed_attempts"]
+        if attempts >= 5:
+            penalty = min(300, 2 ** (attempts - 4) * 5)
+            unlock_rate_limiter["lockout_until"] = now + penalty
+            print(f"[Security Alert] Brute-force threshold reached ({attempts} failed attempts). Locked for {penalty}s.")
+            return penalty
+        return 0
+
+def reset_single_user_rate_limit():
+    """Thread-safe reset for single-user unlock rate limiter."""
+    with state_lock:
+        unlock_rate_limiter["failed_attempts"] = 0
+        unlock_rate_limiter["lockout_until"] = 0.0
+        unlock_rate_limiter["last_attempt"] = 0.0
+
 per_key_rate_limiter = {}
 
 def check_rate_limit(key: str) -> int:
@@ -385,19 +418,60 @@ def get_local_ip():
         except Exception:
             return "127.0.0.1"
 
+SECRET_CONFIG_KEYS = {
+    "client_secret", "access_token", "refresh_token", "auth_token",
+    "token", "pat", "password", "secret", "api_key", "private_key"
+}
+
+def _deep_merge_config(dst: dict, src: dict, preserve_secrets: bool = True) -> dict:
+    """Recursively merge src dict into dst, preserving existing secrets when omitted or masked."""
+    if not isinstance(src, dict):
+        return dst
+    for k, v in src.items():
+        if isinstance(v, dict) and isinstance(dst.get(k), dict):
+            _deep_merge_config(dst[k], v, preserve_secrets=preserve_secrets)
+        elif preserve_secrets and k in SECRET_CONFIG_KEYS:
+            if v is None:
+                continue
+            s = str(v).strip()
+            if not s or "••••" in s:
+                continue
+            dst[k] = v
+        else:
+            dst[k] = v
+    return dst
+
+def _redact_dict_secrets(obj):
+    if isinstance(obj, dict):
+        res = {}
+        for k, v in obj.items():
+            if k in SECRET_CONFIG_KEYS:
+                is_set = bool(v)
+                res[f"{k}_configured"] = is_set
+                res[k] = "••••••••" if is_set else ""
+            else:
+                res[k] = _redact_dict_secrets(v)
+        return res
+    if isinstance(obj, list):
+        return [_redact_dict_secrets(item) for item in obj]
+    return obj
+
+def redact_config(cfg: dict) -> dict:
+    """Return a deep-copied config with all secrets masked and *_configured flags added."""
+    return _redact_dict_secrets(copy.deepcopy(cfg))
+
 def load_config():
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
     if DEFAULT_CONFIG_PATH.exists():
         try:
             with open(DEFAULT_CONFIG_PATH, "r", encoding="utf-8") as f:
                 user_cfg = json.load(f)
-                cfg = DEFAULT_CONFIG.copy()
-                for section in ["vault", "gdrive", "security", "appearance"]:
-                    if section in user_cfg:
-                        cfg[section].update(user_cfg[section])
+                if isinstance(user_cfg, dict):
+                    _deep_merge_config(cfg, user_cfg, preserve_secrets=False)
                 return cfg
         except Exception as e:
             print(f"[Config] Error loading config: {e}, using defaults")
-    return DEFAULT_CONFIG.copy()
+    return cfg
 
 def save_config(cfg):
     DEFAULT_DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -1247,18 +1321,43 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             # Same-origin direct requests, curl, or CLI
             return True, ""
 
-        if origin in self.ALLOWED_ORIGINS or origin.startswith("chrome-extension://"):
+        if origin in self.ALLOWED_ORIGINS:
             return True, origin
 
-        clean_origin = origin.lower()
-        if (
-            clean_origin.endswith(".onrender.com")
-            or clean_origin.endswith(".hf.space")
-            or clean_origin == "https://huggingface.co"
-            or clean_origin.endswith(".huggingface.co")
+        parsed_origin = urllib.parse.urlparse(origin)
+        origin_scheme = (parsed_origin.scheme or "").lower()
+        origin_host = (parsed_origin.hostname or "").lower()
+        origin_netloc = (parsed_origin.netloc or "").strip()
+
+        if origin_scheme == "chrome-extension":
+            if (
+                not origin_netloc
+                or parsed_origin.path not in ("", "/")
+                or parsed_origin.query
+                or parsed_origin.fragment
+                or not re.match(r"^[a-zA-Z0-9_-]{3,64}$", origin_netloc)
+            ):
+                print(f"[Security Alert] Rejected malformed extension origin: {origin}")
+                return False, ""
+            cfg = load_config()
+            allowed_ext_ids = set(cfg.get("server", {}).get("allowed_extension_ids", []))
+            env_ext_ids = os.environ.get("ALLOWED_EXTENSION_IDS", "")
+            if env_ext_ids:
+                allowed_ext_ids.update([e.strip() for e in env_ext_ids.split(",") if e.strip()])
+            if allowed_ext_ids and origin_netloc not in allowed_ext_ids:
+                print(f"[Security Alert] Rejected non-allowlisted extension origin: {origin}")
+                return False, ""
+            return True, origin
+
+        if origin_scheme == "https" and (
+            origin_host.endswith(".onrender.com")
+            or origin_host.endswith(".hf.space")
+            or origin_host == "huggingface.co"
+            or origin_host.endswith(".huggingface.co")
         ):
             return True, origin
 
+        clean_origin = origin.lower()
         cfg = load_config()
         allowed_origins = set(cfg.get("server", {}).get("allowed_origins", []))
         env_allowed_origins = os.environ.get("ALLOWED_ORIGINS", "")
@@ -1268,7 +1367,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         is_origin_allowed = (
             "*" in allowed_origins
             or clean_origin in allowed_origins
-            or any(o.startswith("*.") and clean_origin.endswith(o[1:]) for o in allowed_origins)
+            or any(o.startswith("*.") and origin_host.endswith(o[1:]) for o in allowed_origins)
         )
 
         if is_origin_allowed:
@@ -1292,34 +1391,29 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
     def _validate_session_token(self) -> bool:
         """Enforce cryptographic Bearer Session Token for sensitive vault operations."""
         token = self._extract_token()
+        if not token:
+            return False
         with state_lock:
-            if token and token in active_sessions and active_sessions[token].get("unlocked"):
+            if token in active_sessions and active_sessions[token].get("unlocked"):
                 return True
 
             if not current_session["unlocked"] or not current_session.get("session_token"):
-                return False
-
-            if not token:
-                origin = self.headers.get("Origin", "")
-                if (
-                    origin.startswith("chrome-extension://")
-                    and self._is_loopback_host()
-                    and current_session["unlocked"]
-                    and not current_session.get("username")
-                ):
-                    return True
                 return False
 
             return secrets.compare_digest(token, current_session["session_token"])
 
     def _get_active_session(self) -> dict:
         token = self._extract_token()
+        if not token:
+            return {}
         with state_lock:
-            if token and token in active_sessions:
+            if token in active_sessions:
                 return active_sessions[token]
-            if token:
-                return {}
-            if self._is_loopback_host() and not current_session.get("username"):
+            if (
+                current_session.get("unlocked")
+                and current_session.get("session_token")
+                and secrets.compare_digest(token, current_session["session_token"])
+            ):
                 return current_session
             return {}
 
@@ -1814,12 +1908,15 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             return
 
         elif url.path == "/api/config":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
             cfg = load_config()
             tokens = load_tokens()
             token_scopes = tokens.get("scope", "").split() if tokens else []
             cfg["gdrive"]["connected"] = bool(tokens and tokens.get("access_token"))
             cfg["gdrive"]["has_drive_scope"] = any(s in ("https://www.googleapis.com/auth/drive", "https://www.googleapis.com/auth/drive.file") for s in token_scopes)
-            self._send_json(cfg, 200, origin)
+            self._send_json(redact_config(cfg), 200, origin)
 
         elif url.path == "/api/auth/me":
             sess = self._get_active_session()
@@ -1850,14 +1947,16 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
 
         elif url.path in ("/api/auth/logout", "/api/auth/signout"):
             token = self._extract_token()
-            if token in active_sessions:
-                del active_sessions[token]
-            if current_session.get("session_token") == token:
-                current_session["unlocked"] = False
-                current_session["derived_key"] = None
-                current_session["vault"] = None
-                current_session["session_token"] = None
-                current_session["username"] = None
+            with state_lock:
+                if token and token in active_sessions:
+                    del active_sessions[token]
+                cur_tok = current_session.get("session_token")
+                if token and cur_tok and secrets.compare_digest(cur_tok, token):
+                    current_session["unlocked"] = False
+                    current_session["derived_key"] = None
+                    current_session["vault"] = None
+                    current_session["session_token"] = None
+                    current_session["username"] = None
             self._send_json({"success": True, "message": "Signed out successfully"}, 200, origin)
 
         elif url.path == "/api/vault/status":
@@ -1884,6 +1983,8 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 "file_path": str(vault_path),
                 "unlocked": bool(sess.get("unlocked")),
                 "username": sess.get("username"),
+                "version": None,
+                "item_count": 0,
                 "gdrive_connected": bool(tokens and tokens.get("access_token")),
                 "gdrive_email": cfg["gdrive"].get("account_email"),
                 "has_drive_scope": any(s in ("https://www.googleapis.com/auth/drive", "https://www.googleapis.com/auth/drive.file") for s in token_scopes),
@@ -1901,8 +2002,6 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                     pass
             elif sess.get("vault"):
                 status["item_count"] = len(sess["vault"].get("items", []))
-            if sess.get("unlocked") and origin.startswith("chrome-extension://") and self._is_loopback_host() and not sess.get("username"):
-                status["session_token"] = sess.get("session_token")
             self._send_json(status, 200, origin)
 
         elif url.path == "/api/vault/items":
@@ -1920,6 +2019,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             }, 200, origin)
 
         elif url.path == "/api/gdrive/status":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
             cfg = load_config()
             vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
             tokens = load_tokens()
@@ -1948,6 +2050,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             self._send_json(res, 200, origin)
 
         elif url.path in ("/api/sync/providers", "/api/sync/status"):
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
             cfg = load_config()
             sync_cfg = cfg.get("sync", {})
             tokens = load_tokens()
@@ -1956,10 +2061,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             def mask_token(val):
                 if not val:
                     return ""
-                s = str(val).strip()
-                if len(s) <= 8:
-                    return "••••••••"
-                return s[:4] + "••••" + s[-4:]
+                return "••••••••"
 
             gh = sync_cfg.get("github", {}).copy()
             gh_token_clean = gh.get("token", "")
@@ -1972,7 +2074,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             gl["token"] = mask_token(gl_token_clean)
 
             sh = sync_cfg.get("safehost", {}).copy()
-            sh_token_clean = sh.get("auth_token", "")
+            sh_token_clean = sh.get("auth_token", "") or sh.get("token", "")
             sh["has_token"] = bool(sh_token_clean)
             sh["auth_token"] = mask_token(sh_token_clean)
 
@@ -2239,10 +2341,18 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             return
 
         elif url.path == "/api/config":
-            updated = save_config(body)
-            self._send_json({"success": True, "config": updated}, 200, origin)
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
+            cfg = load_config()
+            _deep_merge_config(cfg, body, preserve_secrets=True)
+            save_config(cfg)
+            self._send_json({"success": True, "config": redact_config(cfg)}, 200, origin)
 
         elif url.path == "/api/gdrive/auth-url":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
             cfg = load_config()
             client_id = cfg["gdrive"]["client_id"].strip()
             if not client_id:
@@ -2265,6 +2375,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             self._send_json({"auth_url": auth_url, "launched": launched}, 200, origin)
 
         elif url.path == "/api/gdrive/disconnect":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
             if DEFAULT_TOKEN_PATH.exists():
                 DEFAULT_TOKEN_PATH.unlink()
             cfg = load_config()
@@ -2273,6 +2386,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             self._send_json({"success": True, "message": "Google Drive disconnected"}, 200, origin)
 
         elif url.path == "/api/gdrive/sync":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
             cfg = load_config()
             vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
             if not vault_path.exists():
@@ -2315,6 +2431,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": f"Google Drive sync failed: {str(e)}"}, 500, origin)
 
         elif url.path == "/api/gdrive/sync-push":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
             cfg = load_config()
             vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
             if not vault_path.exists():
@@ -2339,6 +2458,10 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": f"Push failed: {str(e)}"}, 500, origin)
 
         elif url.path == "/api/gdrive/sync-pull":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
+            sess = self._get_active_session()
             cfg = load_config()
             vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
             try:
@@ -2354,10 +2477,10 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
 
                 unlocked_updated = False
                 items_count = downloaded_envelope.get("meta", {}).get("item_count", 0)
-                if current_session["unlocked"] and current_session.get("derived_key"):
+                if sess.get("unlocked") and sess.get("derived_key"):
                     try:
-                        decrypted, _, _ = decrypt_vault(downloaded_envelope, key=current_session["derived_key"])
-                        current_session["vault"] = decrypted
+                        decrypted, _, _ = decrypt_vault(downloaded_envelope, key=sess["derived_key"])
+                        sess["vault"] = decrypted
                         unlocked_updated = True
                         items_count = len(decrypted.get("items", []))
                     except Exception as de:
@@ -2380,7 +2503,10 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         # MULTI-CLOUD SYNC CONTROLS: GITHUB, GITLAB, SAFEHOST, GDRIVE
         # ----------------------------------------------------------------------
         elif url.path == "/api/sync/provider/select":
-            req_data = self._read_json()
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
+            req_data = body
             provider = req_data.get("provider", "gdrive").lower().strip()
             if provider not in ("gdrive", "github", "gitlab", "safehost"):
                 self._send_json({"error": "Invalid provider. Supported: gdrive, github, gitlab, safehost"}, 400, origin)
@@ -2393,7 +2519,10 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             self._send_json({"success": True, "active_provider": provider, "message": f"Active sync provider set to {provider}"}, 200, origin)
 
         elif url.path == "/api/sync/config":
-            req_data = self._read_json()
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
+            req_data = body
             cfg = load_config()
             if "sync" not in cfg:
                 cfg["sync"] = {}
@@ -2403,9 +2532,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 if provider not in cfg["sync"]:
                     cfg["sync"][provider] = {}
                 p_cfg = req_data.get("config", {})
-                for k, v in p_cfg.items():
-                    if v is not None and "••••" not in str(v):
-                        cfg["sync"][provider][k] = v
+                _deep_merge_config(cfg["sync"][provider], p_cfg, preserve_secrets=True)
                 if "enabled" in req_data:
                     cfg["sync"][provider]["enabled"] = bool(req_data["enabled"])
 
@@ -2420,6 +2547,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             self._send_json({"success": True, "message": "Cloud sync settings saved successfully"}, 200, origin)
 
         elif url.path == "/api/sync/push":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
             cfg = load_config()
             vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
             if not vault_path.exists():
@@ -2439,16 +2569,20 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": f"Push to cloud failed: {str(e)}"}, 500, origin)
 
         elif url.path == "/api/sync/pull":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
+            sess = self._get_active_session()
             cfg = load_config()
             vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
             try:
                 downloaded_envelope, provider_name = sync_pull_active(cfg, vault_path)
                 unlocked_updated = False
                 items_count = downloaded_envelope.get("meta", {}).get("item_count", 0)
-                if current_session["unlocked"] and current_session.get("derived_key"):
+                if sess.get("unlocked") and sess.get("derived_key"):
                     try:
-                        decrypted, _, _ = decrypt_vault(downloaded_envelope, key=current_session["derived_key"])
-                        current_session["vault"] = decrypted
+                        decrypted, _, _ = decrypt_vault(downloaded_envelope, key=sess["derived_key"])
+                        sess["vault"] = decrypted
                         unlocked_updated = True
                         items_count = len(decrypted.get("items", []))
                     except Exception as de:
@@ -2467,7 +2601,10 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": f"Pull from cloud failed: {str(e)}"}, 500, origin)
 
         elif url.path == "/api/sync/test":
-            req_data = self._read_json()
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
+            req_data = body
             provider = req_data.get("provider", "").lower()
             token = req_data.get("token", "").strip()
             # If token is masked or omitted, pull stored token from config
@@ -2497,18 +2634,19 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": f"Connection test failed: {str(e)}"}, 400, origin)
 
         elif url.path == "/api/vault/import":
-            if not current_session["unlocked"]:
-                self._send_json({"error": "Vault is locked. Unlock before importing."}, 401, origin)
-                return
             if not self._validate_session_token():
                 self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
+            sess = self._get_active_session()
+            if not sess.get("unlocked"):
+                self._send_json({"error": "Vault is locked. Unlock before importing."}, 401, origin)
                 return
             imported_items = body.get("items", [])
             if not isinstance(imported_items, list):
                 self._send_json({"error": "Invalid items list payload"}, 400, origin)
                 return
 
-            existing_items = current_session["vault"].get("items", [])
+            existing_items = sess["vault"].get("items", [])
             existing_ids = {it.get("id") for it in existing_items if it.get("id")}
             count = 0
             for item in imported_items:
@@ -2518,21 +2656,15 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 existing_ids.add(item["id"])
                 count += 1
 
-            current_session["vault"]["items"] = existing_items
-            current_session["vault"]["updated_at"] = int(time.time())
+            sess["vault"]["items"] = existing_items
+            sess["vault"]["updated_at"] = int(time.time())
 
             cfg = load_config()
+            self._save_session_vault(sess, cfg["vault"]["auto_backup"])
             vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
-            envelope, _, _ = encrypt_vault(
-                current_session["vault"],
-                key=current_session["derived_key"],
-                salt=current_session["salt"],
-                iterations=cfg["security"]["kdf_iterations"]
-            )
-            write_envelope_atomically(vault_path, envelope, cfg["vault"]["auto_backup"])
 
             auto_synced = False
-            if cfg["gdrive"]["enabled"] and load_tokens():
+            if not sess.get("username") and cfg["gdrive"]["enabled"] and load_tokens():
                 try:
                     token = gdrive_get_valid_token(cfg)
                     gdrive_upload_vault(token, vault_path, cfg["gdrive"]["target_folder"])
@@ -2661,6 +2793,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                             "salt": salt,
                             "vault": decrypted,
                             "totp_secret": totp_secret,
+                            "failed_attempts": 0,
                             "expires_at": time.time() + 300
                         }
                     reset_rate_limit(rl_key)
@@ -2716,34 +2849,63 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                     temp_2fa_sessions.pop(temp_token, None)
                     self._send_json({"error": "2FA session expired. Please sign in again."}, 401, origin)
                     return
+                username_2fa = sess_2fa["username"]
+                totp_secret_2fa = sess_2fa["totp_secret"]
 
-            if not verify_totp(sess_2fa["totp_secret"], totp_code):
+            rl_key = f"2fa:{username_2fa.lower()}"
+            lock_rem = check_rate_limit(rl_key)
+            if lock_rem > 0:
+                self._send_json({
+                    "error": f"Too many failed 2FA attempts. Rate limited for security. Retry in {lock_rem}s."
+                }, 429, origin)
+                return
+
+            if not verify_totp(totp_secret_2fa, totp_code):
+                invalidated = False
+                with state_lock:
+                    cur_2fa = temp_2fa_sessions.get(temp_token)
+                    if cur_2fa:
+                        cur_2fa["failed_attempts"] = cur_2fa.get("failed_attempts", 0) + 1
+                        if cur_2fa["failed_attempts"] >= 5:
+                            temp_2fa_sessions.pop(temp_token, None)
+                            invalidated = True
+                record_failed_attempt(rl_key)
+                lock_rem = check_rate_limit(rl_key)
+                if invalidated or lock_rem > 0:
+                    self._send_json({
+                        "error": f"Too many failed 2FA attempts. Please sign in again."
+                    }, 429, origin)
+                    return
                 self._send_json({"error": "Invalid 2FA Authenticator code"}, 401, origin)
                 return
 
-            # Verification success - promote to active session
+            # Verification success - promote to active session atomically
             session_token = secrets.token_hex(32)
-            sess = {
-                "username": sess_2fa["username"],
-                "unlocked": True,
-                "derived_key": sess_2fa["derived_key"],
-                "salt": sess_2fa["salt"],
-                "vault": sess_2fa["vault"],
-                "session_token": session_token,
-                "token_created_at": now,
-                "master_password": None
-            }
             with state_lock:
-                temp_2fa_sessions.pop(temp_token, None)
+                promoted = temp_2fa_sessions.pop(temp_token, None)
+                if not promoted or promoted.get("expires_at", 0) < time.time():
+                    self._send_json({"error": "2FA session expired. Please sign in again."}, 401, origin)
+                    return
+                sess = {
+                    "username": promoted["username"],
+                    "unlocked": True,
+                    "derived_key": promoted["derived_key"],
+                    "salt": promoted["salt"],
+                    "vault": promoted["vault"],
+                    "session_token": session_token,
+                    "token_created_at": time.time(),
+                    "master_password": None
+                }
                 active_sessions[session_token] = sess
+            reset_rate_limit(rl_key)
 
             self._send_json({
                 "success": True,
                 "token": session_token,
                 "session_token": session_token,
-                "username": sess_2fa["username"],
-                "items": sess_2fa["vault"].get("items", []),
-                "folders": sess_2fa["vault"].get("folders", [])
+                "username": promoted["username"],
+                "items": promoted["vault"].get("items", []),
+                "folders": promoted["vault"].get("folders", [])
             }, 200, origin)
 
         elif url.path == "/api/auth/2fa/setup":
@@ -2776,9 +2938,13 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 return
             sess = self._get_active_session()
             username = sess.get("username")
+            if not sess.get("unlocked") or not username:
+                self._send_json({"error": "No user session"}, 401, origin)
+                return
             code = str(body.get("code", "")).strip()
 
-            setup = temp_2fa_setups.get(username)
+            with state_lock:
+                setup = temp_2fa_setups.get(username)
             if not setup or setup.get("expires_at", 0) < time.time():
                 self._send_json({"error": "2FA setup session expired. Please start setup again."}, 400, origin)
                 return
@@ -2790,14 +2956,15 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
 
             init_db()
             now = time.time()
-            with get_db() as conn:
-                conn.execute(
-                    "UPDATE users SET totp_secret = ?, totp_enabled = 1, updated_at = ? WHERE username = ?",
-                    (secret, now, username)
-                )
+            with _db_lock:
+                with get_db() as conn:
+                    conn.execute(
+                        "UPDATE users SET totp_secret = ?, totp_enabled = 1, updated_at = ? WHERE username = ?",
+                        (secret, now, username)
+                    )
 
-            if username in temp_2fa_setups:
-                del temp_2fa_setups[username]
+            with state_lock:
+                temp_2fa_setups.pop(username, None)
 
             self._send_json({
                 "success": True,
@@ -2810,28 +2977,35 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 return
             sess = self._get_active_session()
             username = sess.get("username")
-            code = str(body.get("code", "")).strip()
+            if not sess.get("unlocked") or not username:
+                self._send_json({"error": "No user session"}, 401, origin)
+                return
+            code = str(body.get("code", "")).strip() if body.get("code") is not None else ""
+            if not code:
+                self._send_json({"error": "Current 2FA code is required"}, 400, origin)
+                return
 
             init_db()
             with get_db() as conn:
                 cursor = conn.execute("SELECT totp_secret, totp_enabled FROM users WHERE username = ?", (username,))
                 row = cursor.fetchone()
 
-            if not row or not row[0]:
+            if not row or not row[0] or not row[1]:
                 self._send_json({"error": "2FA is not enabled"}, 400, origin)
                 return
 
             secret = row[0]
-            if code and not verify_totp(secret, code):
-                self._send_json({"error": "Invalid 2FA code"}, 400, origin)
+            if not verify_totp(secret, code):
+                self._send_json({"error": "Invalid 2FA code"}, 401, origin)
                 return
 
             now = time.time()
-            with get_db() as conn:
-                conn.execute(
-                    "UPDATE users SET totp_secret = NULL, totp_enabled = 0, updated_at = ? WHERE username = ?",
-                    (now, username)
-                )
+            with _db_lock:
+                with get_db() as conn:
+                    conn.execute(
+                        "UPDATE users SET totp_secret = NULL, totp_enabled = 0, updated_at = ? WHERE username = ?",
+                        (now, username)
+                    )
 
             self._send_json({
                 "success": True,
@@ -2840,14 +3014,16 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
 
         elif url.path in ("/api/auth/logout", "/api/auth/signout"):
             token = self._extract_token()
-            if token in active_sessions:
-                del active_sessions[token]
-            if current_session.get("session_token") == token:
-                current_session["unlocked"] = False
-                current_session["derived_key"] = None
-                current_session["vault"] = None
-                current_session["session_token"] = None
-                current_session["username"] = None
+            with state_lock:
+                if token and token in active_sessions:
+                    del active_sessions[token]
+                cur_tok = current_session.get("session_token")
+                if token and cur_tok and secrets.compare_digest(cur_tok, token):
+                    current_session["unlocked"] = False
+                    current_session["derived_key"] = None
+                    current_session["vault"] = None
+                    current_session["session_token"] = None
+                    current_session["username"] = None
             self._send_json({"success": True, "message": "Signed out successfully"}, 200, origin)
 
         elif url.path == "/api/vault/init":
@@ -2972,6 +3148,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                                 "salt": salt,
                                 "vault": decrypted,
                                 "totp_secret": totp_secret,
+                                "failed_attempts": 0,
                                 "expires_at": time.time() + 300
                             }
                         reset_rate_limit(rl_key)
@@ -3012,8 +3189,8 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 }, 200, origin)
                 return
 
-            if now < unlock_rate_limiter["lockout_until"]:
-                remaining = int(unlock_rate_limiter["lockout_until"] - now) + 1
+            remaining = check_single_user_rate_limit()
+            if remaining > 0:
                 self._send_json({
                     "error": f"Too many failed unlock attempts. Rate limited for security. Retry in {remaining}s."
                 }, 429, origin)
@@ -3028,10 +3205,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 with open(vault_path, "r", encoding="utf-8") as f:
                     envelope = json.load(f)
                 decrypted, key, salt = decrypt_vault(envelope, master_pass)
-                
+
                 # Reset rate limiter on success
-                unlock_rate_limiter["failed_attempts"] = 0
-                unlock_rate_limiter["lockout_until"] = 0.0
+                reset_single_user_rate_limit()
 
                 session_token = secrets.token_hex(32)
                 sess = {
@@ -3055,20 +3231,24 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                     "folders": decrypted.get("folders", [])
                 }, 200, origin)
             except Exception:
-                unlock_rate_limiter["failed_attempts"] += 1
-                attempts = unlock_rate_limiter["failed_attempts"]
-                if attempts >= 5:
-                    penalty = min(300, 2 ** (attempts - 4) * 5)
-                    unlock_rate_limiter["lockout_until"] = now + penalty
-                    print(f"[Security Alert] Brute-force threshold reached ({attempts} failed attempts). Locked for {penalty}s.")
+                penalty = record_single_user_failed_attempt()
+                if penalty > 0:
+                    self._send_json({
+                        "error": f"Too many failed unlock attempts. Rate limited for security. Retry in {penalty}s."
+                    }, 429, origin)
+                    return
                 self._send_json({"error": "Invalid master password or corrupted envelope"}, 401, origin)
 
         elif url.path == "/api/vault/lock":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
             token = self._extract_token()
             with state_lock:
                 if token in active_sessions:
                     del active_sessions[token]
-                if not token or current_session.get("session_token") == token:
+                cur_tok = current_session.get("session_token")
+                if cur_tok and secrets.compare_digest(cur_tok, token):
                     current_session["unlocked"] = False
                     current_session["derived_key"] = None
                     current_session["salt"] = None

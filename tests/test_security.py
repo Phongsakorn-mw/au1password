@@ -241,6 +241,292 @@ def run_tests():
     except Exception as e:
         log_test("Session Hygiene: Clipboard & Inactivity auto-lock", False, str(e))
 
+    # Helpers for live negative security tests
+    import time
+    import hmac
+    import hashlib
+    import struct
+    import base64
+    import socket
+    import subprocess
+    import tempfile
+    import shutil
+    import threading
+    import urllib.request
+    import urllib.error
+
+    def http_json(url, method="GET", payload=None, headers=None):
+        hdrs = {"Content-Type": "application/json"} if payload is not None else {}
+        if headers:
+            hdrs.update(headers)
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                raw = resp.read().decode("utf-8")
+                return resp.status, json.loads(raw) if raw else {}
+        except urllib.error.HTTPError as he:
+            raw = he.read().decode("utf-8")
+            try:
+                return he.code, json.loads(raw) if raw else {}
+            except Exception:
+                return he.code, {"error": raw}
+
+    def totp_now(secret):
+        clean = secret.strip().replace(" ", "").upper()
+        clean += "=" * ((8 - len(clean) % 8) % 8)
+        key = base64.b32decode(clean, casefold=True)
+        counter = struct.pack(">Q", int(time.time() // 30))
+        digest = hmac.new(key, counter, hashlib.sha1).digest()
+        offset = digest[19] & 0x0F
+        val = (
+            ((digest[offset] & 0x7F) << 24)
+            | ((digest[offset + 1] & 0xFF) << 16)
+            | ((digest[offset + 2] & 0xFF) << 8)
+            | (digest[offset + 3] & 0xFF)
+        ) % 1_000_000
+        return f"{val:06d}"
+
+    # Test 18: /api/auth/2fa/verify Rate Limiting & temp_token Invalidation
+    try:
+        base = "http://127.0.0.1:8765"
+        uname = f"sec2fa_{int(time.time() * 1000) % 1000000}"
+        upass = "SecTestPass!2026"
+        st, reg = http_json(f"{base}/api/auth/register", "POST", {"username": uname, "password": upass})
+        assert st == 200 and reg.get("session_token"), f"Register failed: {st} {reg}"
+        tok = reg["session_token"]
+
+        st, setup = http_json(f"{base}/api/auth/2fa/setup", "POST", {}, {"Authorization": f"Bearer {tok}"})
+        assert st == 200 and setup.get("secret"), f"2FA setup failed: {st} {setup}"
+        secret_2fa = setup["secret"]
+
+        st, en = http_json(f"{base}/api/auth/2fa/enable", "POST", {"code": totp_now(secret_2fa)}, {"Authorization": f"Bearer {tok}"})
+        assert st == 200 and en.get("success"), f"2FA enable failed: {st} {en}"
+
+        # Test disable bypass rejection on /api/auth/2fa/disable (unauthenticated + empty + wrong code)
+        st_dis_unauth, _ = http_json(f"{base}/api/auth/2fa/disable", "POST", {"code": "123456"})
+        assert st_dis_unauth == 401, f"Unauthenticated 2FA disable was not rejected: {st_dis_unauth}"
+        st_dis_empty, _ = http_json(f"{base}/api/auth/2fa/disable", "POST", {}, {"Authorization": f"Bearer {tok}"})
+        assert st_dis_empty in (400, 401), f"Empty 2FA disable was not rejected: {st_dis_empty}"
+        with open("app/index.html", "r", encoding="utf-8") as f:
+            ui_2fa_html = f.read()
+        assert "function disable2fa()" in ui_2fa_html and "prompt(" in ui_2fa_html and "JSON.stringify({ code })" in ui_2fa_html, "disable2fa UI must prompt for code and send { code }"
+
+        # Login to get temp_token
+        st, login_res = http_json(f"{base}/api/auth/login", "POST", {"username": uname, "password": upass})
+        assert st == 200 and login_res.get("requires_2fa") and login_res.get("temp_token"), f"2FA challenge failed: {login_res}"
+        tmp_tok = login_res["temp_token"]
+
+        valid_totp = totp_now(secret_2fa)
+        wrong_totp = "111111" if valid_totp != "111111" else "222222"
+        statuses = []
+        for _ in range(5):
+            st_v, _ = http_json(f"{base}/api/auth/2fa/verify", "POST", {"temp_token": tmp_tok, "totp_code": wrong_totp})
+            statuses.append(st_v)
+
+        assert all(s in (401, 429) for s in statuses), f"Unexpected verify statuses: {statuses}"
+        assert 429 in statuses, f"Expected 429 lockout on repeated wrong 2FA codes, got {statuses}"
+
+        # Reusing invalidated temp_token with valid code must fail
+        st_reuse, _ = http_json(f"{base}/api/auth/2fa/verify", "POST", {"temp_token": tmp_tok, "totp_code": valid_totp})
+        assert st_reuse in (401, 429), f"Invalidated temp_token still worked: {st_reuse}"
+
+        # Re-login to obtain new temp_token; per-user 2FA rate limit must still block verify with 429
+        st_re, login_res2 = http_json(f"{base}/api/auth/login", "POST", {"username": uname, "password": upass})
+        assert st_re == 200 and login_res2.get("temp_token")
+        st_rl, _ = http_json(f"{base}/api/auth/2fa/verify", "POST", {"temp_token": login_res2["temp_token"], "totp_code": valid_totp})
+        assert st_rl == 429, f"Expected 429 rate limit across fresh temp_token, got {st_rl}"
+
+        log_test("2FA Brute-Force Defense: /api/auth/2fa/verify rate limits & invalidates temp_token", True)
+    except Exception as e:
+        log_test("2FA Brute-Force Defense: /api/auth/2fa/verify rate limits & invalidates temp_token", False, str(e))
+
+    # Test 19: Thread-safe Single-User unlock_rate_limiter under concurrent requests & Extension Bypass Defense
+    iso_dir = tempfile.mkdtemp(prefix="au1_sec_iso_")
+    iso_proc = None
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            iso_port = s.getsockname()[1]
+        iso_env = os.environ.copy()
+        iso_env["AU1_DATA_DIR"] = iso_dir
+        iso_env["PORT"] = str(iso_port)
+        iso_proc = subprocess.Popen(
+            [sys.executable, str(Path("app/server.py").resolve()), "--headless"],
+            env=iso_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL
+        )
+        iso_base = f"http://127.0.0.1:{iso_port}"
+        ready = False
+        for _ in range(40):
+            try:
+                st_r, _ = http_json(f"{iso_base}/api/vault/status")
+                if st_r == 200:
+                    ready = True
+                    break
+            except Exception:
+                time.sleep(0.1)
+        assert ready, "Isolated server did not become ready"
+
+        st_init, init_res = http_json(f"{iso_base}/api/vault/init", "POST", {"password": "SingleUserMaster!99"})
+        assert st_init == 200 and init_res.get("token"), f"Single-user init failed: {st_init} {init_res}"
+        single_token = init_res["token"]
+
+        # Save an item while unlocked in single-user mode
+        st_save, _ = http_json(
+            f"{iso_base}/api/vault/items",
+            "POST",
+            {"items": [{"id": "ext-test-1", "title": "Bank Secret", "password": "pw"}]},
+            {"Authorization": f"Bearer {single_token}"}
+        )
+        assert st_save == 200, f"Single-user save failed: {st_save}"
+
+        # Test 20 (run against unlocked single-user server): Unauthenticated chrome-extension://* bypass & token leak
+        try:
+            mal_hdrs = {"Origin": "chrome-extension://malicious-ext-id"}
+            st_vs, vs_body = http_json(f"{iso_base}/api/vault/status", "GET", None, mal_hdrs)
+            assert st_vs == 200, f"Expected 200 on status, got {st_vs}"
+            assert "session_token" not in vs_body, f"Leaked session_token to chrome-extension origin: {vs_body}"
+            assert vs_body.get("unlocked") is False, f"Unauthenticated status leaked unlocked=True: {vs_body}"
+
+            for ep, mth, pl in [
+                ("/api/vault/items", "GET", None),
+                ("/api/vault/items", "POST", {"items": []}),
+                ("/api/config", "GET", None),
+                ("/api/config", "POST", {"security": {"kdf_iterations": 1}}),
+                ("/api/sync/status", "GET", None),
+                ("/api/gdrive/status", "GET", None),
+                ("/api/vault/lock", "POST", {}),
+            ]:
+                st_mal, _ = http_json(f"{iso_base}{ep}", mth, pl, mal_hdrs)
+                assert st_mal == 401, f"Malicious chrome-extension origin bypassed auth on {mth} {ep}: got {st_mal}"
+
+            # Legitimate token still works
+            st_ok, ok_body = http_json(
+                f"{iso_base}/api/vault/items",
+                "GET",
+                None,
+                {"Authorization": f"Bearer {single_token}"}
+            )
+            assert st_ok == 200 and len(ok_body.get("items", [])) == 1, f"Legitimate token failed after malicious attempts: {st_ok}"
+
+            # Spoofed Origin query-string bypass check
+            st_spoof, _ = http_json(f"{iso_base}/api/vault/status", "GET", None, {"Origin": "https://evil.com?.onrender.com"})
+            assert st_spoof == 403, f"Spoofed origin should be rejected with 403, got {st_spoof}"
+
+            log_test("Extension Auth Hardening: chrome-extension://* gets no token leak and 401 without Bearer", True)
+        except Exception as e:
+            log_test("Extension Auth Hardening: chrome-extension://* gets no token leak and 401 without Bearer", False, str(e))
+
+        # Test 21: Config, Sync & GDrive Auth Enforcement + Secret Redaction (using isolated server)
+        try:
+            unauth_endpoints = [
+                ("GET", "/api/config", None),
+                ("POST", "/api/config", {"security": {"kdf_iterations": 1000}}),
+                ("GET", "/api/gdrive/status", None),
+                ("GET", "/api/sync/status", None),
+                ("GET", "/api/sync/providers", None),
+                ("POST", "/api/sync/provider/select", {"provider": "github"}),
+                ("POST", "/api/sync/config", {"provider": "github", "config": {"token": "evil"}}),
+                ("POST", "/api/sync/push", {}),
+                ("POST", "/api/sync/pull", {}),
+                ("POST", "/api/sync/test", {"provider": "github"}),
+                ("POST", "/api/gdrive/auth-url", {}),
+                ("POST", "/api/gdrive/disconnect", {}),
+                ("POST", "/api/gdrive/sync", {}),
+                ("POST", "/api/gdrive/sync-push", {}),
+                ("POST", "/api/gdrive/sync-pull", {}),
+            ]
+            for mth, ep, pl in unauth_endpoints:
+                st_u, _ = http_json(f"{iso_base}{ep}", mth, pl)
+                assert st_u == 401, f"Unauthenticated {mth} {ep} returned {st_u}, expected 401"
+
+            auth_hdr = {"Authorization": f"Bearer {single_token}"}
+            raw_cs = "GOCSPX-super-secret-value-999"
+            raw_gh = "ghp_superSecretGitHubPat12345"
+            raw_gl = "glpat-superSecretGitLabPat678"
+            raw_sh = "sh_superSecretBearerToken555"
+
+            st_cfg_post, cfg_post_res = http_json(
+                f"{iso_base}/api/config",
+                "POST",
+                {
+                    "gdrive": {"client_id": "cid-123", "client_secret": raw_cs},
+                    "sync": {
+                        "github": {"token": raw_gh, "repo": "user/vault"},
+                        "gitlab": {"token": raw_gl, "project_id": "42"},
+                        "safehost": {"auth_token": raw_sh, "endpoint_url": "https://vault.example.com"},
+                    },
+                },
+                auth_hdr
+            )
+            assert st_cfg_post == 200, f"Authenticated POST /api/config failed: {st_cfg_post} {cfg_post_res}"
+            post_dump = json.dumps(cfg_post_res)
+            for s_val in (raw_cs, raw_gh, raw_gl, raw_sh):
+                assert s_val not in post_dump, f"POST /api/config leaked raw secret {s_val}"
+
+            st_cfg_get, cfg_get_res = http_json(f"{iso_base}/api/config", "GET", None, auth_hdr)
+            assert st_cfg_get == 200, f"Authenticated GET /api/config failed: {st_cfg_get}"
+            get_dump = json.dumps(cfg_get_res)
+            for s_val in (raw_cs, raw_gh, raw_gl, raw_sh):
+                assert s_val not in get_dump, f"GET /api/config leaked raw secret {s_val}"
+            assert cfg_get_res.get("gdrive", {}).get("client_secret_configured") is True, f"Missing client_secret_configured flag: {cfg_get_res.get('gdrive')}"
+
+            # Partial update with empty/masked secret must preserve stored secret & other sections
+            st_cfg_upd, cfg_upd_res = http_json(
+                f"{iso_base}/api/config",
+                "POST",
+                {"gdrive": {"client_id": "cid-456", "client_secret": ""}, "security": {"kdf_iterations": 650000}},
+                auth_hdr
+            )
+            assert st_cfg_upd == 200
+            assert cfg_upd_res.get("config", {}).get("gdrive", {}).get("client_secret_configured") is True, "Partial config update wiped client_secret!"
+            assert cfg_upd_res.get("config", {}).get("security", {}).get("kdf_iterations") == 650000
+
+            st_sync, sync_res = http_json(f"{iso_base}/api/sync/status", "GET", None, auth_hdr)
+            assert st_sync == 200
+            sync_dump = json.dumps(sync_res)
+            for s_val in (raw_cs, raw_gh, raw_gl, raw_sh):
+                assert s_val not in sync_dump, f"GET /api/sync/status leaked raw secret {s_val}"
+
+            log_test("Endpoint Auth & Secret Redaction: Config, Sync & GDrive require Bearer and redact secrets", True)
+        except Exception as e:
+            log_test("Endpoint Auth & Secret Redaction: Config, Sync & GDrive", False, str(e))
+
+        # Lock first, then fire concurrent wrong-password unlock attempts
+        http_json(f"{iso_base}/api/vault/lock", "POST", {}, {"Authorization": f"Bearer {single_token}"})
+
+        unlock_codes = []
+        lock_list = threading.Lock()
+        def attempt_wrong_unlock():
+            code, _ = http_json(f"{iso_base}/api/vault/unlock", "POST", {"password": "WrongPassword!"})
+            with lock_list:
+                unlock_codes.append(code)
+
+        threads = [threading.Thread(target=attempt_wrong_unlock) for _ in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+
+        assert all(c in (401, 429) for c in unlock_codes), f"Unexpected status codes during concurrent unlock: {unlock_codes}"
+        assert 429 in unlock_codes, f"Expected 429 lockout during concurrent brute-force, got {unlock_codes}"
+        st_after, _ = http_json(f"{iso_base}/api/vault/unlock", "POST", {"password": "SingleUserMaster!99"})
+        assert st_after == 429, f"Expected 429 even with correct password during lockout, got {st_after}"
+
+        log_test("Concurrency Hardening: Thread-safe single-user unlock_rate_limiter triggers 429 cleanly", True)
+    except Exception as e:
+        log_test("Concurrency Hardening: Thread-safe single-user unlock_rate_limiter", False, str(e))
+    finally:
+        if iso_proc:
+            iso_proc.terminate()
+            try:
+                iso_proc.wait(timeout=2)
+            except Exception:
+                iso_proc.kill()
+        shutil.rmtree(iso_dir, ignore_errors=True)
+
     return passed, failed, errors
 
 if __name__ == "__main__":

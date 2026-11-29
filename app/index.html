@@ -6873,16 +6873,22 @@
   }
 
   async function disable2fa() {
-    const confirmMsg = currentLang === "th"
-      ? "คุณแน่ใจหรือไม่ว่าต้องการปิดใช้งาน 2FA? การเข้าสู่ระบบหลังจากนี้จะไม่ต้องใช้รหัสจาก Authenticator"
-      : "Are you sure you want to disable 2FA? Subsequent sign-ins will not require Authenticator codes.";
-    if (!confirm(confirmMsg)) return;
+    const promptMsg = currentLang === "th"
+      ? "กรุณากรอกรหัส 2FA 6 หลักปัจจุบันจากแอป Authenticator เพื่อยืนยันการปิดใช้งาน:"
+      : "Enter your current 6-digit Authenticator TOTP code to disable 2FA:";
+    const rawCode = prompt(promptMsg);
+    if (rawCode === null) return;
+    const code = rawCode.trim();
+    if (!/^\d{6}$/.test(code)) {
+      showToast(currentLang === "th" ? "กรุณากรอกรหัสตัวเลข 6 หลักที่ถูกต้อง" : "Please enter a valid 6-digit 2FA code");
+      return;
+    }
 
     try {
       const res = await fetch("/api/auth/2fa/disable", {
         method: "POST",
         headers: getAuthHeaders(),
-        body: JSON.stringify({})
+        body: JSON.stringify({ code })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to disable 2FA");
