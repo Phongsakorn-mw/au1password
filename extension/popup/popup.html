@@ -33,7 +33,7 @@
             <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
           </svg>
         </button>
-        <a href="https://au1password.onrender.com" target="_blank" class="btn-icon" id="linkOpenApp" title="Open Web App">
+        <a href="https://au1password.onrender.com" target="_blank" rel="noopener noreferrer" class="btn-icon" id="linkOpenApp" title="Open Web App">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
             <polyline points="15 3 21 3 21 9"/>
@@ -71,8 +71,10 @@
           <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
         </svg>
       </div>
-      <p style="font-size: 13px; font-weight: 600; margin: 8px 0 2px 0;">Unlock <span style="color:#3B82F6;">Au1</span>Password</p>
-      <p id="unlockSubtitle" style="font-size: 11px; color: var(--muted); margin: 0 0 12px 0;">Enter your master password to unlock.</p>
+      <p id="unlockHeading" style="font-size: 13px; font-weight: 600; margin: 8px 0 2px 0;">Unlock <span style="color:#3B82F6;">Au1</span>Password</p>
+      <p id="unlockSubtitle" style="font-size: 11px; color: var(--muted); margin: 0 0 10px 0;">Enter your master password to unlock.</p>
+
+      <div id="popupLockReasonBanner" class="lock-reason-banner" style="display: none;"></div>
 
       <form id="popupUnlockForm" novalidate style="width: 100%;">
         <!-- Remembered Account Badge (Displayed on subsequent unlocks) -->
@@ -93,12 +95,22 @@
           <input type="password" id="popupMasterPass" placeholder="Master Password" autocomplete="current-password" autofocus>
           <button type="submit" class="btn-primary" id="btnPopupUnlock">Unlock</button>
         </div>
+        <div id="confirmPassWrapper" style="display: none; margin-top: 8px;">
+          <input type="password" id="popupConfirmPass" placeholder="Confirm Master Password" autocomplete="new-password" style="width: 100%; box-sizing: border-box; padding: 7px 10px; font-size: 12px; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.14); border-radius: 6px; color: #fff;">
+        </div>
         <div id="popup2faWrapper" style="display: none; margin-top: 8px;">
           <input type="text" id="popup2faCode" placeholder="6-digit 2FA Authenticator Code" maxlength="6" inputmode="numeric" autocomplete="one-time-code" style="width: 100%; box-sizing: border-box; padding: 7px 10px; font-size: 13px; text-align: center; letter-spacing: 3px; font-family: monospace; background: rgba(59,130,246,0.1); border: 1px solid #3b82f6; border-radius: 6px; color: #fff;">
+          <div style="margin-top: 5px; text-align: right;">
+            <button type="button" class="btn-text-link" id="btnCancel2fa">Cancel 2FA</button>
+          </div>
         </div>
         <div id="popupUnlockError" class="unlock-error" style="display: none;"></div>
-        <div style="margin-top: 8px; font-size: 10.5px; color: var(--muted); text-align: center;">
-          Server: <span id="currentServerLabel" style="color: #60a5fa;">https://au1password.onrender.com</span>
+        <div id="legacyUpgradeBox" class="legacy-upgrade-box" style="display: none;">
+          <a href="https://au1password.onrender.com" target="_blank" rel="noopener noreferrer" class="btn-secondary legacy-upgrade-link" id="linkLegacyUpgrade">Open Web Vault</a>
+        </div>
+        <div style="margin-top: 8px; display: flex; justify-content: space-between; align-items: center; font-size: 10.5px; color: var(--muted);">
+          <span>Server: <span id="currentServerLabel" style="color: #60a5fa;">https://au1password.onrender.com</span></span>
+          <button type="button" class="btn-text-link" id="btnToggleAuthMode">Create Account</button>
         </div>
       </form>
     </div>
@@ -319,6 +331,18 @@
           </div>
         </div>
 
+        <div class="settings-section-title" style="margin-top: 14px;">Security &amp; Auto-Lock</div>
+        <div style="background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 10px; margin-bottom: 12px;">
+          <label for="settingAutoLockMins" style="font-size: 11px; color: var(--muted); display: block; margin-bottom: 5px;">Auto-Lock Timeout</label>
+          <select id="settingAutoLockMins" class="settings-select">
+            <option value="5">5 minutes</option>
+            <option value="15" selected>15 minutes (Default)</option>
+            <option value="30">30 minutes</option>
+            <option value="60">60 minutes</option>
+            <option value="0">On browser restart (Never timeout)</option>
+          </select>
+        </div>
+
         <div class="settings-section-title" style="margin-top: 14px;">Quick Actions</div>
         <div class="settings-actions-list">
           <button class="btn-danger-outline" id="btnLockVaultNow">
@@ -329,7 +353,7 @@
             <span>Lock Vault Immediately</span>
           </button>
 
-          <a href="https://au1password.onrender.com" target="_blank" class="btn-secondary" id="linkOpenAppSettings" style="text-decoration: none; justify-content: center; margin-top: 6px;">
+          <a href="https://au1password.onrender.com" target="_blank" rel="noopener noreferrer" class="btn-secondary" id="linkOpenAppSettings" style="text-decoration: none; justify-content: center; margin-top: 6px;">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
               <polyline points="15 3 21 3 21 9"/>

@@ -312,7 +312,7 @@
         const errTitle = runtimeErr ? "Extension Connection Error" : "Vault Locked or Offline";
         const errDetail = runtimeErr?.message
           ? escapeHtml(runtimeErr.message)
-          : "Open Au1Password extension icon to unlock with Master Password.";
+          : (res?.error ? escapeHtml(res.error) : "Open Au1Password extension icon to unlock with Master Password.");
         dd.innerHTML = `
           <div style="padding: 12px; text-align: center; color: #94a3b8;">
             <div style="font-weight: 600; color: #f43f5e; margin-bottom: 4px;">${errTitle}</div>
@@ -447,7 +447,7 @@
   }
 
   // Perform form autofill (Targeted to active form/container only, never touching search inputs)
-  function fillAccount(item, originInput) {
+  async function fillAccount(item, originInput) {
     const username = item.username || item.user || "";
     const password = item.password || "";
     const totpSecret = item.totp || "";
@@ -490,36 +490,42 @@
     }
 
     // 3. Fill values
+    let filledAny = false;
     if (username && targetUserInput) {
       targetUserInput.focus();
       targetUserInput.value = username;
       targetUserInput.dispatchEvent(new Event("input", { bubbles: true }));
       targetUserInput.dispatchEvent(new Event("change", { bubbles: true }));
+      filledAny = true;
     }
 
     if (password && targetPassInput) {
       targetPassInput.value = password;
       targetPassInput.dispatchEvent(new Event("input", { bubbles: true }));
       targetPassInput.dispatchEvent(new Event("change", { bubbles: true }));
+      filledAny = true;
     }
 
-    // 4. Handle 2FA TOTP Code Autofill & Clipboard Copy
+    // 4. Fill a visible 2FA input without copying the code to the clipboard
+    let filledOtpToast = false;
     if (totpSecret) {
-      getTotp(totpSecret).then(td => {
-        if (td && td.otp) {
-          const otpCandidates = Array.from(document.querySelectorAll('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="2fa" i], input[id*="otp" i], input[id*="2fa" i], input[placeholder*="code" i], input[placeholder*="otp" i]'));
-          const visibleOtp = otpCandidates.find(isElementVisiblyRendered);
-          if (visibleOtp) {
-            visibleOtp.value = td.otp;
-            visibleOtp.dispatchEvent(new Event("input", { bubbles: true }));
-            visibleOtp.dispatchEvent(new Event("change", { bubbles: true }));
-          }
-          if (navigator.clipboard?.writeText) {
-            navigator.clipboard.writeText(td.otp).catch(() => {});
-          }
-          showInlineToast(`Autofilled & 2FA Code copied: ${td.otp.slice(0, 3)} ${td.otp.slice(3)}`);
+      const td = await getTotp(totpSecret);
+      if (td && td.otp) {
+        const otpCandidates = Array.from(document.querySelectorAll('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="2fa" i], input[id*="otp" i], input[id*="2fa" i], input[placeholder*="code" i], input[placeholder*="otp" i]'));
+        const visibleOtp = otpCandidates.find(isElementVisiblyRendered);
+        if (visibleOtp) {
+          visibleOtp.value = td.otp;
+          visibleOtp.dispatchEvent(new Event("input", { bubbles: true }));
+          visibleOtp.dispatchEvent(new Event("change", { bubbles: true }));
+          filledAny = true;
+          showInlineToast(`Autofilled 2FA code: ${td.otp.slice(0, 3)} ${td.otp.slice(3)}`);
+          filledOtpToast = true;
         }
-      });
+      }
+    }
+
+    if (!filledAny) {
+      return false;
     }
 
     // Check for CAPTCHA
@@ -527,9 +533,10 @@
     if (captchaFrame) {
       showInlineToast("Credentials filled! Please complete the human verification prompt.");
       captchaFrame.scrollIntoView({ behavior: "smooth", block: "center" });
-    } else if (!totpSecret) {
+    } else if (!filledOtpToast) {
       showInlineToast(`Autofilled ${item.title || "credentials"}!`);
     }
+    return true;
   }
 
   // Scan and attach badges (Debounced & Performance Guarded)
@@ -586,8 +593,25 @@
   // Listen for background messages
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.action === "fillCredentials") {
-      fillAccount({ username: msg.username, password: msg.password, totp: msg.totp, title: "Requested Account" });
-      sendResponse({ filled: true });
+      const requestedHost = typeof msg.host === "string" ? msg.host.toLowerCase() : "";
+      const currentHost = (window.location.hostname || "").toLowerCase();
+      if (!requestedHost || requestedHost !== currentHost) {
+        sendResponse({ filled: false, error: "Active website changed before autofill" });
+        return;
+      }
+
+      Promise.resolve(fillAccount({ username: msg.username, password: msg.password, totp: msg.totp, title: "Requested Account" }))
+        .then((didFill) => {
+          if (!didFill) {
+            sendResponse({ filled: false, error: "No login fields found on page" });
+          } else {
+            sendResponse({ filled: true });
+          }
+        })
+        .catch(() => {
+          sendResponse({ filled: false, error: "Autofill failed on page" });
+        });
+      return true;
     }
   });
 
@@ -596,7 +620,7 @@
   // ==============================================================================
   function nativeCryptoRand(min, max) {
     const range = max - min + 1;
-    const maxUint32 = 0xFFFFFFFF;
+    const maxUint32 = 0x100000000;
     const limit = maxUint32 - (maxUint32 % range);
     const buf = new Uint32Array(1);
     let rand;
