@@ -7,23 +7,13 @@
     "storage",
     "activeTab",
     "tabs",
-    "scripting",
+    "alarms",
     "clipboardWrite"
   ],
   "host_permissions": [
     "https://au1password.onrender.com/*",
     "http://127.0.0.1:8765/*",
     "http://localhost:8765/*"
-  ],
-  "web_accessible_resources": [
-    {
-      "resources": [
-        "popup/*",
-        "icons/*",
-        "scripts/*"
-      ],
-      "matches": ["<all_urls>"]
-    }
   ],
   "action": {
     "default_popup": "popup/popup.html",

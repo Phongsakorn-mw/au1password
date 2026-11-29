@@ -251,6 +251,7 @@ function switchTab(tabName) {
     loadSyncStatus();
   } else if (tabName === "settings") {
     updateHealthMetrics();
+    loadAutoLockSetting();
   }
 }
 
@@ -907,6 +908,118 @@ function updateHealthMetrics() {
 }
 
 // LOCK VAULT CONTROLLER & HANDLERS
+const USERNAME_PATTERN = /^[a-zA-Z0-9_.-]{3,32}$/;
+let authMode = "unlock";
+let pending2faTempToken = null;
+let pending2faUsername = "";
+let isSingleUserServer = false;
+
+function isSafeHttpUrl(urlStr) {
+  try {
+    const parsed = new URL(String(urlStr || "").trim());
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch (e) {
+    return false;
+  }
+}
+
+function clearSensitiveAuthInputs() {
+  pending2faTempToken = null;
+  pending2faUsername = "";
+  const passInput = document.getElementById("popupMasterPass");
+  const confirmInput = document.getElementById("popupConfirmPass");
+  const totpInput = document.getElementById("popup2faCode");
+  const totpWrap = document.getElementById("popup2faWrapper");
+  if (passInput) passInput.value = "";
+  if (confirmInput) confirmInput.value = "";
+  if (totpInput) totpInput.value = "";
+  if (totpWrap) totpWrap.style.display = "none";
+}
+
+function showUnlockError(message, { legacyServerUrl = null } = {}) {
+  const errEl = document.getElementById("popupUnlockError");
+  const legacyBox = document.getElementById("legacyUpgradeBox");
+  const legacyLink = document.getElementById("linkLegacyUpgrade");
+
+  if (errEl) {
+    errEl.textContent = message;
+    errEl.style.display = "block";
+  }
+  if (legacyBox) {
+    if (legacyServerUrl && isSafeHttpUrl(legacyServerUrl)) {
+      if (legacyLink) legacyLink.href = new URL(legacyServerUrl).href;
+      legacyBox.style.display = "block";
+    } else {
+      legacyBox.style.display = "none";
+    }
+  }
+}
+
+function hideUnlockNotices() {
+  const errEl = document.getElementById("popupUnlockError");
+  const legacyBox = document.getElementById("legacyUpgradeBox");
+  const bannerEl = document.getElementById("popupLockReasonBanner");
+  if (errEl) errEl.style.display = "none";
+  if (legacyBox) legacyBox.style.display = "none";
+  if (bannerEl) bannerEl.style.display = "none";
+}
+
+function setAuthMode(mode) {
+  authMode = mode === "register" ? "register" : "unlock";
+  clearSensitiveAuthInputs();
+  hideUnlockNotices();
+
+  const heading = document.getElementById("unlockHeading");
+  const subTitle = document.getElementById("unlockSubtitle");
+  const confirmWrap = document.getElementById("confirmPassWrapper");
+  const btnUnlock = document.getElementById("btnPopupUnlock");
+  const btnToggle = document.getElementById("btnToggleAuthMode");
+  const acctBox = document.getElementById("rememberedAccountBox");
+  const inputWrap = document.getElementById("usernameInputWrapper");
+  const userInp = document.getElementById("popupUsername");
+
+  if (authMode === "register") {
+    if (heading) heading.innerHTML = `Create <span style="color:#3B82F6;">ZK</span> Account`;
+    if (subTitle) subTitle.textContent = "Derived locally — your master password never leaves this device.";
+    if (confirmWrap) confirmWrap.style.display = "block";
+    if (btnUnlock) btnUnlock.textContent = "Create Account";
+    if (btnToggle) btnToggle.textContent = "Back to Unlock";
+    if (acctBox) acctBox.style.display = "none";
+    if (inputWrap) inputWrap.style.display = "block";
+    if (userInp) userInp.value = "";
+    setTimeout(() => { if (userInp) userInp.focus(); }, 40);
+    return;
+  }
+
+  if (heading) heading.innerHTML = `Unlock <span style="color:#3B82F6;">Au1</span>Password`;
+  if (confirmWrap) confirmWrap.style.display = "none";
+  if (btnUnlock) btnUnlock.textContent = "Unlock";
+  if (btnToggle) btnToggle.textContent = "Create Account";
+
+  if (isSingleUserServer) {
+    if (acctBox) acctBox.style.display = "none";
+    if (inputWrap) inputWrap.style.display = "none";
+    if (subTitle) subTitle.textContent = "Local single-user vault — enter your master password.";
+  } else if (window.chrome?.storage?.local) {
+    chrome.storage.local.get("lastUsername", (data) => {
+      if (typeof window.updateAccountUI === "function") {
+        window.updateAccountUI(data?.lastUsername || "");
+      }
+    });
+  } else if (typeof window.updateAccountUI === "function") {
+    window.updateAccountUI("");
+  }
+}
+
+function loadAutoLockSetting() {
+  const sel = document.getElementById("settingAutoLockMins");
+  if (!sel || !window.chrome?.runtime?.sendMessage) return;
+  chrome.runtime.sendMessage({ action: "getAutoLockMins" }, (res) => {
+    if (chrome.runtime.lastError || !res || !res.success) return;
+    sel.value = String(res.autoLockMins);
+  });
+}
+
 function setExtensionLockedState(locked) {
   const badge = document.getElementById("vaultStatusBadge");
   const lockedView = document.getElementById("lockedView");
@@ -939,7 +1052,9 @@ function setExtensionLockedState(locked) {
     if (tabVault) tabVault.style.display = "none";
     if (drawer) drawer.style.display = "none";
 
-    if (window.chrome?.storage?.local) {
+    clearSensitiveAuthInputs();
+
+    if (authMode === "unlock" && !isSingleUserServer && window.chrome?.storage?.local) {
       chrome.storage.local.get("lastUsername", (data) => {
         if (data && data.lastUsername && typeof window.updateAccountUI === "function") {
           window.updateAccountUI(data.lastUsername);
@@ -976,9 +1091,11 @@ function setExtensionLockedState(locked) {
 
 function handleLockVault() {
   window._isExplicitlyLocked = true;
+  allItems = [];
+  clearSensitiveAuthInputs();
   setExtensionLockedState(true);
   if (window.chrome?.runtime?.sendMessage) {
-    chrome.runtime.sendMessage({ action: "lock" }, (res) => {
+    chrome.runtime.sendMessage({ action: "lock" }, () => {
       showToast("Vault locked");
     });
   } else {
@@ -986,56 +1103,72 @@ function handleLockVault() {
   }
 }
 
-let pending2faTempToken = null;
+function completeAuthUnlockSuccess(username) {
+  clearSensitiveAuthInputs();
+  hideUnlockNotices();
+  if (username && !isSingleUserServer && username !== "Local Vault" && window.chrome?.storage?.local) {
+    chrome.storage.local.set({ lastUsername: username });
+  }
+  if (username && typeof window.updateAccountUI === "function") {
+    window.updateAccountUI(username);
+  }
+  window._isExplicitlyLocked = false;
+  setExtensionLockedState(false);
+  loadVaultData();
+}
 
-// UNLOCK VAULT
+// UNLOCK / REGISTER / 2FA HANDLER
 function handlePopupUnlock(e) {
-  e.preventDefault();
+  if (e) e.preventDefault();
   const userInput = document.getElementById("popupUsername");
   let username = (userInput ? userInput.value : "").trim();
-  if (!username) {
+  if (!username && !isSingleUserServer && authMode === "unlock") {
     const disp = document.getElementById("displayUsername");
     if (disp) username = disp.textContent.trim();
   }
   const passInput = document.getElementById("popupMasterPass");
+  const confirmInput = document.getElementById("popupConfirmPass");
   const totpWrap = document.getElementById("popup2faWrapper");
   const totpInput = document.getElementById("popup2faCode");
-  const errEl = document.getElementById("popupUnlockError");
   const btnUnlock = document.getElementById("btnPopupUnlock");
 
-  // Step 2: 2FA Verification if temp token is pending
+  // Step 2: 2FA Verification + Local Decryption
   if (pending2faTempToken) {
     const code = (totpInput ? totpInput.value : "").trim();
     if (!code) {
-      errEl.textContent = "Please enter the 6-digit 2FA code";
-      errEl.style.display = "block";
+      showUnlockError("Please enter the 6-digit 2FA code");
       totpInput?.focus();
       return;
     }
+    const password = passInput ? passInput.value : "";
+    if (!password) {
+      clearSensitiveAuthInputs();
+      showUnlockError("Master password missing. Please unlock again.");
+      return;
+    }
+
     btnUnlock.textContent = "Verifying…";
     btnUnlock.disabled = true;
-    errEl.style.display = "none";
+    hideUnlockNotices();
 
-    chrome.runtime.sendMessage({ action: "verify2fa", temp_token: pending2faTempToken, totp_code: code }, (res) => {
+    chrome.runtime.sendMessage({
+      action: "verify2faAndDecrypt",
+      temp_token: pending2faTempToken,
+      totp_code: code,
+      password,
+      username: pending2faUsername || username
+    }, (res) => {
       btnUnlock.textContent = "Unlock";
       btnUnlock.disabled = false;
-      if (res && res.success) {
-        pending2faTempToken = null;
-        if (totpWrap) totpWrap.style.display = "none";
-        if (totpInput) totpInput.value = "";
-        if (username && window.chrome?.storage?.local) {
-          chrome.storage.local.set({ lastUsername: username });
-        }
-        if (typeof window.updateAccountUI === "function") {
-          window.updateAccountUI(username);
-        }
-        passInput.value = "";
-        window._isExplicitlyLocked = false;
-        setExtensionLockedState(false);
-        loadVaultData();
+      const runtimeErr = chrome.runtime.lastError;
+      if (!runtimeErr && res && res.success) {
+        completeAuthUnlockSuccess(res.data?.username || pending2faUsername || username);
       } else {
-        errEl.textContent = res?.error || "Invalid 2FA code";
-        errEl.style.display = "block";
+        const msg = runtimeErr?.message || res?.error || "Invalid 2FA code";
+        if (/expired|password/i.test(msg)) {
+          clearSensitiveAuthInputs();
+        }
+        showUnlockError(msg);
         totpInput?.focus();
         totpInput?.select();
       }
@@ -1043,63 +1176,117 @@ function handlePopupUnlock(e) {
     return;
   }
 
-  const password = passInput.value;
-  passInput.classList.remove("input-error");
-  errEl.style.display = "none";
+  const password = passInput ? passInput.value : "";
+  passInput?.classList.remove("input-error");
+  confirmInput?.classList.remove("input-error");
+  hideUnlockNotices();
 
-  if (!username) {
-    errEl.textContent = "Please enter your username";
-    errEl.style.display = "block";
+  // Registration Mode
+  if (authMode === "register") {
+    const confirmPass = confirmInput ? confirmInput.value : "";
+    if (!USERNAME_PATTERN.test(username)) {
+      showUnlockError("Username must be 3-32 characters (letters, numbers, _, -, .)");
+      userInput?.classList.add("input-error");
+      userInput?.focus();
+      return;
+    }
+    if (!password) {
+      showUnlockError("Please enter a master password");
+      passInput?.classList.add("input-error");
+      passInput?.focus();
+      return;
+    }
+    if (password !== confirmPass) {
+      showUnlockError("Master passwords do not match");
+      confirmInput?.classList.add("input-error");
+      confirmInput?.focus();
+      return;
+    }
+
+    btnUnlock.textContent = "Creating…";
+    btnUnlock.disabled = true;
+
+    if (window.chrome?.runtime?.sendMessage) {
+      chrome.runtime.sendMessage({
+        action: "register",
+        username,
+        password,
+        confirmPassword: confirmPass
+      }, (res) => {
+        btnUnlock.textContent = "Create Account";
+        btnUnlock.disabled = false;
+        if (passInput) passInput.value = "";
+        if (confirmInput) confirmInput.value = "";
+
+        const runtimeErr = chrome.runtime.lastError;
+        if (!runtimeErr && res && res.success) {
+          authMode = "unlock";
+          const confirmWrap = document.getElementById("confirmPassWrapper");
+          const btnToggle = document.getElementById("btnToggleAuthMode");
+          const heading = document.getElementById("unlockHeading");
+          if (confirmWrap) confirmWrap.style.display = "none";
+          if (btnToggle) btnToggle.textContent = "Create Account";
+          if (heading) heading.innerHTML = `Unlock <span style="color:#3B82F6;">Au1</span>Password`;
+          btnUnlock.textContent = "Unlock";
+          completeAuthUnlockSuccess(res.data?.username || username);
+        } else {
+          showUnlockError(runtimeErr?.message || res?.error || "Account creation failed");
+        }
+      });
+    }
+    return;
+  }
+
+  // Unlock Mode
+  if (!isSingleUserServer && !username) {
+    showUnlockError("Please enter your username");
     userInput?.classList.add("input-error");
     userInput?.focus();
     return;
   }
 
   if (!password) {
-    errEl.textContent = "Please enter your master password";
-    errEl.style.display = "block";
-    passInput.classList.add("input-error");
-    passInput.focus();
+    showUnlockError("Please enter your master password");
+    passInput?.classList.add("input-error");
+    passInput?.focus();
     return;
   }
 
   btnUnlock.textContent = "Unlocking…";
   btnUnlock.disabled = true;
-  errEl.style.display = "none";
 
   if (window.chrome?.runtime?.sendMessage) {
     chrome.runtime.sendMessage({ action: "unlock", username, password }, (res) => {
       btnUnlock.textContent = "Unlock";
       btnUnlock.disabled = false;
+      const runtimeErr = chrome.runtime.lastError;
 
-      if (res && res.requires_2fa) {
+      if (!runtimeErr && res && res.requires_2fa) {
         pending2faTempToken = res.temp_token;
+        pending2faUsername = res.username || username;
         if (totpWrap) totpWrap.style.display = "block";
         if (totpInput) {
           totpInput.value = "";
           totpInput.focus();
         }
-        errEl.textContent = "2FA enabled: enter your 6-digit Authenticator code and press Unlock.";
-        errEl.style.display = "block";
+        showUnlockError("2FA enabled: enter your 6-digit Authenticator code and press Unlock.");
         return;
       }
 
-      if (res && res.success) {
-        pending2faTempToken = null;
-        if (totpWrap) totpWrap.style.display = "none";
-        if (username && window.chrome?.storage?.local) {
-          chrome.storage.local.set({ lastUsername: username });
-        }
-        if (typeof window.updateAccountUI === "function") {
-          window.updateAccountUI(username);
-        }
-        passInput.value = "";
-        window._isExplicitlyLocked = false;
-        setExtensionLockedState(false);
-        loadVaultData();
+      if (passInput) passInput.value = "";
+
+      if (!runtimeErr && res && (res.legacy_upgrade_required || res.mode === "legacy_upgrade_required")) {
+        showUnlockError(
+          res.error || "This account hasn't enabled Zero-Knowledge extension auth yet. Sign in once on the Web Vault to upgrade your account automatically, then unlock here.",
+          { legacyServerUrl: res.serverUrl }
+        );
+        return;
+      }
+
+      if (!runtimeErr && res && res.success) {
+        completeAuthUnlockSuccess(res.data?.username || username);
       } else {
-        errEl.textContent = res?.error || "Incorrect username or master password";
-        errEl.style.display = "block";
+        showUnlockError(runtimeErr?.message || res?.error || "Incorrect username or master password");
       }
     });
   } else {
@@ -1204,6 +1391,7 @@ function loadVaultData() {
 
     const st = res.data;
     if (st && st.unlocked) {
+      isSingleUserServer = Boolean(st.mode === "single_user" && st.user_count === 0);
       setExtensionLockedState(false);
 
       chrome.runtime.sendMessage({ action: "getItems" }, (itemRes) => {
@@ -1213,16 +1401,35 @@ function loadVaultData() {
           updateHealthMetrics();
           loadSyncStatus(true);
         } else {
-          const errEl = document.getElementById("popupUnlockError");
-          if (errEl) {
-            errEl.textContent = itemRes?.error || "Vault session expired. Please unlock again.";
-            errEl.style.display = "block";
-          }
+          showUnlockError(itemRes?.error || "Vault session expired. Please unlock again.");
           setExtensionLockedState(true);
         }
       });
     } else {
+      isSingleUserServer = Boolean(st && st.mode === "single_user" && st.user_count === 0);
       setExtensionLockedState(true);
+
+      const bannerEl = document.getElementById("popupLockReasonBanner");
+      if (bannerEl) {
+        if (st?.lastLockReason === "auto_locked") {
+          bannerEl.textContent = "Vault auto-locked due to inactivity";
+          bannerEl.style.display = "block";
+        } else if (st?.lastLockReason === "key_rotated") {
+          bannerEl.textContent = "Vault locked: encryption key changed remotely";
+          bannerEl.style.display = "block";
+        } else {
+          bannerEl.style.display = "none";
+        }
+      }
+
+      if (isSingleUserServer && authMode === "unlock") {
+        const acctBox = document.getElementById("rememberedAccountBox");
+        const inputWrap = document.getElementById("usernameInputWrapper");
+        const subTitle = document.getElementById("unlockSubtitle");
+        if (acctBox) acctBox.style.display = "none";
+        if (inputWrap) inputWrap.style.display = "none";
+        if (subTitle) subTitle.textContent = "Local single-user vault — enter your master password.";
+      }
     }
   });
 }
@@ -1237,9 +1444,11 @@ document.addEventListener("DOMContentLoaded", () => {
     const inp = document.getElementById("settingServerUrl");
     if (inp) inp.value = sUrl;
     const linkApp = document.getElementById("linkOpenApp");
-    if (linkApp) linkApp.href = sUrl;
+    if (linkApp && isSafeHttpUrl(sUrl)) linkApp.href = sUrl;
     const linkSettings = document.getElementById("linkOpenAppSettings");
-    if (linkSettings) linkSettings.href = sUrl;
+    if (linkSettings && isSafeHttpUrl(sUrl)) linkSettings.href = sUrl;
+    const linkLegacy = document.getElementById("linkLegacyUpgrade");
+    if (linkLegacy && isSafeHttpUrl(sUrl)) linkLegacy.href = sUrl;
   }
 
   window.updateAccountUI = function(savedUsername) {
@@ -1282,6 +1491,8 @@ document.addEventListener("DOMContentLoaded", () => {
   const btnSwitch = document.getElementById("btnSwitchAccount");
   if (btnSwitch) {
     btnSwitch.addEventListener("click", () => {
+      clearSensitiveAuthInputs();
+      hideUnlockNotices();
       const acctBox = document.getElementById("rememberedAccountBox");
       const inputWrap = document.getElementById("usernameInputWrapper");
       const uInp = document.getElementById("popupUsername");
@@ -1291,6 +1502,42 @@ document.addEventListener("DOMContentLoaded", () => {
         uInp.focus();
         uInp.select();
       }
+    });
+  }
+
+  // Create Account / Back to Unlock toggle & Cancel 2FA
+  const btnToggleAuthMode = document.getElementById("btnToggleAuthMode");
+  if (btnToggleAuthMode) {
+    btnToggleAuthMode.addEventListener("click", () => {
+      setAuthMode(authMode === "register" ? "unlock" : "register");
+    });
+  }
+
+  const btnCancel2fa = document.getElementById("btnCancel2fa");
+  if (btnCancel2fa) {
+    btnCancel2fa.addEventListener("click", () => {
+      clearSensitiveAuthInputs();
+      hideUnlockNotices();
+      document.getElementById("popupMasterPass")?.focus();
+    });
+  }
+
+  // Load & bind Auto-Lock Timeout setting
+  loadAutoLockSetting();
+  const settingAutoLockMins = document.getElementById("settingAutoLockMins");
+  if (settingAutoLockMins) {
+    settingAutoLockMins.addEventListener("change", () => {
+      const val = Number(settingAutoLockMins.value);
+      if (!window.chrome?.runtime?.sendMessage) return;
+      chrome.runtime.sendMessage({ action: "setAutoLockMins", autoLockMins: val }, (res) => {
+        const runtimeErr = chrome.runtime.lastError;
+        if (runtimeErr || !res || !res.success) {
+          showToast(res?.error || runtimeErr?.message || "Failed to update auto-lock timeout", true);
+          loadAutoLockSetting();
+          return;
+        }
+        showToast(val === 0 ? "Auto-lock: on browser restart" : `Auto-lock set to ${val} min`);
+      });
     });
   }
 
@@ -1395,12 +1642,18 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Master password unlock form
   const popupMasterPass = document.getElementById("popupMasterPass");
+  const popupConfirmPass = document.getElementById("popupConfirmPass");
   document.getElementById("popupUnlockForm").addEventListener("submit", handlePopupUnlock);
   if (popupMasterPass) {
     popupMasterPass.addEventListener("input", () => {
       popupMasterPass.classList.remove("input-error");
-      const errEl = document.getElementById("popupUnlockError");
-      if (errEl) errEl.style.display = "none";
+      hideUnlockNotices();
+    });
+  }
+  if (popupConfirmPass) {
+    popupConfirmPass.addEventListener("input", () => {
+      popupConfirmPass.classList.remove("input-error");
+      hideUnlockNotices();
     });
   }
 

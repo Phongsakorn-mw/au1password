@@ -1146,6 +1146,48 @@ body.vault-locked #lockedView {
   text-align: left;
 }
 
+.lock-reason-banner {
+  width: 100%;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fbbf24;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 6px 9px;
+  border-radius: 6px;
+  margin-bottom: 10px;
+  text-align: left;
+}
+
+.legacy-upgrade-box {
+  margin-top: 8px;
+  text-align: left;
+}
+
+.legacy-upgrade-link {
+  display: inline-flex;
+  text-decoration: none;
+  justify-content: center;
+  width: 100%;
+  font-size: 11px;
+  padding: 6px 10px;
+}
+
+.settings-select {
+  width: 100%;
+  font-size: 11.5px;
+  padding: 6px 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  outline: none;
+}
+
+.settings-select:focus {
+  border-color: var(--border-focus);
+}
+
 /* Toast */
 .toast {
   position: fixed;
