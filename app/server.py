@@ -243,7 +243,9 @@ def init_db(force=False):
                         created_at DOUBLE PRECISION,
                         updated_at DOUBLE PRECISION,
                         totp_secret TEXT,
-                        totp_enabled INTEGER DEFAULT 0
+                        totp_enabled INTEGER DEFAULT 0,
+                        auth_salt TEXT,
+                        auth_verifier TEXT
                     )
                 """)
                 conn.execute("""
@@ -255,6 +257,14 @@ def init_db(force=False):
                         created_at DOUBLE PRECISION NOT NULL
                     )
                 """)
+                for ddl in (
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_salt TEXT",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_verifier TEXT",
+                ):
+                    try:
+                        conn.execute(ddl)
+                    except Exception:
+                        pass
             else:
                 conn.execute("""
                     CREATE TABLE IF NOT EXISTS users (
@@ -264,7 +274,9 @@ def init_db(force=False):
                         created_at REAL,
                         updated_at REAL,
                         totp_secret TEXT,
-                        totp_enabled INTEGER DEFAULT 0
+                        totp_enabled INTEGER DEFAULT 0,
+                        auth_salt TEXT,
+                        auth_verifier TEXT
                     )
                 """)
                 conn.execute("""
@@ -276,14 +288,16 @@ def init_db(force=False):
                         created_at REAL NOT NULL
                     )
                 """)
-                try:
-                    conn.execute("ALTER TABLE users ADD COLUMN totp_secret TEXT")
-                except Exception:
-                    pass
-                try:
-                    conn.execute("ALTER TABLE users ADD COLUMN totp_enabled INTEGER DEFAULT 0")
-                except Exception:
-                    pass
+                for ddl in (
+                    "ALTER TABLE users ADD COLUMN totp_secret TEXT",
+                    "ALTER TABLE users ADD COLUMN totp_enabled INTEGER DEFAULT 0",
+                    "ALTER TABLE users ADD COLUMN auth_salt TEXT",
+                    "ALTER TABLE users ADD COLUMN auth_verifier TEXT",
+                ):
+                    try:
+                        conn.execute(ddl)
+                    except Exception:
+                        pass
         _db_initialized = True
 
 try:
@@ -660,6 +674,166 @@ def write_envelope_atomically(path: Path, envelope: dict, backup: bool = True):
         shutil.copy2(path, backup_file)
 
     os.replace(temp_path, path)
+
+# ==============================================================================
+# ZERO-KNOWLEDGE AUTH & ENCRYPTED ENVELOPE HELPERS
+# ==============================================================================
+
+USERNAME_RE = re.compile(r"^[a-zA-Z0-9_\-\.]{3,32}$")
+FORBIDDEN_PLAINTEXT_ENVELOPE_KEYS = {"items", "folders", "password", "vault"}
+_ZK_PRELOGIN_KEYS = {}
+_prelogin_rate_limiter = {}
+
+def _get_zk_prelogin_key() -> bytes:
+    """Return a persistent per-install HMAC key for deterministic anti-enumeration fake salts."""
+    key_path = DEFAULT_DATA_DIR / ".zk_prelogin_key"
+    cache_key = str(key_path)
+    with _config_lock:
+        if cache_key in _ZK_PRELOGIN_KEYS:
+            return _ZK_PRELOGIN_KEYS[cache_key]
+        try:
+            if key_path.exists():
+                raw = bytes.fromhex(key_path.read_text(encoding="utf-8").strip())
+                if len(raw) >= 32:
+                    _ZK_PRELOGIN_KEYS[cache_key] = raw[:32]
+                    return _ZK_PRELOGIN_KEYS[cache_key]
+            key_path.parent.mkdir(parents=True, exist_ok=True)
+            new_key = os.urandom(32)
+            fd, tmp_name = tempfile.mkstemp(prefix=".zkkey_", suffix=".tmp", dir=str(key_path.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(new_key.hex())
+                    f.flush()
+                try:
+                    os.chmod(tmp_name, 0o600)
+                except OSError:
+                    pass
+                os.replace(tmp_name, key_path)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+            _ZK_PRELOGIN_KEYS[cache_key] = new_key
+            return new_key
+        except Exception:
+            fallback = os.urandom(32)
+            _ZK_PRELOGIN_KEYS[cache_key] = fallback
+            return fallback
+
+def _check_prelogin_rate_limit(client_ip: str, limit: int = 60, window_secs: int = 60) -> int:
+    now = time.time()
+    key = f"prelogin:{client_ip}"
+    with state_lock:
+        if len(_prelogin_rate_limiter) > 5000:
+            stale = [k for k, v in _prelogin_rate_limiter.items() if not v or now - v[-1] > window_secs]
+            for k in stale:
+                _prelogin_rate_limiter.pop(k, None)
+        timestamps = [ts for ts in _prelogin_rate_limiter.get(key, []) if now - ts < window_secs]
+        if len(timestamps) >= limit:
+            _prelogin_rate_limiter[key] = timestamps
+            return max(1, int(window_secs - (now - timestamps[0])) + 1)
+        timestamps.append(now)
+        _prelogin_rate_limiter[key] = timestamps
+        return 0
+
+def _decode_b64_strict(val, field_name: str) -> bytes:
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"{field_name} must be a non-empty Base64 string")
+    try:
+        return base64.b64decode(val.strip(), validate=True)
+    except Exception:
+        raise ValueError(f"{field_name} is not valid Base64")
+
+def _build_auth_verifier(auth_proof_bytes: bytes) -> str:
+    if not isinstance(auth_proof_bytes, (bytes, bytearray)) or len(auth_proof_bytes) != 32:
+        raise ValueError("auth_proof must be 32 bytes")
+    server_salt = os.urandom(16)
+    iterations = 100_000
+    digest = hashlib.pbkdf2_hmac("sha256", bytes(auth_proof_bytes), server_salt, iterations, dklen=32)
+    return (
+        f"pbkdf2_sha256${iterations}$"
+        f"{base64.b64encode(server_salt).decode('ascii')}$"
+        f"{base64.b64encode(digest).decode('ascii')}"
+    )
+
+def _verify_auth_proof(auth_proof_bytes: bytes, stored_verifier: str) -> bool:
+    if not isinstance(auth_proof_bytes, (bytes, bytearray)) or not isinstance(stored_verifier, str):
+        return False
+    parts = stored_verifier.split("$")
+    if len(parts) != 4 or parts[0] != "pbkdf2_sha256":
+        return False
+    try:
+        iters = int(parts[1])
+        if not (100_000 <= iters <= 5_000_000):
+            return False
+        server_salt = base64.b64decode(parts[2], validate=True)
+        expected_digest = base64.b64decode(parts[3], validate=True)
+    except Exception:
+        return False
+    candidate = hashlib.pbkdf2_hmac("sha256", bytes(auth_proof_bytes), server_salt, iters, dklen=len(expected_digest))
+    return secrets.compare_digest(candidate, expected_digest)
+
+def _derive_legacy_auth_material(password: str, kdf_iterations: int) -> tuple:
+    auth_salt = os.urandom(32)
+    auth_salt_b64 = base64.b64encode(auth_salt).decode("ascii")
+    k_auth = derive_key(password, auth_salt, kdf_iterations)
+    return auth_salt_b64, _build_auth_verifier(k_auth)
+
+def validate_encrypted_envelope(env, allow_legacy_format: bool = False) -> dict:
+    """Validate VaultEnvelope boundary (Spec §3.4): strict au1password-vault-v1, no plaintext keys."""
+    if not isinstance(env, dict):
+        raise ValueError("Envelope must be a JSON object")
+    if any(k in env for k in FORBIDDEN_PLAINTEXT_ENVELOPE_KEYS):
+        raise ValueError("Plaintext vault fields (items, folders, password, vault) are forbidden in encrypted envelope")
+    fmt = env.get("format")
+    if allow_legacy_format:
+        if fmt not in ("au1password-vault-v1", "otter-vault-v1"):
+            raise ValueError("Unsupported envelope format")
+    elif fmt != "au1password-vault-v1":
+        raise ValueError("Envelope format must be 'au1password-vault-v1'")
+
+    version = env.get("version")
+    if isinstance(version, bool) or version != 1:
+        raise ValueError("Envelope version must be 1")
+
+    kdf = env.get("kdf")
+    if not isinstance(kdf, dict) or kdf.get("algorithm") != "PBKDF2-HMAC-SHA256":
+        raise ValueError("Envelope kdf.algorithm must be 'PBKDF2-HMAC-SHA256'")
+    salt_bytes = _decode_b64_strict(kdf.get("salt_base64"), "kdf.salt_base64")
+    if len(salt_bytes) < 16:
+        raise ValueError("Envelope kdf.salt_base64 must decode to at least 16 bytes")
+    iters = kdf.get("iterations")
+    if isinstance(iters, bool) or not isinstance(iters, int) or not (100_000 <= iters <= 5_000_000):
+        raise ValueError("Envelope kdf.iterations must be an integer between 100000 and 5000000")
+
+    cipher = env.get("cipher")
+    if not isinstance(cipher, dict) or cipher.get("algorithm") != "AES-256-GCM":
+        raise ValueError("Envelope cipher.algorithm must be 'AES-256-GCM'")
+    iv_bytes = _decode_b64_strict(cipher.get("iv_base64"), "cipher.iv_base64")
+    if len(iv_bytes) != 12:
+        raise ValueError("Envelope cipher.iv_base64 must decode to 12 bytes")
+    tag_bytes = _decode_b64_strict(cipher.get("tag_base64"), "cipher.tag_base64")
+    if len(tag_bytes) != 16:
+        raise ValueError("Envelope cipher.tag_base64 must decode to 16 bytes")
+
+    ct_bytes = _decode_b64_strict(env.get("ciphertext_base64"), "ciphertext_base64")
+    if len(ct_bytes) == 0:
+        raise ValueError("Envelope ciphertext_base64 must be non-empty")
+    return env
+
+def _compute_envelope_etag(env_or_str) -> str:
+    if isinstance(env_or_str, str):
+        try:
+            parsed = json.loads(env_or_str)
+            canonical = json.dumps(parsed, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        except Exception:
+            canonical = env_or_str.encode("utf-8")
+    elif isinstance(env_or_str, dict):
+        canonical = json.dumps(env_or_str, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    else:
+        canonical = json.dumps(env_or_str, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
 
 # ==============================================================================
 # REAL GOOGLE DRIVE V3 & OAUTH 2.0 INTEGRATION
@@ -1423,7 +1597,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         if origin:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Vault-Token")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
             self.send_header("Vary", "Origin")
 
         # Hardened defense-in-depth headers
@@ -1661,6 +1835,23 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         return vault_path if vault_path.exists() else None
 
     def _apply_pulled_envelope(self, sess: dict, downloaded_envelope: dict) -> tuple:
+        if sess.get("zk_only") and sess.get("username"):
+            validate_encrypted_envelope(downloaded_envelope, allow_legacy_format=True)
+            init_db()
+            with _db_lock:
+                with get_db() as conn:
+                    conn.execute(
+                        "UPDATE users SET salt = ?, envelope = ?, updated_at = ? WHERE username = ?",
+                        (
+                            downloaded_envelope["kdf"]["salt_base64"],
+                            json.dumps(downloaded_envelope),
+                            time.time(),
+                            sess["username"],
+                        ),
+                    )
+                    conn.commit()
+            return False, downloaded_envelope.get("meta", {}).get("item_count", 0)
+
         unlocked_updated = False
         items_count = downloaded_envelope.get("meta", {}).get("item_count", 0)
         if sess.get("unlocked") and sess.get("derived_key"):
@@ -1676,39 +1867,205 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 print(f"[Au1Password] Decryption notice after pull: {de}")
         return unlocked_updated, items_count
 
-    def _authenticate_user_login(self, username: str, password: str, raw_totp_code, origin, include_session_token_field: bool = True):
+    def _get_user_count(self) -> int:
+        init_db()
+        try:
+            with get_db() as conn:
+                row = conn.execute("SELECT count(*) FROM users").fetchone()
+                return int(row[0]) if row else 0
+        except Exception:
+            return 0
+
+    def _authorize_blob_access(self, origin) -> tuple:
+        """Authorize GET/PUT /api/vault/blob per Spec §3.2 & §3.4."""
+        sess = self._get_active_session()
+        has_valid_token = self._validate_session_token()
+        user_count = self._get_user_count()
+        if user_count > 0 or has_valid_token:
+            if not has_valid_token or not sess.get("unlocked"):
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return False, "", {}
+            mode = "multi_user" if sess.get("username") else "single_user"
+            return True, mode, sess
+
+        origin_hdr = self.headers.get("Origin") or ""
+        if self._is_loopback_host() and origin_hdr.startswith("chrome-extension://"):
+            return True, "single_user", {}
+
+        self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+        return False, "", {}
+
+    def _handle_get_vault_blob(self, origin):
+        ok, mode, sess = self._authorize_blob_access(origin)
+        if not ok:
+            return
+
+        if mode == "multi_user" or sess.get("username"):
+            username = sess.get("username")
+            init_db()
+            with get_db() as conn:
+                row = conn.execute(
+                    "SELECT envelope, updated_at FROM users WHERE username = ?",
+                    (username,)
+                ).fetchone()
+            if not row or not row[0]:
+                self._send_json({"error": "No vault initialized"}, 404, origin)
+                return
+            envelope = json.loads(row[0])
+            etag = _compute_envelope_etag(envelope)
+            self._send_json({
+                "success": True,
+                "envelope": envelope,
+                "etag": etag,
+                "updated_at": int(row[1] or 0),
+                "mode": "multi_user",
+            }, 200, origin)
+            return
+
+        cfg = load_config()
+        vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
+        if not vault_path.exists():
+            self._send_json({"error": "No vault initialized"}, 404, origin)
+            return
+        with state_lock:
+            with open(vault_path, "r", encoding="utf-8") as f:
+                envelope = json.load(f)
+            updated_at = int(vault_path.stat().st_mtime)
+        etag = _compute_envelope_etag(envelope)
+        self._send_json({
+            "success": True,
+            "envelope": envelope,
+            "etag": etag,
+            "updated_at": updated_at,
+            "mode": "single_user",
+        }, 200, origin)
+
+    def _handle_put_vault_blob(self, body: dict, origin):
+        ok, mode, sess = self._authorize_blob_access(origin)
+        if not ok:
+            return
+
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        if "application/json" not in ctype:
+            self._send_json({"error": "Content-Type must be application/json"}, 400, origin)
+            return
+
+        try:
+            envelope = validate_encrypted_envelope(body.get("envelope"))
+        except ValueError as ve:
+            self._send_json({"error": str(ve)}, 400, origin)
+            return
+
+        expected_etag = body.get("expected_etag")
+        if expected_etag is not None and not isinstance(expected_etag, str):
+            self._send_json({"error": "expected_etag must be a string"}, 400, origin)
+            return
+
+        if mode == "multi_user" or sess.get("username"):
+            username = sess.get("username")
+            init_db()
+            conflict_etag = None
+            now = time.time()
+            with _db_lock:
+                with get_db() as conn:
+                    row = conn.execute(
+                        "SELECT envelope FROM users WHERE username = ?",
+                        (username,)
+                    ).fetchone()
+                    if not row:
+                        self._send_json({"error": "User account not found"}, 404, origin)
+                        return
+                    if row[0]:
+                        server_etag = _compute_envelope_etag(row[0])
+                        if expected_etag is not None and not secrets.compare_digest(expected_etag.strip(), server_etag):
+                            conflict_etag = server_etag
+                    elif expected_etag:
+                        conflict_etag = ""
+
+                    if conflict_etag is None:
+                        conn.execute(
+                            "UPDATE users SET salt = ?, envelope = ?, updated_at = ? WHERE username = ?",
+                            (envelope["kdf"]["salt_base64"], json.dumps(envelope), now, username)
+                        )
+                        conn.commit()
+
+            if conflict_etag is not None:
+                self._send_json({
+                    "error": "Conflict: vault modified on server",
+                    "server_etag": conflict_etag,
+                }, 409, origin)
+                return
+
+            new_etag = _compute_envelope_etag(envelope)
+            self._send_json({
+                "success": True,
+                "etag": new_etag,
+                "updated_at": int(now),
+                "mode": "multi_user",
+            }, 200, origin)
+            return
+
+        cfg = load_config()
+        vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
+        conflict_etag = None
+        with state_lock:
+            if vault_path.exists():
+                with open(vault_path, "r", encoding="utf-8") as f:
+                    cur_env = json.load(f)
+                server_etag = _compute_envelope_etag(cur_env)
+                if expected_etag is not None and not secrets.compare_digest(expected_etag.strip(), server_etag):
+                    conflict_etag = server_etag
+            elif expected_etag:
+                conflict_etag = ""
+
+            if conflict_etag is None:
+                write_envelope_atomically(vault_path, envelope, cfg["vault"]["auto_backup"])
+
+        if conflict_etag is not None:
+            self._send_json({
+                "error": "Conflict: vault modified on server",
+                "server_etag": conflict_etag,
+            }, 409, origin)
+            return
+
+        sync_result = None
+        if cfg["gdrive"]["enabled"] and load_tokens():
+            try:
+                token = gdrive_get_valid_token(cfg)
+                gdrive_upload_vault(token, vault_path, cfg["gdrive"]["target_folder"])
+                with _config_lock:
+                    cfg_u = load_config()
+                    cfg_u["gdrive"]["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                    save_config(cfg_u)
+                sync_result = "synced_to_drive"
+            except Exception as ex:
+                sync_result = f"drive_error: {str(ex)}"
+
+        new_etag = _compute_envelope_etag(envelope)
+        self._send_json({
+            "success": True,
+            "etag": new_etag,
+            "updated_at": int(time.time()),
+            "auto_sync": sync_result,
+            "mode": "single_user",
+        }, 200, origin)
+
+    def _complete_2fa_and_issue_session(
+        self,
+        username_db: str,
+        totp_secret,
+        totp_enabled,
+        raw_totp_code,
+        sess_template: dict,
+        user_rl_key: str,
+        origin,
+        include_session_token_field: bool = True,
+        pending_backfill=None,
+    ):
         if raw_totp_code is not None and not isinstance(raw_totp_code, str):
             self._send_json({"error": "totp_code must be a string"}, 400, origin)
             return
         totp_code = (raw_totp_code or "").strip()
-
-        rl_key = f"user:{username.lower()}"
-        lock_rem = check_rate_limit(rl_key)
-        if lock_rem > 0:
-            self._send_json({
-                "error": f"Too many failed login attempts for this account. Retry in {lock_rem}s."
-            }, 429, origin)
-            return
-
-        prune_expired_sessions()
-        init_db()
-        with get_db() as conn:
-            cursor = conn.execute("SELECT username, salt, envelope, totp_secret, totp_enabled FROM users WHERE username = ?", (username,))
-            row = cursor.fetchone()
-
-        if not row:
-            record_failed_attempt(rl_key)
-            self._send_json({"error": "Invalid username or password"}, 401, origin)
-            return
-
-        username_db, salt_db, envelope_str, totp_secret, totp_enabled = row
-        try:
-            envelope = json.loads(envelope_str)
-            decrypted, key, salt = decrypt_vault(envelope, password)
-        except Exception:
-            record_failed_attempt(rl_key)
-            self._send_json({"error": "Invalid username or password"}, 401, origin)
-            return
 
         if totp_enabled and totp_secret:
             tfa_rl_key = f"2fa:{username_db.lower()}"
@@ -1717,19 +2074,21 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 with state_lock:
                     temp_2fa_sessions[temp_token] = {
                         "username": username_db,
-                        "derived_key": key,
-                        "salt": salt,
-                        "vault": decrypted,
+                        "derived_key": sess_template.get("derived_key"),
+                        "salt": sess_template.get("salt"),
+                        "vault": sess_template.get("vault"),
+                        "zk_only": bool(sess_template.get("zk_only")),
                         "totp_secret": totp_secret,
+                        "pending_backfill": pending_backfill,
                         "failed_attempts": 0,
-                        "expires_at": time.time() + 300
+                        "expires_at": time.time() + 300,
                     }
                 self._send_json({
                     "success": True,
                     "requires_2fa": True,
                     "temp_token": temp_token,
                     "username": username_db,
-                    "message": "Two-factor authentication code required"
+                    "message": "Two-factor authentication code required",
                 }, 200, origin)
                 return
 
@@ -1760,31 +2119,108 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self._send_json(tfa_err_payload, tfa_err_status, origin)
                 return
 
+        if pending_backfill:
+            auth_salt_b64, auth_verifier = pending_backfill
+            with _db_lock:
+                with get_db() as conn:
+                    conn.execute(
+                        "UPDATE users SET auth_salt = ?, auth_verifier = ?, updated_at = ? WHERE username = ? AND auth_verifier IS NULL",
+                        (auth_salt_b64, auth_verifier, time.time(), username_db),
+                    )
+                    conn.commit()
+
         session_token = secrets.token_hex(32)
+        is_zk_only = bool(sess_template.get("zk_only"))
         sess = {
             "username": username_db,
             "unlocked": True,
-            "derived_key": key,
-            "salt": salt,
-            "vault": decrypted,
+            "zk_only": is_zk_only,
+            "derived_key": None if is_zk_only else sess_template.get("derived_key"),
+            "salt": None if is_zk_only else sess_template.get("salt"),
+            "vault": None if is_zk_only else sess_template.get("vault"),
             "session_token": session_token,
             "token_created_at": time.time(),
-            "master_password": None
+            "master_password": None,
         }
         with state_lock:
-            reset_rate_limit(rl_key)
+            reset_rate_limit(user_rl_key)
             active_sessions[session_token] = sess
 
-        resp_payload = {
-            "success": True,
-            "token": session_token,
-            "username": username_db,
-            "items": decrypted.get("items", []),
-            "folders": decrypted.get("folders", [])
-        }
-        if include_session_token_field:
-            resp_payload["session_token"] = session_token
+        if is_zk_only:
+            resp_payload = {
+                "success": True,
+                "token": session_token,
+                "session_token": session_token,
+                "username": username_db,
+                "zk_only": True,
+            }
+        else:
+            vault_obj = sess_template.get("vault") or {}
+            resp_payload = {
+                "success": True,
+                "token": session_token,
+                "username": username_db,
+                "items": vault_obj.get("items", []),
+                "folders": vault_obj.get("folders", []),
+            }
+            if include_session_token_field:
+                resp_payload["session_token"] = session_token
         self._send_json(resp_payload, 200, origin)
+
+    def _authenticate_user_login(self, username: str, password: str, raw_totp_code, origin, include_session_token_field: bool = True):
+        if raw_totp_code is not None and not isinstance(raw_totp_code, str):
+            self._send_json({"error": "totp_code must be a string"}, 400, origin)
+            return
+
+        rl_key = f"user:{username.lower()}"
+        lock_rem = check_rate_limit(rl_key)
+        if lock_rem > 0:
+            self._send_json({
+                "error": f"Too many failed login attempts for this account. Retry in {lock_rem}s."
+            }, 429, origin)
+            return
+
+        prune_expired_sessions()
+        init_db()
+        with get_db() as conn:
+            cursor = conn.execute(
+                "SELECT username, salt, envelope, totp_secret, totp_enabled, auth_verifier FROM users WHERE username = ?",
+                (username,)
+            )
+            row = cursor.fetchone()
+
+        if not row:
+            record_failed_attempt(rl_key)
+            self._send_json({"error": "Invalid username or password"}, 401, origin)
+            return
+
+        username_db, salt_db, envelope_str, totp_secret, totp_enabled, existing_verifier = row
+        try:
+            envelope = json.loads(envelope_str)
+            decrypted, key, salt = decrypt_vault(envelope, password)
+        except Exception:
+            record_failed_attempt(rl_key)
+            self._send_json({"error": "Invalid username or password"}, 401, origin)
+            return
+
+        pending_backfill = None
+        if not existing_verifier:
+            cfg = load_config()
+            env_iters = envelope.get("kdf", {}).get("iterations")
+            kdf_iters = env_iters if isinstance(env_iters, int) and env_iters >= 100_000 else cfg["security"]["kdf_iterations"]
+            pending_backfill = _derive_legacy_auth_material(password, kdf_iters)
+
+        self._complete_2fa_and_issue_session(
+            username_db=username_db,
+            totp_secret=totp_secret,
+            totp_enabled=totp_enabled,
+            raw_totp_code=raw_totp_code,
+            sess_template={"derived_key": key, "salt": salt, "vault": decrypted, "zk_only": False},
+            user_rl_key=rl_key,
+            origin=origin,
+            include_session_token_field=include_session_token_field,
+            pending_backfill=pending_backfill,
+        )
 
     def _send_json(self, data, status=200, origin=None):
         self.send_response(status)
@@ -2419,6 +2855,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 status["item_count"] = len(sess["vault"].get("items", []))
             self._send_json(status, 200, origin)
 
+        elif url.path == "/api/vault/blob":
+            self._handle_get_vault_blob(origin)
+
         elif url.path == "/api/vault/items":
             if not self._validate_session_token():
                 self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
@@ -2426,6 +2865,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             sess = self._get_active_session()
             if not sess.get("unlocked"):
                 self._send_json({"error": "Vault is locked"}, 401, origin)
+                return
+            if sess.get("zk_only") or sess.get("vault") is None:
+                self._send_json({"error": "Zero-knowledge session must use /api/vault/blob"}, 403, origin)
                 return
             self._send_json({
                 "username": sess.get("username"),
@@ -2585,6 +3027,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(data)
             else:
+                if sess.get("zk_only") or sess.get("vault") is None:
+                    self._send_json({"error": "Zero-knowledge session must use /api/vault/blob"}, 403, origin)
+                    return
                 export_data = {
                     "generator": "Au1Password Pro",
                     "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -2633,6 +3078,35 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         else:
             self.send_response(404)
             self.end_headers()
+
+    def do_PUT(self):
+        valid, origin = self._validate_origin_and_host()
+        if not valid:
+            self._send_json({"error": "Forbidden: cross-origin request rejected"}, 403, origin)
+            return
+
+        self._cached_json_body = None
+        url = urllib.parse.urlparse(self.path)
+        try:
+            body = self._read_json()
+        except self._PayloadTooLargeError as ple:
+            self._send_json({"error": str(ple)}, 413, origin)
+            return
+        except self._BadRequestError as bre:
+            self._send_json({"error": str(bre)}, 400, origin)
+            return
+
+        try:
+            if url.path == "/api/vault/blob":
+                self._handle_put_vault_blob(body, origin)
+            else:
+                self.send_response(404)
+                self.end_headers()
+        except Exception as ex:
+            sys.stderr.write(f"[Server Exception in do_PUT] {ex}\n")
+            import traceback
+            traceback.print_exc()
+            self._send_json({"error": f"Database / Server error: {str(ex)}"}, 500, origin)
 
     def do_POST(self):
         valid, origin = self._validate_origin_and_host()
@@ -3109,8 +3583,11 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
                 return
             sess = self._get_active_session()
-            if not sess.get("unlocked") or not sess.get("vault"):
+            if not sess.get("unlocked"):
                 self._send_json({"error": "Vault is locked. Unlock before importing."}, 401, origin)
+                return
+            if sess.get("zk_only") or sess.get("vault") is None:
+                self._send_json({"error": "Zero-knowledge session must use /api/vault/blob"}, 403, origin)
                 return
             imported_items = body.get("items", [])
             if not isinstance(imported_items, list):
@@ -3179,30 +3656,33 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 return
 
             init_db()
-            with get_db() as conn:
-                cursor = conn.execute("SELECT username FROM users WHERE username = ?", (username,))
-                if cursor.fetchone():
-                    self._send_json({"error": f"Username '{username}' is already taken. Please sign in or choose another name."}, 409, origin)
-                    return
+            with _db_lock:
+                with get_db() as conn:
+                    cursor = conn.execute("SELECT username FROM users WHERE username = ?", (username,))
+                    if cursor.fetchone():
+                        self._send_json({"error": f"Username '{username}' is already taken. Please sign in or choose another name."}, 409, origin)
+                        return
 
-                empty_vault = {
-                    "version": 1,
-                    "items": [],
-                    "folders": ["Personal", "Work", "Finance", "Social"],
-                    "created_at": int(time.time()),
-                    "updated_at": int(time.time())
-                }
-                cfg = load_config()
-                envelope, key, salt = encrypt_vault(
-                    empty_vault,
-                    password=password,
-                    iterations=cfg["security"]["kdf_iterations"]
-                )
-                now = time.time()
-                conn.execute(
-                    "INSERT INTO users (username, salt, envelope, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-                    (username, salt, json.dumps(envelope), now, now)
-                )
+                    empty_vault = {
+                        "version": 1,
+                        "items": [],
+                        "folders": ["Personal", "Work", "Finance", "Social"],
+                        "created_at": int(time.time()),
+                        "updated_at": int(time.time())
+                    }
+                    cfg = load_config()
+                    kdf_iters = cfg["security"]["kdf_iterations"]
+                    envelope, key, salt = encrypt_vault(
+                        empty_vault,
+                        password=password,
+                        iterations=kdf_iters
+                    )
+                    auth_salt_b64, auth_verifier = _derive_legacy_auth_material(password, kdf_iters)
+                    now = time.time()
+                    conn.execute(
+                        "INSERT INTO users (username, salt, envelope, created_at, updated_at, auth_salt, auth_verifier) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (username, salt, json.dumps(envelope), now, now, auth_salt_b64, auth_verifier)
+                    )
 
             prune_expired_sessions()
             session_token = secrets.token_hex(32)
@@ -3227,6 +3707,325 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 "items": [],
                 "folders": empty_vault["folders"],
                 "message": "User registered and vault created successfully"
+            }, 200, origin)
+
+        elif url.path == "/api/auth/zk/prelogin":
+            raw_username = body.get("username", "")
+            if not isinstance(raw_username, str) or not raw_username.strip():
+                self._send_json({"error": "Username is required"}, 400, origin)
+                return
+            username = raw_username.strip()
+            client_ip = self.client_address[0] if self.client_address else "127.0.0.1"
+            prelogin_wait = _check_prelogin_rate_limit(client_ip)
+            if prelogin_wait > 0:
+                self._send_json({
+                    "error": f"Too many prelogin requests. Retry in {prelogin_wait}s."
+                }, 429, origin)
+                return
+
+            cfg = load_config()
+            default_iters = cfg["security"]["kdf_iterations"]
+            init_db()
+            with get_db() as conn:
+                row = conn.execute(
+                    "SELECT auth_salt, auth_verifier, envelope FROM users WHERE username = ?",
+                    (username,)
+                ).fetchone()
+
+            if row:
+                auth_salt, auth_verifier, envelope_str = row
+                kdf_iters = default_iters
+                if envelope_str:
+                    try:
+                        env_iters = json.loads(envelope_str).get("kdf", {}).get("iterations")
+                        if isinstance(env_iters, int) and 100_000 <= env_iters <= 5_000_000:
+                            kdf_iters = env_iters
+                    except Exception:
+                        pass
+                if not auth_verifier or not auth_salt:
+                    self._send_json({
+                        "success": True,
+                        "mode": "legacy_upgrade_required",
+                        "kdf_iterations": kdf_iters,
+                    }, 200, origin)
+                    return
+                self._send_json({
+                    "success": True,
+                    "mode": "zk",
+                    "auth_salt_base64": auth_salt,
+                    "kdf_iterations": kdf_iters,
+                }, 200, origin)
+                return
+
+            fake_salt = hmac.new(_get_zk_prelogin_key(), username.lower().encode("utf-8"), hashlib.sha256).digest()
+            self._send_json({
+                "success": True,
+                "mode": "zk",
+                "auth_salt_base64": base64.b64encode(fake_salt).decode("ascii"),
+                "kdf_iterations": default_iters,
+            }, 200, origin)
+
+        elif url.path == "/api/auth/zk/register":
+            raw_username = body.get("username")
+            if not isinstance(raw_username, str):
+                self._send_json({"error": "Username must be a string"}, 400, origin)
+                return
+            username = raw_username.strip()
+            if not username or not USERNAME_RE.match(username):
+                self._send_json({"error": "Username must be 3-32 characters (letters, numbers, _, -, .)"}, 400, origin)
+                return
+
+            try:
+                auth_salt_bytes = _decode_b64_strict(body.get("auth_salt_base64"), "auth_salt_base64")
+                if len(auth_salt_bytes) < 16:
+                    raise ValueError("auth_salt_base64 must decode to at least 16 bytes")
+                auth_proof_bytes = _decode_b64_strict(body.get("auth_proof_base64"), "auth_proof_base64")
+                if len(auth_proof_bytes) != 32:
+                    raise ValueError("auth_proof_base64 must decode to 32 bytes")
+                kdf_iters = body.get("kdf_iterations", 600000)
+                if isinstance(kdf_iters, bool) or not isinstance(kdf_iters, int) or not (100_000 <= kdf_iters <= 5_000_000):
+                    raise ValueError("kdf_iterations must be an integer between 100000 and 5000000")
+                envelope = validate_encrypted_envelope(body.get("envelope"))
+            except ValueError as ve:
+                self._send_json({"error": str(ve)}, 400, origin)
+                return
+
+            auth_salt_b64 = base64.b64encode(auth_salt_bytes).decode("ascii")
+            auth_verifier = _build_auth_verifier(auth_proof_bytes)
+
+            init_db()
+            with _db_lock:
+                with get_db() as conn:
+                    if conn.execute("SELECT username FROM users WHERE username = ?", (username,)).fetchone():
+                        self._send_json({"error": f"Username '{username}' is already taken"}, 409, origin)
+                        return
+                    now = time.time()
+                    conn.execute(
+                        "INSERT INTO users (username, salt, envelope, created_at, updated_at, auth_salt, auth_verifier) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (username, envelope["kdf"]["salt_base64"], json.dumps(envelope), now, now, auth_salt_b64, auth_verifier)
+                    )
+                    conn.commit()
+
+            prune_expired_sessions()
+            session_token = secrets.token_hex(32)
+            sess = {
+                "username": username,
+                "unlocked": True,
+                "zk_only": True,
+                "derived_key": None,
+                "salt": None,
+                "vault": None,
+                "session_token": session_token,
+                "token_created_at": time.time(),
+                "master_password": None,
+            }
+            with state_lock:
+                active_sessions[session_token] = sess
+
+            self._send_json({
+                "success": True,
+                "token": session_token,
+                "session_token": session_token,
+                "username": username,
+                "zk_only": True,
+            }, 200, origin)
+
+        elif url.path == "/api/auth/zk/login":
+            raw_username = body.get("username")
+            raw_proof = body.get("auth_proof_base64")
+            raw_totp = body.get("totp_code")
+            if not isinstance(raw_username, str) or not isinstance(raw_proof, str):
+                self._send_json({"error": "username and auth_proof_base64 must be strings"}, 400, origin)
+                return
+            if raw_totp is not None and not isinstance(raw_totp, str):
+                self._send_json({"error": "totp_code must be a string"}, 400, origin)
+                return
+            username = raw_username.strip()
+            if not username:
+                self._send_json({"error": "username and auth_proof_base64 are required"}, 400, origin)
+                return
+            try:
+                auth_proof_bytes = _decode_b64_strict(raw_proof, "auth_proof_base64")
+                if len(auth_proof_bytes) != 32:
+                    raise ValueError("auth_proof_base64 must decode to 32 bytes")
+            except ValueError as ve:
+                self._send_json({"error": str(ve)}, 400, origin)
+                return
+
+            rl_key = f"user:{username.lower()}"
+            lock_rem = check_rate_limit(rl_key)
+            if lock_rem > 0:
+                self._send_json({
+                    "error": f"Too many failed login attempts for this account. Retry in {lock_rem}s."
+                }, 429, origin)
+                return
+
+            prune_expired_sessions()
+            init_db()
+            with get_db() as conn:
+                row = conn.execute(
+                    "SELECT username, auth_verifier, totp_secret, totp_enabled FROM users WHERE username = ?",
+                    (username,)
+                ).fetchone()
+
+            if not row or not row[1] or not _verify_auth_proof(auth_proof_bytes, row[1]):
+                record_failed_attempt(rl_key)
+                self._send_json({"error": "Invalid username or authentication proof"}, 401, origin)
+                return
+
+            username_db, _, totp_secret, totp_enabled = row
+            self._complete_2fa_and_issue_session(
+                username_db=username_db,
+                totp_secret=totp_secret,
+                totp_enabled=totp_enabled,
+                raw_totp_code=raw_totp,
+                sess_template={"zk_only": True},
+                user_rl_key=rl_key,
+                origin=origin,
+                include_session_token_field=True,
+            )
+
+        elif url.path == "/api/auth/zk/enroll":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
+            sess = self._get_active_session()
+            username = sess.get("username")
+            if not sess.get("unlocked") or not username:
+                self._send_json({"error": "Authenticated multi-user session required"}, 401, origin)
+                return
+
+            try:
+                auth_salt_bytes = _decode_b64_strict(body.get("auth_salt_base64"), "auth_salt_base64")
+                if len(auth_salt_bytes) < 16:
+                    raise ValueError("auth_salt_base64 must decode to at least 16 bytes")
+                auth_proof_bytes = _decode_b64_strict(body.get("auth_proof_base64"), "auth_proof_base64")
+                if len(auth_proof_bytes) != 32:
+                    raise ValueError("auth_proof_base64 must decode to 32 bytes")
+                kdf_iters = body.get("kdf_iterations", 600000)
+                if isinstance(kdf_iters, bool) or not isinstance(kdf_iters, int) or not (100_000 <= kdf_iters <= 5_000_000):
+                    raise ValueError("kdf_iterations must be an integer between 100000 and 5000000")
+            except ValueError as ve:
+                self._send_json({"error": str(ve)}, 400, origin)
+                return
+
+            auth_salt_b64 = base64.b64encode(auth_salt_bytes).decode("ascii")
+            auth_verifier = _build_auth_verifier(auth_proof_bytes)
+
+            init_db()
+            with _db_lock:
+                with get_db() as conn:
+                    row = conn.execute(
+                        "SELECT auth_verifier FROM users WHERE username = ?",
+                        (username,)
+                    ).fetchone()
+                    if not row:
+                        self._send_json({"error": "User account not found"}, 404, origin)
+                        return
+                    if row[0] is not None:
+                        self._send_json({"error": "Zero-Knowledge auth is already enrolled for this account"}, 409, origin)
+                        return
+                    conn.execute(
+                        "UPDATE users SET auth_salt = ?, auth_verifier = ?, updated_at = ? WHERE username = ?",
+                        (auth_salt_b64, auth_verifier, time.time(), username)
+                    )
+                    conn.commit()
+
+            self._send_json({"success": True, "message": "Zero-Knowledge auth enrolled"}, 200, origin)
+
+        elif url.path == "/api/auth/zk/change-password":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
+            sess = self._get_active_session()
+            username = sess.get("username")
+            if not sess.get("unlocked") or not username:
+                self._send_json({"error": "Authenticated multi-user session required"}, 401, origin)
+                return
+
+            expected_etag = body.get("expected_etag")
+            if not isinstance(expected_etag, str) or not expected_etag.strip():
+                self._send_json({"error": "expected_etag is required"}, 400, origin)
+                return
+
+            try:
+                cur_proof_bytes = _decode_b64_strict(body.get("current_auth_proof_base64"), "current_auth_proof_base64")
+                if len(cur_proof_bytes) != 32:
+                    raise ValueError("current_auth_proof_base64 must decode to 32 bytes")
+                new_salt_bytes = _decode_b64_strict(body.get("new_auth_salt_base64"), "new_auth_salt_base64")
+                if len(new_salt_bytes) < 16:
+                    raise ValueError("new_auth_salt_base64 must decode to at least 16 bytes")
+                new_proof_bytes = _decode_b64_strict(body.get("new_auth_proof_base64"), "new_auth_proof_base64")
+                if len(new_proof_bytes) != 32:
+                    raise ValueError("new_auth_proof_base64 must decode to 32 bytes")
+                new_kdf_iters = body.get("new_kdf_iterations", 600000)
+                if isinstance(new_kdf_iters, bool) or not isinstance(new_kdf_iters, int) or not (100_000 <= new_kdf_iters <= 5_000_000):
+                    raise ValueError("new_kdf_iterations must be an integer between 100000 and 5000000")
+                raw_env = body.get("new_envelope") if "new_envelope" in body else body.get("envelope")
+                new_envelope = validate_encrypted_envelope(raw_env)
+            except ValueError as ve:
+                self._send_json({"error": str(ve)}, 400, origin)
+                return
+
+            new_auth_salt_b64 = base64.b64encode(new_salt_bytes).decode("ascii")
+            new_auth_verifier = _build_auth_verifier(new_proof_bytes)
+            rl_key = f"zk_cpw:{username.lower()}"
+            lock_rem = check_rate_limit(rl_key)
+            if lock_rem > 0:
+                self._send_json({"error": f"Too many attempts. Retry in {lock_rem}s."}, 429, origin)
+                return
+
+            init_db()
+            conflict_etag = None
+            auth_failed = False
+            not_found = False
+            now = time.time()
+            with _db_lock:
+                with get_db() as conn:
+                    row = conn.execute(
+                        "SELECT auth_verifier, envelope FROM users WHERE username = ?",
+                        (username,)
+                    ).fetchone()
+                    if not row:
+                        not_found = True
+                    elif not row[0] or not _verify_auth_proof(cur_proof_bytes, row[0]):
+                        auth_failed = True
+                    else:
+                        server_etag = _compute_envelope_etag(row[1]) if row[1] else ""
+                        if not secrets.compare_digest(expected_etag.strip(), server_etag):
+                            conflict_etag = server_etag
+                        else:
+                            conn.execute(
+                                "UPDATE users SET salt = ?, auth_salt = ?, auth_verifier = ?, envelope = ?, updated_at = ? WHERE username = ?",
+                                (
+                                    new_envelope["kdf"]["salt_base64"],
+                                    new_auth_salt_b64,
+                                    new_auth_verifier,
+                                    json.dumps(new_envelope),
+                                    now,
+                                    username,
+                                )
+                            )
+                            conn.commit()
+
+            if not_found:
+                self._send_json({"error": "User account not found"}, 404, origin)
+                return
+            if auth_failed:
+                record_failed_attempt(rl_key)
+                self._send_json({"error": "Current authentication proof does not match"}, 401, origin)
+                return
+            if conflict_etag is not None:
+                self._send_json({"error": "Conflict: vault modified on server", "server_etag": conflict_etag}, 409, origin)
+                return
+
+            reset_rate_limit(rl_key)
+            new_etag = _compute_envelope_etag(new_envelope)
+            self._send_json({
+                "success": True,
+                "etag": new_etag,
+                "updated_at": int(now),
+                "message": "Master password rotated cleanly",
             }, 200, origin)
 
         elif url.path in ("/api/auth/login", "/api/auth/signin"):
@@ -3292,27 +4091,48 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                     else:
                         promoted = temp_2fa_sessions.pop(temp_token, None)
                         session_token = secrets.token_hex(32)
+                        is_zk_only = bool(promoted.get("zk_only"))
                         sess = {
                             "username": promoted["username"],
                             "unlocked": True,
-                            "derived_key": promoted["derived_key"],
-                            "salt": promoted["salt"],
-                            "vault": promoted["vault"],
+                            "zk_only": is_zk_only,
+                            "derived_key": None if is_zk_only else promoted.get("derived_key"),
+                            "salt": None if is_zk_only else promoted.get("salt"),
+                            "vault": None if is_zk_only else promoted.get("vault"),
                             "session_token": session_token,
                             "token_created_at": time.time(),
                             "master_password": None
                         }
                         active_sessions[session_token] = sess
                         reset_rate_limit(rl_key)
-                        response_payload = {
-                            "success": True,
-                            "token": session_token,
-                            "session_token": session_token,
-                            "username": promoted["username"],
-                            "items": promoted["vault"].get("items", []),
-                            "folders": promoted["vault"].get("folders", [])
-                        }
+                        if is_zk_only:
+                            response_payload = {
+                                "success": True,
+                                "token": session_token,
+                                "session_token": session_token,
+                                "username": promoted["username"],
+                                "zk_only": True,
+                            }
+                        else:
+                            response_payload = {
+                                "success": True,
+                                "token": session_token,
+                                "session_token": session_token,
+                                "username": promoted["username"],
+                                "items": promoted["vault"].get("items", []),
+                                "folders": promoted["vault"].get("folders", [])
+                            }
                         response_status = 200
+
+            if response_status == 200 and promoted and promoted.get("pending_backfill"):
+                bf_salt, bf_verifier = promoted["pending_backfill"]
+                with _db_lock:
+                    with get_db() as conn:
+                        conn.execute(
+                            "UPDATE users SET auth_salt = ?, auth_verifier = ?, updated_at = ? WHERE username = ? AND auth_verifier IS NULL",
+                            (bf_salt, bf_verifier, time.time(), promoted["username"]),
+                        )
+                        conn.commit()
 
             self._send_json(response_payload, response_status, origin)
 
@@ -3485,26 +4305,29 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                     self._send_json({"error": "Master password must be at least 4 characters"}, 400, origin)
                     return
                 init_db()
-                with get_db() as conn:
-                    c = conn.execute("SELECT username FROM users WHERE username = ?", (username,))
-                    if c.fetchone():
-                        self._send_json({"error": f"Username '{username}' already exists"}, 409, origin)
-                        return
-                    empty_vault = {
-                        "version": 1,
-                        "items": [],
-                        "folders": ["Personal", "Work", "Finance", "Social"],
-                        "created_at": int(time.time()),
-                        "updated_at": int(time.time())
-                    }
-                    cfg = load_config()
-                    envelope, key, salt = encrypt_vault(empty_vault, password=master_pass, iterations=cfg["security"]["kdf_iterations"])
-                    now = time.time()
-                    conn.execute(
-                        "INSERT INTO users (username, salt, envelope, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-                        (username, salt, json.dumps(envelope), now, now)
-                    )
-                    conn.commit()
+                with _db_lock:
+                    with get_db() as conn:
+                        c = conn.execute("SELECT username FROM users WHERE username = ?", (username,))
+                        if c.fetchone():
+                            self._send_json({"error": f"Username '{username}' already exists"}, 409, origin)
+                            return
+                        empty_vault = {
+                            "version": 1,
+                            "items": [],
+                            "folders": ["Personal", "Work", "Finance", "Social"],
+                            "created_at": int(time.time()),
+                            "updated_at": int(time.time())
+                        }
+                        cfg = load_config()
+                        kdf_iters = cfg["security"]["kdf_iterations"]
+                        envelope, key, salt = encrypt_vault(empty_vault, password=master_pass, iterations=kdf_iters)
+                        auth_salt_b64, auth_verifier = _derive_legacy_auth_material(master_pass, kdf_iters)
+                        now = time.time()
+                        conn.execute(
+                            "INSERT INTO users (username, salt, envelope, created_at, updated_at, auth_salt, auth_verifier) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            (username, salt, json.dumps(envelope), now, now, auth_salt_b64, auth_verifier)
+                        )
+                        conn.commit()
 
                 session_token = secrets.token_hex(32)
                 sess = {
@@ -3650,6 +4473,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             if not sess.get("unlocked"):
                 self._send_json({"error": "Vault is locked"}, 401, origin)
                 return
+            if sess.get("zk_only") or sess.get("vault") is None:
+                self._send_json({"error": "Zero-knowledge session must use /api/vault/blob"}, 403, origin)
+                return
             items = body.get("items", [])
             sess["vault"]["items"] = items
             if "folders" in body:
@@ -3688,6 +4514,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             sess = self._get_active_session()
             if not sess.get("unlocked"):
                 self._send_json({"error": "Vault is locked"}, 401, origin)
+                return
+            if sess.get("zk_only") or sess.get("vault") is None:
+                self._send_json({"error": "Zero-knowledge session must use /api/vault/blob"}, 403, origin)
                 return
             item_ids = set(body.get("item_ids", []))
             permanent = bool(body.get("permanent", False))
@@ -3747,6 +4576,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             if not sess.get("unlocked"):
                 self._send_json({"error": "Vault is locked"}, 401, origin)
                 return
+            if sess.get("zk_only") or sess.get("vault") is None:
+                self._send_json({"error": "Zero-knowledge session must use /api/vault/blob"}, 403, origin)
+                return
             item_ids = set(body.get("item_ids", []))
             if not item_ids:
                 self._send_json({"error": "item_ids array is required"}, 400, origin)
@@ -3783,6 +4615,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             if not sess.get("unlocked"):
                 self._send_json({"error": "Vault is locked"}, 401, origin)
                 return
+            if sess.get("zk_only") or sess.get("vault") is None:
+                self._send_json({"error": "Zero-knowledge session must use /api/auth/zk/change-password"}, 403, origin)
+                return
             current_pass = body.get("current_password")
             new_pass = body.get("new_password")
             if not new_pass or len(new_pass) < 4:
@@ -3806,16 +4641,18 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                     self._send_json({"error": "Current password does not match"}, 400, origin)
                     return
 
+                kdf_iters = cfg["security"]["kdf_iterations"]
                 envelope, new_key, new_salt = encrypt_vault(
                     sess["vault"],
                     password=new_pass,
-                    iterations=cfg["security"]["kdf_iterations"]
+                    iterations=kdf_iters
                 )
+                new_auth_salt_b64, new_auth_verifier = _derive_legacy_auth_material(new_pass, kdf_iters)
                 with _db_lock:
                     with get_db() as conn:
                         conn.execute(
-                            "UPDATE users SET salt = ?, envelope = ?, updated_at = ? WHERE username = ?",
-                            (new_salt, json.dumps(envelope), time.time(), username)
+                            "UPDATE users SET salt = ?, envelope = ?, auth_salt = ?, auth_verifier = ?, updated_at = ? WHERE username = ?",
+                            (new_salt, json.dumps(envelope), new_auth_salt_b64, new_auth_verifier, time.time(), username)
                         )
                         conn.commit()
             else:
