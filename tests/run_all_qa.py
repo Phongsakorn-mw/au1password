@@ -18,6 +18,8 @@ import test_deep_backend
 import test_live_browser
 import test_batch_delete
 import test_multi_user
+import test_wp3_sync_send
+import test_zk_e2ee
 
 def is_port_open(host="127.0.0.1", port=8765):
     try:
@@ -91,6 +93,18 @@ def main():
         total_passed += p7
         total_failed += f7
         all_errors.extend(errs7)
+
+        # 8. Run WP3 Sync, Multi-User Parity, SSRF & Au1Send Tests
+        p8, f8, errs8 = test_wp3_sync_send.run_tests()
+        total_passed += p8
+        total_failed += f8
+        all_errors.extend(errs8)
+
+        # 9. Run Client-Side E2EE Unit 2 (ZK Auth & Blob) Tests
+        p9, f9, errs9 = test_zk_e2ee.run_tests()
+        total_passed += p9
+        total_failed += f9
+        all_errors.extend(errs9)
 
     finally:
         if server_proc:

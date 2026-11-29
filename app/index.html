@@ -5628,6 +5628,16 @@
     if (btnCopy) btnCopy.textContent = "Copy Link";
   }
 
+  function uint8ToBase64(bytes) {
+    const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const CHUNK_SIZE = 0x8000;
+    const parts = [];
+    for (let i = 0; i < arr.length; i += CHUNK_SIZE) {
+      parts.push(String.fromCharCode.apply(null, arr.subarray(i, i + CHUNK_SIZE)));
+    }
+    return btoa(parts.join(""));
+  }
+
   async function generateSendLink() {
     const secretInput = document.getElementById("sendSecretInput");
     const secretVal = secretInput.value;
@@ -5674,9 +5684,9 @@
       );
       const rawKey = await window.crypto.subtle.exportKey("raw", cryptoKey);
 
-      const b64Key = btoa(String.fromCharCode(...new Uint8Array(rawKey)));
-      const b64Iv = btoa(String.fromCharCode(...iv));
-      const b64Ct = btoa(String.fromCharCode(...new Uint8Array(encBuffer)));
+      const b64Key = uint8ToBase64(new Uint8Array(rawKey));
+      const b64Iv = uint8ToBase64(iv);
+      const b64Ct = uint8ToBase64(new Uint8Array(encBuffer));
 
       // POST to /api/send/create
       const res = await fetch("/api/send/create", {
@@ -6053,13 +6063,22 @@
   }
 
   async function triggerPushSync() {
+    if (!activeSessionToken) {
+      showToast("Please unlock your vault first.");
+      return;
+    }
     const btn = document.getElementById("btnSyncPush");
     btn.classList.add("pushing");
     setSyncDot("syncing");
     try {
-      let res = await fetch("/api/sync/push", { method: "POST" });
+      let res = await fetch("/api/sync/push", { method: "POST", headers: getAuthHeaders() });
       if (res.status === 404) {
-        res = await fetch("/api/gdrive/sync-push", { method: "POST" });
+        res = await fetch("/api/gdrive/sync-push", { method: "POST", headers: getAuthHeaders() });
+      }
+      if (res.status === 401) {
+        handleSessionUnauthorized();
+        setSyncDot("offline");
+        return;
       }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Push failed");
@@ -6075,13 +6094,22 @@
   }
 
   async function triggerPullSync() {
+    if (!activeSessionToken) {
+      showToast("Please unlock your vault first.");
+      return;
+    }
     const btn = document.getElementById("btnSyncPull");
     btn.classList.add("pulling");
     setSyncDot("syncing");
     try {
-      let res = await fetch("/api/sync/pull", { method: "POST" });
+      let res = await fetch("/api/sync/pull", { method: "POST", headers: getAuthHeaders() });
       if (res.status === 404) {
-        res = await fetch("/api/gdrive/sync-pull", { method: "POST" });
+        res = await fetch("/api/gdrive/sync-pull", { method: "POST", headers: getAuthHeaders() });
+      }
+      if (res.status === 401) {
+        handleSessionUnauthorized();
+        setSyncDot("offline");
+        return;
       }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Pull failed");
@@ -6095,6 +6123,13 @@
     } finally {
       btn.classList.remove("pulling");
     }
+  }
+
+  function handleSessionUnauthorized() {
+    activeSessionToken = null;
+    sessionStorage.removeItem("au1_session_token");
+    setVaultLockedState(true);
+    showToast(currentLang === "th" ? "เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง" : "Session expired. Please sign in again.");
   }
 
   function setSyncDot(state) {
@@ -6125,9 +6160,10 @@
   }
 
   async function loadSyncProvidersStatus() {
+    if (!activeSessionToken) return;
     try {
-      const res = await fetch("/api/sync/providers");
-      if (!res.ok) return;
+      const res = await fetch("/api/sync/providers", { headers: getAuthHeaders() });
+      if (res.status === 401 || !res.ok) return;
       const data = await res.json();
       activeSyncProvider = data.active_provider || "gdrive";
 
@@ -6145,7 +6181,8 @@
 
       if (data.providers && data.providers.github) {
         const gh = data.providers.github;
-        if (gh.type && document.getElementById("ghTargetTypeSelect")) document.getElementById("ghTargetTypeSelect").value = gh.type;
+        const ghType = gh.target_type || gh.type;
+        if (ghType && document.getElementById("ghTargetTypeSelect")) document.getElementById("ghTargetTypeSelect").value = ghType;
         if (gh.branch && document.getElementById("ghBranchInput")) document.getElementById("ghBranchInput").value = gh.branch;
         if (gh.repo && document.getElementById("ghRepoInput")) document.getElementById("ghRepoInput").value = gh.repo;
         if (gh.gist_id && document.getElementById("ghGistInput")) document.getElementById("ghGistInput").value = gh.gist_id;
@@ -6155,17 +6192,21 @@
 
       if (data.providers && data.providers.gitlab) {
         const gl = data.providers.gitlab;
-        if (gl.server && document.getElementById("glServerInput")) document.getElementById("glServerInput").value = gl.server;
+        const glServer = gl.server_url || gl.server;
+        const glProject = gl.project_id || gl.project;
+        if (glServer && document.getElementById("glServerInput")) document.getElementById("glServerInput").value = glServer;
         if (gl.branch && document.getElementById("glBranchInput")) document.getElementById("glBranchInput").value = gl.branch;
-        if (gl.project && document.getElementById("glProjectInput")) document.getElementById("glProjectInput").value = gl.project;
+        if (glProject && document.getElementById("glProjectInput")) document.getElementById("glProjectInput").value = glProject;
         if (gl.token && document.getElementById("glTokenInput")) document.getElementById("glTokenInput").value = gl.token;
       }
 
       if (data.providers && data.providers.safehost) {
         const sh = data.providers.safehost;
-        if (sh.endpoint && document.getElementById("shEndpointInput")) document.getElementById("shEndpointInput").value = sh.endpoint;
+        const shEndpoint = sh.endpoint_url || sh.endpoint;
+        const shToken = sh.auth_token || sh.token;
+        if (shEndpoint && document.getElementById("shEndpointInput")) document.getElementById("shEndpointInput").value = shEndpoint;
         if (sh.auth_type && document.getElementById("shAuthTypeSelect")) document.getElementById("shAuthTypeSelect").value = sh.auth_type;
-        if (sh.token && document.getElementById("shTokenInput")) document.getElementById("shTokenInput").value = sh.token;
+        if (shToken && document.getElementById("shTokenInput")) document.getElementById("shTokenInput").value = shToken;
       }
     } catch (e) {
       console.warn("loadSyncProvidersStatus error:", e);
@@ -6173,12 +6214,17 @@
   }
 
   async function setActiveSyncProvider(provider) {
+    if (!activeSessionToken) return;
     try {
       const res = await fetch("/api/sync/provider/select", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         body: JSON.stringify({ provider })
       });
+      if (res.status === 401) {
+        handleSessionUnauthorized();
+        return;
+      }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to set active provider");
       activeSyncProvider = provider;
@@ -6190,11 +6236,12 @@
   }
 
   async function saveSyncProviderConfig(provider) {
+    if (!activeSessionToken) return false;
     try {
       let payload = { provider, config: {} };
       if (provider === "github") {
         payload.config = {
-          type: document.getElementById("ghTargetTypeSelect").value,
+          target_type: document.getElementById("ghTargetTypeSelect").value,
           branch: document.getElementById("ghBranchInput").value.trim(),
           repo: document.getElementById("ghRepoInput").value.trim(),
           gist_id: document.getElementById("ghGistInput").value.trim(),
@@ -6202,42 +6249,54 @@
         };
       } else if (provider === "gitlab") {
         payload.config = {
-          server: document.getElementById("glServerInput").value.trim(),
+          server_url: document.getElementById("glServerInput").value.trim(),
           branch: document.getElementById("glBranchInput").value.trim(),
-          project: document.getElementById("glProjectInput").value.trim(),
+          project_id: document.getElementById("glProjectInput").value.trim(),
           token: document.getElementById("glTokenInput").value.trim()
         };
       } else if (provider === "safehost") {
         payload.config = {
-          endpoint: document.getElementById("shEndpointInput").value.trim(),
+          endpoint_url: document.getElementById("shEndpointInput").value.trim(),
           auth_type: document.getElementById("shAuthTypeSelect").value,
-          token: document.getElementById("shTokenInput").value.trim()
+          auth_token: document.getElementById("shTokenInput").value.trim()
         };
       }
       const res = await fetch("/api/sync/config", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         body: JSON.stringify(payload)
       });
+      if (res.status === 401) {
+        handleSessionUnauthorized();
+        return false;
+      }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to save provider config");
       showToast(`Configuration for ${provider.toUpperCase()} saved`);
+      return true;
     } catch (e) {
       alert("Error saving config: " + e.message);
+      return false;
     }
   }
 
   async function testSyncProvider(provider) {
+    if (!activeSessionToken) return;
     try {
-      await saveSyncProviderConfig(provider);
+      const saved = await saveSyncProviderConfig(provider);
+      if (!saved) return;
       showToast(`Testing ${provider.toUpperCase()} connection...`);
       const res = await fetch("/api/sync/test", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         body: JSON.stringify({ provider })
       });
+      if (res.status === 401) {
+        handleSessionUnauthorized();
+        return;
+      }
       const data = await res.json();
-      if (data.ok) {
+      if (res.ok && (data.success || data.ok)) {
         showToast(`✓ ${provider.toUpperCase()} connected successfully! (${data.message || 'Ready'})`);
       } else {
         alert(`✕ ${provider.toUpperCase()} connection failed:\n${data.error || 'Unknown error'}`);
@@ -6250,9 +6309,11 @@
   async function openSyncHub() {
     openModal("syncHubModal");
     document.getElementById("syncHubLocalCount").textContent = `${vaultItems.length} Items`;
+    if (!activeSessionToken) return;
     loadSyncProvidersStatus();
     try {
-      const res = await fetch("/api/gdrive/status");
+      const res = await fetch("/api/gdrive/status", { headers: getAuthHeaders() });
+      if (res.status === 401 || !res.ok) return;
       const data = await res.json();
       if (data.email) {
         document.getElementById("syncHubAccountEmail").textContent = data.email;
@@ -6277,12 +6338,13 @@
   }
 
   async function saveSyncOptions() {
+    if (!activeSessionToken) return;
     const target_folder = document.getElementById("syncTargetFolderSelect").value;
     const sync_mode = document.getElementById("syncModeSelect").value;
     const conflict_policy = document.getElementById("syncConflictSelect").value;
-    await fetch("/api/config", {
+    const res = await fetch("/api/config", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: getAuthHeaders(),
       body: JSON.stringify({
         gdrive: {
           target_folder,
@@ -6291,12 +6353,26 @@
         }
       })
     });
+    if (res.status === 401) {
+      handleSessionUnauthorized();
+      return;
+    }
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      showToast(data.error || "Failed to update sync preferences");
+      return;
+    }
     showToast("Sync preferences updated");
   }
 
   async function reauthGoogleDrive() {
+    if (!activeSessionToken) return;
     try {
-      const res = await fetch("/api/gdrive/auth-url", { method: "POST" });
+      const res = await fetch("/api/gdrive/auth-url", { method: "POST", headers: getAuthHeaders() });
+      if (res.status === 401) {
+        handleSessionUnauthorized();
+        return;
+      }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to generate authorization URL");
       if (data.auth_url && !data.launched) {
@@ -6309,8 +6385,18 @@
   }
 
   async function disconnectGoogleDrive() {
+    if (!activeSessionToken) return;
     if (!confirm("Disconnect Google Drive sync? Your local vault will remain safely stored on this computer.")) return;
-    await fetch("/api/gdrive/disconnect", { method: "POST" });
+    const res = await fetch("/api/gdrive/disconnect", { method: "POST", headers: getAuthHeaders() });
+    if (res.status === 401) {
+      handleSessionUnauthorized();
+      return;
+    }
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      showToast(data.error || "Failed to disconnect Google Drive");
+      return;
+    }
     document.getElementById("syncHubAccountEmail").textContent = "(Not connected)";
     document.getElementById("syncHubCloudStatus").textContent = "Disconnected";
     document.getElementById("syncHubCloudStatus").style.color = "var(--text-muted)";
@@ -6873,16 +6959,22 @@
   }
 
   async function disable2fa() {
-    const confirmMsg = currentLang === "th"
-      ? "คุณแน่ใจหรือไม่ว่าต้องการปิดใช้งาน 2FA? การเข้าสู่ระบบหลังจากนี้จะไม่ต้องใช้รหัสจาก Authenticator"
-      : "Are you sure you want to disable 2FA? Subsequent sign-ins will not require Authenticator codes.";
-    if (!confirm(confirmMsg)) return;
+    const promptMsg = currentLang === "th"
+      ? "กรุณากรอกรหัส 2FA 6 หลักปัจจุบันจากแอป Authenticator เพื่อยืนยันการปิดใช้งาน:"
+      : "Enter your current 6-digit Authenticator TOTP code to disable 2FA:";
+    const rawCode = prompt(promptMsg);
+    if (rawCode === null) return;
+    const code = rawCode.trim();
+    if (!/^\d{6}$/.test(code)) {
+      showToast(currentLang === "th" ? "กรุณากรอกรหัสตัวเลข 6 หลักที่ถูกต้อง" : "Please enter a valid 6-digit 2FA code");
+      return;
+    }
 
     try {
       const res = await fetch("/api/auth/2fa/disable", {
         method: "POST",
         headers: getAuthHeaders(),
-        body: JSON.stringify({})
+        body: JSON.stringify({ code })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to disable 2FA");
@@ -7321,12 +7413,31 @@
     openModal("extensionModal");
   }
 
-  function openSettingsModal() {
+  async function openSettingsModal() {
     check2faStatus();
+    if (activeSessionToken) {
+      try {
+        const res = await fetch("/api/config", { headers: getAuthHeaders() });
+        if (res.ok) {
+          const cfg = await res.json();
+          if (cfg.gdrive) {
+            const cidEl = document.getElementById("cfgClientIdInput");
+            const csEl = document.getElementById("cfgClientSecretInput");
+            if (cidEl && cfg.gdrive.client_id) cidEl.value = cfg.gdrive.client_id;
+            if (csEl) csEl.placeholder = cfg.gdrive.client_secret_configured ? "•••••••• (configured)" : "GOCSPX-xxxx";
+          }
+          if (cfg.security && cfg.security.kdf_iterations) {
+            const kdfEl = document.getElementById("cfgKdfInput");
+            if (kdfEl) kdfEl.value = cfg.security.kdf_iterations;
+          }
+        }
+      } catch (_) {}
+    }
     openModal("settingsModal");
   }
 
   async function saveSettingsFromModal() {
+    if (!activeSessionToken) return;
     const cfg = {
       gdrive: {
         client_id: document.getElementById("cfgClientIdInput").value.trim(),
@@ -7336,11 +7447,20 @@
         kdf_iterations: parseInt(document.getElementById("cfgKdfInput").value, 10) || 600000
       }
     };
-    await fetch("/api/config", {
+    const res = await fetch("/api/config", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: getAuthHeaders(),
       body: JSON.stringify(cfg)
     });
+    if (res.status === 401) {
+      handleSessionUnauthorized();
+      return;
+    }
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      showToast(data.error || "Failed to save settings");
+      return;
+    }
     closeModal("settingsModal");
     showToast("Settings saved");
   }

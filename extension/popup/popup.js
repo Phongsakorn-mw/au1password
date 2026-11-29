@@ -14,6 +14,39 @@ const THAI_MONTHS = ["มค", "กพ", "มีค", "เมย", "พค", "�
 const THAI_MONTH_FULL = ["มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน", "กรกฎาคม", "สิงหาคม", "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม"];
 const THAI_COLORS = ["แดง", "เหลือง", "ชมพู", "เขียว", "ส้ม", "ฟ้า", "ม่วง"];
 
+// Cryptographically Secure Random Helpers (Unbiased rejection sampling & Fisher-Yates)
+function cryptoRandInt(maxExclusive) {
+  if (!Number.isInteger(maxExclusive) || maxExclusive <= 0) {
+    throw new RangeError("maxExclusive must be a positive integer");
+  }
+  const maxUint32 = 0x100000000;
+  const limit = maxUint32 - (maxUint32 % maxExclusive);
+  const buf = new Uint32Array(1);
+  let val;
+  do {
+    crypto.getRandomValues(buf);
+    val = buf[0];
+  } while (val >= limit);
+  return val % maxExclusive;
+}
+
+function cryptoShuffleArray(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = cryptoRandInt(i + 1);
+    const tmp = arr[i];
+    arr[i] = arr[j];
+    arr[j] = tmp;
+  }
+  return arr;
+}
+
+function generateItemId() {
+  const bytes = new Uint8Array(6);
+  crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+  return `item_${Date.now()}_${hex}`;
+}
+
 // 1. Generate Thai Mnemonic Code: ศ20พย69ฟ้า13 (with optional randomization on regeneration)
 function generateThaiMnemonicCode(addSuffix = false, randomize = false) {
   const now = new Date();
@@ -24,11 +57,11 @@ function generateThaiMnemonicCode(addSuffix = false, randomize = false) {
   let hourStr = String(now.getHours()).padStart(2, "0");
 
   if (randomize) {
-    dayOfWeek = Math.floor(Math.random() * 7);
-    const randDay = 1 + Math.floor(Math.random() * 28);
+    dayOfWeek = cryptoRandInt(7);
+    const randDay = 1 + cryptoRandInt(28);
     dateStr = String(randDay).padStart(2, "0");
-    monthIndex = Math.floor(Math.random() * 12);
-    const randHour = Math.floor(Math.random() * 24);
+    monthIndex = cryptoRandInt(12);
+    const randHour = cryptoRandInt(24);
     hourStr = String(randHour).padStart(2, "0");
   }
 
@@ -63,23 +96,23 @@ function generateStandardPassword(length = 18, useUpper = true, useLower = true,
   if (useSyms) pool += symbols;
   if (!pool) pool = lower + numbers;
 
-  let pass = "";
-  if (useLower) pass += lower[Math.floor(Math.random() * lower.length)];
-  if (useUpper) pass += upper[Math.floor(Math.random() * upper.length)];
-  if (useNums) pass += numbers[Math.floor(Math.random() * numbers.length)];
-  if (useSyms) pass += symbols[Math.floor(Math.random() * symbols.length)];
+  const chars = [];
+  if (useLower) chars.push(lower[cryptoRandInt(lower.length)]);
+  if (useUpper) chars.push(upper[cryptoRandInt(upper.length)]);
+  if (useNums) chars.push(numbers[cryptoRandInt(numbers.length)]);
+  if (useSyms) chars.push(symbols[cryptoRandInt(symbols.length)]);
 
-  while (pass.length < length) {
-    pass += pool[Math.floor(Math.random() * pool.length)];
+  while (chars.length < length) {
+    chars.push(pool[cryptoRandInt(pool.length)]);
   }
-  return pass.split("").sort(() => 0.5 - Math.random()).join("");
+  return cryptoShuffleArray(chars).join("");
 }
 
 // 3. Generate PIN Code
 function generatePin(length = 6) {
   let pin = "";
   for (let i = 0; i < length; i++) {
-    pin += Math.floor(Math.random() * 10);
+    pin += String(cryptoRandInt(10));
   }
   return pin;
 }
@@ -587,7 +620,7 @@ function handleSaveItem(e) {
   const existing = allItems.find(it => it.id === id);
   const itemData = {
     ...(existing || {}),
-    id: id || ("item_" + Date.now() + "_" + Math.random().toString(36).substr(2, 6)),
+    id: id || generateItemId(),
     title,
     type: document.getElementById("editType").value,
     username: document.getElementById("editUsername").value.trim(),
@@ -1272,9 +1305,13 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!val) return;
       if (window.chrome?.runtime?.sendMessage) {
         chrome.runtime.sendMessage({ action: "setServerUrl", serverUrl: val }, (res) => {
-          updateServerUrlUI(res.serverUrl);
-          showToast(`Server updated: ${res.serverUrl}`);
-          loadVaultData();
+          if (res && res.success) {
+            updateServerUrlUI(res.serverUrl);
+            showToast(`Server updated: ${res.serverUrl}`);
+            loadVaultData();
+          } else {
+            showToast(res?.error || "Invalid server URL");
+          }
         });
       } else {
         updateServerUrlUI(val);
@@ -1420,8 +1457,19 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   document.getElementById("btnOpenEditUrl").addEventListener("click", () => {
-    const url = document.getElementById("editUrl").value;
-    if (url) window.open(url, "_blank");
+    const raw = (document.getElementById("editUrl").value || "").trim();
+    if (!raw) return;
+    try {
+      const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw);
+      const parsed = new URL(hasScheme ? raw : `https://${raw}`);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        showToast("Only http:// and https:// URLs can be opened");
+        return;
+      }
+      window.open(parsed.href, "_blank", "noopener,noreferrer");
+    } catch (e) {
+      showToast("Invalid URL");
+    }
   });
 
   document.getElementById("btnCopyEditTotp").addEventListener("click", async () => {

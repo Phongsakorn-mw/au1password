@@ -288,10 +288,22 @@ def run_tests():
         failed += 1
         errors.append(("2FA login verification", str(e)))
 
-    # Test 10: 2FA Disable
+    # Test 10: 2FA Disable (must reject missing/empty/invalid TOTP before allowing valid code)
     try:
         if totp_secret and new_token_b:
             valid_code = compute_test_totp(totp_secret)
+            wrong_code = "111111" if valid_code != "111111" else "222222"
+
+            for bad_payload, label in [({}, "missing code"), ({"code": ""}, "empty code"), ({"code": wrong_code}, "invalid code")]:
+                try:
+                    post_json("/api/auth/2fa/disable", bad_payload, token=new_token_b)
+                    raise AssertionError(f"Expected 400/401 for 2FA disable with {label}")
+                except urllib.error.HTTPError as err:
+                    assert err.code in (400, 401), f"Expected 400/401 for {label}, got {err.code}"
+
+            res_still_on = get_json("/api/auth/2fa/status", token=new_token_b)
+            assert json.loads(res_still_on.read().decode()).get("enabled") is True, "2FA was disabled despite invalid/missing code"
+
             res_dis = post_json("/api/auth/2fa/disable", {"code": valid_code}, token=new_token_b)
             assert json.loads(res_dis.read().decode()).get("success") is True
 

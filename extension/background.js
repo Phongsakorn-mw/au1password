@@ -19,7 +19,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetchWithTimeout(url, { ...options, signal: controller.signal });
+    const res = await fetch(url, { ...options, signal: controller.signal });
     return res;
   } catch (err) {
     if (err.name === "AbortError") {
@@ -110,7 +110,34 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       }
 
       if (request.action === "setServerUrl") {
-        const newUrl = (request.serverUrl || DEFAULT_SERVER_URL).trim().replace(/\/+$/, "");
+        const rawInput = request.serverUrl === undefined || request.serverUrl === null
+          ? DEFAULT_SERVER_URL
+          : String(request.serverUrl);
+        const newUrl = rawInput.trim().replace(/\/+$/, "");
+        if (!newUrl) {
+          sendResponse({ success: false, error: "Invalid server URL" });
+          return;
+        }
+        let parsedUrl;
+        try {
+          parsedUrl = new URL(newUrl);
+        } catch (e) {
+          sendResponse({ success: false, error: "Invalid server URL format" });
+          return;
+        }
+        const hostLower = (parsedUrl.hostname || "").toLowerCase();
+        const isLoopback = hostLower === "localhost" || hostLower === "127.0.0.1" || hostLower === "[::1]";
+        if (!hostLower) {
+          sendResponse({ success: false, error: "Server URL must include a valid hostname" });
+          return;
+        }
+        if (parsedUrl.protocol !== "https:" && !(parsedUrl.protocol === "http:" && isLoopback)) {
+          sendResponse({
+            success: false,
+            error: "Unsupported protocol: use https:// for remote servers (http:// is allowed only for localhost, 127.0.0.1, or [::1])"
+          });
+          return;
+        }
         if (chrome.storage?.local) {
           await chrome.storage.local.set({ serverUrl: newUrl });
         }
@@ -224,7 +251,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         let items = data.items || [];
         const itemToSave = request.item;
         if (!itemToSave.id) {
-          itemToSave.id = "item_" + Date.now() + "_" + Math.random().toString(36).substr(2, 6);
+          const idBytes = new Uint8Array(6);
+          crypto.getRandomValues(idBytes);
+          const idHex = Array.from(idBytes, b => b.toString(16).padStart(2, "0")).join("");
+          itemToSave.id = "item_" + Date.now() + "_" + idHex;
         }
         itemToSave.updated_at = Math.floor(Date.now() / 1000);
 
@@ -385,20 +415,31 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       // 11. Autofill Credentials in Webpage
       if (request.action === "autofill") {
         chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-          if (tabs && tabs[0]?.id) {
-            chrome.tabs.sendMessage(tabs[0].id, {
-              action: "fillCredentials",
-              username: request.username,
-              password: request.password,
-              totp: request.totp
-            }, () => {
-              if (chrome.runtime.lastError) {
-                // Ignore tab error if content script not loaded
-              }
-            });
+          if (chrome.runtime.lastError) {
+            sendResponse({ success: false, error: chrome.runtime.lastError.message || "Failed to query active tab" });
+            return;
           }
+          if (!tabs || !tabs[0]?.id) {
+            sendResponse({ success: false, error: "No active tab found for autofill" });
+            return;
+          }
+          chrome.tabs.sendMessage(tabs[0].id, {
+            action: "fillCredentials",
+            username: request.username,
+            password: request.password,
+            totp: request.totp
+          }, (tabResponse) => {
+            if (chrome.runtime.lastError) {
+              sendResponse({ success: false, error: chrome.runtime.lastError.message || "Content script unavailable on active tab" });
+              return;
+            }
+            if (!tabResponse || tabResponse.filled === false || tabResponse.success === false) {
+              sendResponse({ success: false, error: tabResponse?.error || "Autofill failed in target tab" });
+              return;
+            }
+            sendResponse({ success: true, data: tabResponse });
+          });
         });
-        sendResponse({ success: true });
         return;
       }
 
@@ -409,13 +450,46 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           sendResponse({ success: false });
           return;
         }
+
+        const isExtensionInternal = (sender?.url && sender.url.startsWith("chrome-extension://")) ||
+                                    (sender?.tab?.url && sender.tab.url.startsWith("chrome-extension://"));
+        let host = "";
+        const requestedHost = (creds.host || "").toLowerCase().trim();
+
+        if (!isExtensionInternal) {
+          if (!sender?.tab?.url) {
+            sendResponse({ success: false, error: "Missing sender tab URL" });
+            return;
+          }
+          try {
+            const tabHost = new URL(sender.tab.url).hostname.toLowerCase().trim();
+            if (!tabHost) {
+              sendResponse({ success: false, error: "Invalid tab host" });
+              return;
+            }
+            if (requestedHost && tabHost !== requestedHost && !tabHost.endsWith("." + requestedHost) && !requestedHost.endsWith("." + tabHost)) {
+              console.warn(`[Security Alert] Rejected spoofed login submit. Tab origin: ${tabHost}, Requested host: ${requestedHost}`);
+              sendResponse({ success: false, error: "Security violation: Host mismatch between tab and submission" });
+              return;
+            }
+            host = tabHost;
+          } catch (e) {
+            sendResponse({ success: false, error: "Invalid tab URL" });
+            return;
+          }
+        } else {
+          host = extractDomainHostname(requestedHost) || requestedHost;
+          if (!host) {
+            sendResponse({ success: false, error: "Invalid host" });
+            return;
+          }
+        }
+
         const headers = await getAuthHeaders();
         const res = await fetchWithTimeout(`${serverUrl}/api/vault/items`, { headers });
         if (!res.ok) throw new Error("Vault locked");
         const data = await res.json();
         const items = data.items || [];
-        const host = (creds.host || "").toLowerCase();
-        const rootHost = host.split(".").slice(-2).join(".");
         const inputUser = (creds.username || "").toLowerCase();
 
         // Find matches for this domain
@@ -430,7 +504,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             success: true,
             suggestion: {
               actionType: "new",
-              host: creds.host,
+              host,
               username: creds.username,
               password: creds.password,
               title: host.charAt(0).toUpperCase() + host.slice(1)
@@ -450,7 +524,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                 suggestion: {
                   actionType: "update",
                   id: sameUser.id,
-                  host: creds.host,
+                  host,
                   username: creds.username,
                   password: creds.password,
                   title: sameUser.title
@@ -463,7 +537,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
               success: true,
               suggestion: {
                 actionType: "add_account",
-                host: creds.host,
+                host,
                 username: creds.username,
                 password: creds.password,
                 title: host.charAt(0).toUpperCase() + host.slice(1)

@@ -282,6 +282,7 @@
     if (!window.chrome?.runtime?.id) return;
     const host = window.location.hostname;
     chrome.runtime.sendMessage({ action: "getLoginsForHost", host }, (res) => {
+      const runtimeErr = chrome.runtime.lastError;
       const dd = document.createElement("div");
       dd.className = "au1-autofill-dropdown";
       activeDropdown = dd;
@@ -307,15 +308,19 @@
 
       dd.addEventListener("click", (e) => e.stopPropagation());
 
-      if (!res || !res.success) {
+      if (runtimeErr || !res || !res.success) {
+        const errTitle = runtimeErr ? "Extension Connection Error" : "Vault Locked or Offline";
+        const errDetail = runtimeErr?.message
+          ? escapeHtml(runtimeErr.message)
+          : "Open Au1Password extension icon to unlock with Master Password.";
         dd.innerHTML = `
           <div style="padding: 12px; text-align: center; color: #94a3b8;">
-            <div style="font-weight: 600; color: #f43f5e; margin-bottom: 4px;">Vault Locked or Offline</div>
-            <div style="font-size: 11px;">Open Au1Password extension icon to unlock with Master Password.</div>
+            <div style="font-weight: 600; color: #f43f5e; margin-bottom: 4px;">${errTitle}</div>
+            <div style="font-size: 11px;">${errDetail}</div>
           </div>
         `;
         appendGeneratorControls(dd, input);
-      document.body.appendChild(dd);
+        document.body.appendChild(dd);
         return;
       }
 
@@ -527,28 +532,6 @@
     }
   }
 
-  function showInlineToast(text) {
-    const toast = document.createElement("div");
-    Object.assign(toast.style, {
-      position: "fixed",
-      bottom: "24px",
-      right: "24px",
-      background: "#0f172a",
-      color: "#38bdf8",
-      border: "1px solid #0284c7",
-      padding: "10px 16px",
-      borderRadius: "8px",
-      boxShadow: "0 10px 15px -3px rgba(0, 0, 0, 0.4)",
-      zIndex: "2147483647",
-      fontSize: "12px",
-      fontWeight: "500",
-      fontFamily: "sans-serif"
-    });
-    toast.textContent = text;
-    document.body.appendChild(toast);
-    setTimeout(() => toast.remove(), 2500);
-  }
-
   // Scan and attach badges (Debounced & Performance Guarded)
   let scanDebounceTimer = null;
   function debouncedScan() {
@@ -750,15 +733,16 @@
     }
   }
 
-  function showInlineToast(msg) {
+  function showInlineToast(msg, isError = false) {
     const t = document.createElement("div");
+    const accent = isError ? "#ef4444" : "#3b82f6";
     Object.assign(t.style, {
       position: "fixed",
       bottom: "24px",
       right: "24px",
       background: "#090a0f",
-      border: "1px solid #3b82f6",
-      color: "#f1f5f9",
+      border: `1px solid ${accent}`,
+      color: isError ? "#fecaca" : "#f1f5f9",
       padding: "10px 16px",
       borderRadius: "8px",
       fontSize: "12px",
@@ -770,10 +754,10 @@
       gap: "8px",
       transition: "opacity 0.2s ease"
     });
-    t.innerHTML = `
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#3b82f6" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-      <span>${escapeHtml(msg)}</span>
-    `;
+    const icon = isError
+      ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#ef4444" stroke-width="2.5"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>`
+      : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#3b82f6" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>`;
+    t.innerHTML = `${icon}<span>${escapeHtml(msg)}</span>`;
     document.body.appendChild(t);
     setTimeout(() => {
       t.style.opacity = "0";
@@ -844,10 +828,14 @@
     document.getElementById("btnDismissAu1Save").onclick = () => banner.remove();
     document.getElementById("btnIgnoreAu1Save").onclick = () => banner.remove();
 
-    document.getElementById("btnConfirmAu1Save").onclick = () => {
+    document.getElementById("btnConfirmAu1Save").addEventListener("click", (e) => {
+      if (!e || !e.isTrusted) return;
+      const pageUrl = (window.location.origin && window.location.origin !== "null")
+        ? window.location.origin
+        : window.location.href;
       const itemToSave = {
         title: suggestion.title,
-        url: "https://" + suggestion.host,
+        url: pageUrl,
         username: suggestion.username,
         password: suggestion.password,
         type: "login",
@@ -858,15 +846,21 @@
       if (suggestion.id) itemToSave.id = suggestion.id;
 
       chrome.runtime.sendMessage({ action: "saveItem", item: itemToSave }, (resp) => {
+        if (chrome.runtime.lastError || !resp || !resp.success) {
+          const errMsg = chrome.runtime.lastError?.message || resp?.error || "Failed to save password";
+          showInlineToast(`Save failed: ${errMsg}`, true);
+          return;
+        }
         banner.innerHTML = `
           <div style="display: flex; align-items: center; gap: 8px; color: #3b82f6; font-weight: 700; font-size: 12.5px; padding: 4px 0;">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#3b82f6" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
             <span>Password Saved to Au1Password!</span>
           </div>
         `;
+        showInlineToast("Password Saved to Au1Password!");
         setTimeout(() => banner.remove(), 2200);
       });
-    };
+    });
   }
 
   // Detect username field with intelligent priority
@@ -914,6 +908,7 @@
 
     if (!window.chrome?.runtime?.id) return;
     chrome.runtime.sendMessage({ action: "inspectLoginSubmit", creds }, (res) => {
+      if (chrome.runtime.lastError) return;
       if (res && res.success && res.suggestion) {
         showSmartSaveBanner(res.suggestion);
       }
