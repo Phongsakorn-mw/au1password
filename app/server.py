@@ -1207,12 +1207,18 @@ def _validate_sync_urls_in_config(sync_section: dict):
         return
     gl = sync_section.get("gitlab")
     if isinstance(gl, dict):
-        gl_url = (gl.get("server_url") or "").strip()
+        raw_gl_url = gl.get("server_url")
+        if raw_gl_url is not None and not isinstance(raw_gl_url, str):
+            raise ValueError("GitLab server_url must be a string")
+        gl_url = (raw_gl_url or "").strip()
         if gl_url:
             validate_sync_url(gl_url, resolve_dns=True)
     sh = sync_section.get("safehost")
     if isinstance(sh, dict):
-        sh_url = (sh.get("endpoint_url") or "").strip()
+        raw_sh_url = sh.get("endpoint_url")
+        if raw_sh_url is not None and not isinstance(raw_sh_url, str):
+            raise ValueError("SafeHost endpoint_url must be a string")
+        sh_url = (raw_sh_url or "").strip()
         if sh_url:
             validate_sync_url(sh_url, resolve_dns=True)
 
@@ -2263,6 +2269,15 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         if url.path.startswith("/api/send/"):
             send_id = url.path[len("/api/send/"):]
             res = get_and_consume_ephemeral_send(send_id)
+            with state_lock:
+                if not res or res.get("expired") or res.get("views_left", 0) <= 0:
+                    ephemeral_sends.pop(send_id, None)
+                elif send_id in ephemeral_sends:
+                    remaining_views = res["views_left"]
+                    ephemeral_sends[send_id]["views_left"] = min(
+                        ephemeral_sends[send_id].get("views_left", remaining_views),
+                        remaining_views,
+                    )
             if not res:
                 self._send_json({"error": "Secure link not found or already deleted"}, 404, origin)
                 return
@@ -3248,6 +3263,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             if not self._validate_session_token():
                 self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
                 return
+            config_error = None
             with _config_lock:
                 cfg = load_config()
                 normalized_body = copy.deepcopy(body)
@@ -3261,9 +3277,12 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 try:
                     _validate_sync_urls_in_config(cfg.get("sync", {}))
                 except ValueError as ve:
-                    self._send_json({"error": str(ve)}, 400, origin)
-                    return
-                save_config(cfg)
+                    config_error = str(ve)
+                if config_error is None:
+                    save_config(cfg)
+            if config_error is not None:
+                self._send_json({"error": config_error}, 400, origin)
+                return
             self._send_json({"success": True, "config": redact_config(cfg)}, 200, origin)
 
         elif url.path == "/api/gdrive/auth-url":
@@ -3457,6 +3476,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
                 return
             req_data = self._read_json()
+            config_error = None
             with _config_lock:
                 cfg = load_config()
                 if "sync" not in cfg:
@@ -3474,21 +3494,25 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 if "active_provider" in req_data:
                     ap = str(req_data["active_provider"]).lower().strip()
                     if ap not in ("gdrive", "github", "gitlab", "safehost"):
-                        self._send_json({"error": "Invalid active_provider. Supported: gdrive, github, gitlab, safehost"}, 400, origin)
-                        return
-                    cfg["sync"]["active_provider"] = ap
+                        config_error = "Invalid active_provider. Supported: gdrive, github, gitlab, safehost"
+                    else:
+                        cfg["sync"]["active_provider"] = ap
                 if "sync_mode" in req_data:
                     cfg["sync"]["sync_mode"] = req_data["sync_mode"]
                 if "conflict_policy" in req_data:
                     cfg["sync"]["conflict_policy"] = req_data["conflict_policy"]
 
-                try:
-                    _validate_sync_urls_in_config(cfg["sync"])
-                except ValueError as ve:
-                    self._send_json({"error": str(ve)}, 400, origin)
-                    return
+                if config_error is None:
+                    try:
+                        _validate_sync_urls_in_config(cfg["sync"])
+                    except ValueError as ve:
+                        config_error = str(ve)
 
-                save_config(cfg)
+                if config_error is None:
+                    save_config(cfg)
+            if config_error is not None:
+                self._send_json({"error": config_error}, 400, origin)
+                return
             self._send_json({"success": True, "message": "Cloud sync settings saved successfully"}, 200, origin)
 
         elif url.path == "/api/sync/push":

@@ -215,7 +215,39 @@ def run_tests():
         except Exception as e:
             log_test("Config Secret Preservation", False, str(e))
 
-        # Test 3: Malformed Content-Length and malformed JSON return 400 (never 500)
+        # Test 3: Consumed one-view sends release in-memory capacity
+        try:
+            send_ids = []
+            for i in range(100):
+                st_create, create_res = _http_json(
+                    f"{base_url}/api/send/create",
+                    "POST",
+                    {"ciphertext": f"capacity-test-{i}", "expires_secs": 60, "max_views": 1},
+                )
+                assert st_create == 200 and create_res.get("send_id"), (
+                    f"Send {i + 1} failed before reaching capacity: {st_create} {create_res}"
+                )
+                send_ids.append(create_res["send_id"])
+
+            for send_id in send_ids:
+                st_consume, consume_res = _http_json(f"{base_url}/api/send/{send_id}")
+                assert st_consume == 200 and consume_res.get("views_left") == 0, (
+                    f"Consuming one-view send {send_id} failed: {st_consume} {consume_res}"
+                )
+
+            st_after, after_res = _http_json(
+                f"{base_url}/api/send/create",
+                "POST",
+                {"ciphertext": "capacity-test-after-consume", "expires_secs": 60, "max_views": 1},
+            )
+            assert st_after == 200 and after_res.get("send_id"), (
+                f"Creation after consuming 100 sends was blocked: {st_after} {after_res}"
+            )
+            log_test("Au1Send Capacity: consumed one-view sends free capacity for new sends", True)
+        except Exception as e:
+            log_test("Au1Send Capacity: consumed one-view sends free capacity", False, str(e))
+
+        # Test 4: Malformed Content-Length and malformed JSON return 400 (never 500)
         try:
             parsed_port = int(base_url.rsplit(":", 1)[1])
             for bad_cl in ("abc", "-5"):
@@ -259,7 +291,7 @@ def run_tests():
         except Exception as e:
             log_test("Request Body Parsing: 400/413 enforcement", False, str(e))
 
-        # Test 4: SSRF Rejection on safehost/gitlab URLs
+        # Test 5: SSRF Rejection on safehost/gitlab URLs
         try:
             ssrf_urls = [
                 "http://169.254.169.254/latest/meta-data/",
@@ -304,7 +336,36 @@ def run_tests():
         except Exception as e:
             log_test("SSRF Defense: Reject metadata/private/loopback URLs", False, str(e))
 
-        # Test 5: Multi-User /api/vault/import & /api/sync/pull isolation
+        # Test 6: Non-string sync URLs return clean client errors
+        try:
+            for field, provider in (("server_url", "gitlab"), ("endpoint_url", "safehost")):
+                for bad_value in (123, 0, False, [], {}):
+                    st_sync, sync_res = _http_json(
+                        f"{base_url}/api/sync/config",
+                        "POST",
+                        {"provider": provider, "config": {field: bad_value}},
+                        auth_hdr,
+                    )
+                    assert st_sync == 400 and "error" in sync_res, (
+                        f"/api/sync/config accepted {field}={bad_value!r}: {st_sync} {sync_res}"
+                    )
+
+                    st_config, config_res = _http_json(
+                        f"{base_url}/api/config",
+                        "POST",
+                        {"sync": {provider: {field: bad_value}}},
+                        auth_hdr,
+                    )
+                    assert st_config == 400 and "error" in config_res, (
+                        f"/api/config accepted {field}={bad_value!r}: {st_config} {config_res}"
+                    )
+                    assert "must be a string" in sync_res["error"]
+                    assert "must be a string" in config_res["error"]
+            log_test("Sync URL Types: non-string GitLab and SafeHost URLs return clean 400 errors", True)
+        except Exception as e:
+            log_test("Sync URL Types: non-string URLs return clean 400 errors", False, str(e))
+
+        # Test 7: Multi-User /api/vault/import & /api/sync/pull isolation
         try:
             st_a, reg_a = _http_json(f"{base_url}/api/auth/register", "POST", {"username": "wp3_alice", "password": "AlicePass!123"})
             st_b, reg_b = _http_json(f"{base_url}/api/auth/register", "POST", {"username": "wp3_bob", "password": "BobPass!456"})
@@ -431,7 +492,7 @@ def run_tests():
         except Exception as e:
             log_test("Multi-User Isolation: /api/vault/import & /api/sync/pull", False, str(e))
 
-        # Test 6: Au1Send Viewer XSS & URL Scheme Validation (via live HTTP + Node JS execution)
+        # Test 8: Au1Send Viewer XSS & URL Scheme Validation (via live HTTP + Node JS execution)
         try:
             st_v, viewer_html = _http_raw(f"{base_url}/send/wp3-xss-test")
             assert st_v == 200, f"GET /send/... returned {st_v}"
@@ -508,7 +569,7 @@ def run_tests():
         except Exception as e:
             log_test("Au1Send Security: XSS & URL validation", False, str(e))
 
-        # Test 7: app/index.html Auth Headers & Chunked Base64 Scale (>= 1.5 MB)
+        # Test 9: app/index.html Auth Headers & Chunked Base64 Scale (>= 1.5 MB)
         try:
             index_html = (ROOT_DIR / "app" / "index.html").read_text(encoding="utf-8")
             assert "String.fromCharCode(..." not in index_html, "Found spread String.fromCharCode(... in app/index.html!"
@@ -545,7 +606,7 @@ def run_tests():
         except Exception as e:
             log_test("Frontend Auth & Scale", False, str(e))
 
-        # Test 8: Concurrent save_config() / load_config() atomicity (zero JSON corruption)
+        # Test 10: Concurrent save_config() / load_config() atomicity (zero JSON corruption)
         try:
             import app.server as srv
             with tempfile.TemporaryDirectory() as cfg_tmp:
@@ -580,6 +641,62 @@ def run_tests():
             log_test("Atomic Config Persistence: concurrent load_config/save_config stays valid JSON with zero leftovers", True)
         except Exception as e:
             log_test("Atomic Config Persistence: concurrent load/save", False, str(e))
+
+        # Test 11: Config response writes happen after releasing the config lock
+        try:
+            import app.server as srv
+
+            class TrackingLock:
+                def __init__(self):
+                    self._lock = threading.RLock()
+                    self._depth = threading.local()
+
+                def __enter__(self):
+                    self._lock.acquire()
+                    self._depth.value = getattr(self._depth, "value", 0) + 1
+                    return self
+
+                def __exit__(self, exc_type, exc_value, traceback):
+                    self._depth.value -= 1
+                    self._lock.release()
+
+                def held_by_current_thread(self):
+                    return getattr(self._depth, "value", 0) > 0
+
+            with tempfile.TemporaryDirectory() as cfg_tmp:
+                original_config_path = srv.DEFAULT_CONFIG_PATH
+                original_config_lock = srv._config_lock
+                config_lock = TrackingLock()
+                srv.DEFAULT_CONFIG_PATH = Path(cfg_tmp) / "config.json"
+                srv._config_lock = config_lock
+                try:
+                    cases = [
+                        ("/api/config", {"vault": {"idle_timeout_minutes": 5}}, None),
+                        ("/api/config", {"sync": {"safehost": {"endpoint_url": 123}}}, None),
+                        ("/api/sync/config", {}, {"provider": "safehost", "config": {"endpoint_url": ""}}),
+                        ("/api/sync/config", {}, {"active_provider": "unsupported"}),
+                        ("/api/sync/config", {}, {"provider": "safehost", "config": {"endpoint_url": 123}}),
+                    ]
+                    response_states = []
+                    for path, body, request_data in cases:
+                        handler = srv.Au1RequestHandler.__new__(srv.Au1RequestHandler)
+                        handler._validate_session_token = lambda: True
+                        if request_data is not None:
+                            handler._read_json = lambda data=request_data: data
+                        handler._send_json = lambda data, status=200, origin=None: response_states.append(
+                            (path, status, config_lock.held_by_current_thread())
+                        )
+                        handler._handle_post(srv.urllib.parse.urlparse(path), body, None)
+
+                    locked_writes = [response for response in response_states if response[2]]
+                    assert not locked_writes, f"Config responses were written while _config_lock was held: {locked_writes}"
+                    assert [response[1] for response in response_states] == [200, 400, 200, 400, 400]
+                finally:
+                    srv.DEFAULT_CONFIG_PATH = original_config_path
+                    srv._config_lock = original_config_lock
+            log_test("Config Lock Scope: /api/config and /api/sync/config write responses outside the lock", True)
+        except Exception as e:
+            log_test("Config Lock Scope: response writes happen outside config lock", False, str(e))
 
     finally:
         _stop_isolated_server(proc, data_dir)
