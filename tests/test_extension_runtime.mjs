@@ -99,6 +99,7 @@ function createBackgroundHarness({
 
   const chromeMock = {
     runtime: {
+      id: "test-extension-id",
       lastError: null,
       onMessage: {
         addListener(fn) {
@@ -198,7 +199,10 @@ function createBackgroundHarness({
   vm.runInContext(bgCode, sandbox, { filename: "extension/background.js" });
   assert.equal(typeof messageListener, "function", "background.js should register chrome.runtime.onMessage listener");
 
-  function sendMessage(request, sender = { url: "chrome-extension://test-ext/popup.html" }) {
+  function sendMessage(request, sender = {
+    id: chromeMock.runtime.id,
+    url: `chrome-extension://${chromeMock.runtime.id}/popup/popup.html`
+  }) {
     return new Promise((resolve, reject) => {
       let resolved = false;
       const timer = setTimeout(() => {
@@ -254,6 +258,7 @@ function makeMockElement(tag = "div", id = "") {
   const attrs = {};
   const classes = new Set();
   const children = [];
+  let innerHTML = "";
   const el = {
     tagName: tag.toUpperCase(),
     id,
@@ -262,7 +267,6 @@ function makeMockElement(tag = "div", id = "") {
     checked: false,
     disabled: false,
     textContent: "",
-    innerHTML: "",
     href: "",
     title: "",
     dataset: {},
@@ -315,6 +319,13 @@ function makeMockElement(tag = "div", id = "") {
     children,
     _listeners: listeners
   };
+  Object.defineProperty(el, "innerHTML", {
+    get() { return innerHTML; },
+    set(value) {
+      innerHTML = String(value);
+      children.length = 0;
+    }
+  });
   return el;
 }
 
@@ -322,6 +333,7 @@ function createPopupHarness({ localStorageInitial = {} } = {}) {
   const elements = new Map();
   const docListeners = {};
   const openedUrls = [];
+  const clipboardWrites = [];
   const localData = { ...localStorageInitial };
   let mathRandomCalls = 0;
   let getRandomValuesCalls = 0;
@@ -422,7 +434,7 @@ function createPopupHarness({ localStorageInitial = {} } = {}) {
     clearTimeout: () => {},
     setInterval: () => 1,
     clearInterval: () => {},
-    navigator: { clipboard: { writeText: async () => {} } },
+    navigator: { clipboard: { writeText: async (value) => { clipboardWrites.push(value); } } },
     console: { log: () => {}, warn: () => {}, error: () => {} }
   };
   sandbox.self = sandbox;
@@ -440,6 +452,7 @@ function createPopupHarness({ localStorageInitial = {} } = {}) {
     getEl,
     bodyEl,
     openedUrls,
+    clipboardWrites,
     localData,
     setRuntimeLastError(err) { runtimeLastError = err; },
     setSendMessageResponder(fn) { sendMessageResponder = fn; },
@@ -456,6 +469,7 @@ function createAutofillHarness({ origin = "http://localhost:8765", href = "http:
   let sendMessageResponder = (_msg, cb) => cb({ success: true });
   let onMessageListener = null;
   let querySelectorAllImpl = () => [];
+  const clipboardWrites = [];
 
   const bodyEl = {
     appendChild(el) {
@@ -531,7 +545,7 @@ function createAutofillHarness({ origin = "http://localhost:8765", href = "http:
     requestAnimationFrame: () => 1,
     setTimeout: () => 1,
     clearTimeout: () => {},
-    navigator: { clipboard: { writeText: async () => {} } },
+    navigator: { clipboard: { writeText: async (value) => { clipboardWrites.push(value); } } },
     console: { log: () => {}, warn: () => {}, error: () => {} }
   };
 
@@ -544,6 +558,7 @@ function createAutofillHarness({ origin = "http://localhost:8765", href = "http:
     byId,
     appendedToBody,
     sentMessages,
+    clipboardWrites,
     getOnMessageListener: () => onMessageListener,
     setQuerySelectorAll(fn) { querySelectorAllImpl = fn; },
     setRuntimeLastError(err) { runtimeLastError = err; },
@@ -1051,6 +1066,143 @@ async function main() {
     assert.equal(legacyCalls.length, 0, "Extension must never call legacy plaintext endpoints");
   });
 
+  await test("background: lock clears local secrets before a slow server request and preserves a later unlock", async () => {
+    const masterPw = "LockRaceMaster!2026";
+    const srv = await createMockZkServer({ username: "alice", password: masterPw, iterations: 100000 });
+    const bg = createBackgroundHarness();
+    bg.setFetch(srv.handler);
+    assert.equal((await bg.sendMessage({ action: "unlock", username: "alice", password: masterPw })).resp.success, true);
+    const lockedToken = bg.sessionStore.vaultSessionToken;
+
+    let releaseLockRequest;
+    let notifyLockRequest;
+    const lockRequestStarted = new Promise(resolve => { notifyLockRequest = resolve; });
+    let lockRequestAtStart;
+    bg.setFetch((url, options) => {
+      if (url.endsWith("/api/vault/lock")) {
+        lockRequestAtStart = {
+          method: options.method,
+          headers: options.headers,
+          hasVaultKey: Boolean(bg.sessionStore.vaultKeyB64),
+          hasSessionToken: Boolean(bg.sessionStore.vaultSessionToken),
+          body: options.body
+        };
+        notifyLockRequest();
+        return new Promise(resolve => {
+          releaseLockRequest = () => resolve({ ok: true, status: 200, json: async () => ({ success: true }) });
+        });
+      }
+      return srv.handler(url, options);
+    });
+
+    const lockPromise = bg.sendMessage({ action: "lock" });
+    try {
+      await lockRequestStarted;
+      assert.equal(lockRequestAtStart.hasVaultKey, false, "local key must be gone before the lock request starts");
+      assert.equal(lockRequestAtStart.hasSessionToken, false, "local token must be gone before the lock request starts");
+      assert.equal(lockRequestAtStart.method, "POST");
+      assert.equal(lockRequestAtStart.headers.Authorization, `Bearer ${lockedToken}`, "the request must use its captured token");
+      assert.equal(lockRequestAtStart.headers["X-Vault-Token"], lockedToken);
+      assert.equal(lockRequestAtStart.body, undefined, "the server lock request must not include a password or vault data");
+
+      const whileLocked = (await bg.sendMessage({ action: "getItems" })).resp;
+      assert.equal(whileLocked.success, false, "local reads must observe the locked state while the server is slow");
+
+      const laterUnlock = (await bg.sendMessage({ action: "unlock", username: "alice", password: masterPw })).resp;
+      assert.equal(laterUnlock.success, true);
+      const laterKey = bg.sessionStore.vaultKeyB64;
+      assert.ok(laterKey, "the later unlock should install a local vault key");
+
+      releaseLockRequest();
+      assert.equal((await lockPromise).resp.success, true);
+      assert.equal(bg.sessionStore.vaultKeyB64, laterKey, "a slow lock response must not clear a later unlock");
+      assert.equal(bg.sessionStore.lockState, "unlocked");
+    } finally {
+      releaseLockRequest?.();
+      await lockPromise;
+    }
+  });
+
+  await test("background: popup-only actions reject content-script senders while content-script save remains valid", async () => {
+    const masterPw = "SenderGuardMaster!2026";
+    const srv = await createMockZkServer({
+      username: "alice",
+      password: masterPw,
+      iterations: 100000,
+      initialItems: [{
+        id: "bank-login",
+        title: "Bank",
+        url: "https://bank.com/login",
+        urls: ["https://login.bank.com"],
+        username: "alice",
+        password: "bank-secret"
+      }]
+    });
+    const bg = createBackgroundHarness();
+    bg.setFetch(srv.handler);
+    assert.equal((await bg.sendMessage({ action: "unlock", username: "alice", password: masterPw })).resp.success, true);
+
+    let tabQueries = 0;
+    let tabMessages = 0;
+    bg.setTabsQuery((_query, cb) => {
+      tabQueries += 1;
+      cb([{ id: 71, url: "https://evil.bank.com/login" }]);
+    });
+    bg.setTabsSendMessage((_id, _message, cb) => {
+      tabMessages += 1;
+      cb({ filled: true });
+    });
+
+    const contentSender = {
+      id: bg.chromeMock.runtime.id,
+      url: "https://bank.com/login",
+      tab: { id: 71, url: "https://bank.com/login" }
+    };
+    const popupOnlyRequests = [
+      { action: "getItems" },
+      { action: "deleteItem", id: "bank-login" },
+      { action: "setServerUrl", serverUrl: "https://attacker.example" },
+      { action: "setAutoLockMins", autoLockMins: 5 },
+      { action: "getSyncStatus" },
+      { action: "syncPush" },
+      { action: "syncPull" },
+      { action: "autofill", itemId: "bank-login" }
+    ];
+    const callsBeforeRejectedMessages = srv.fetchCalls.length;
+    for (const request of popupOnlyRequests) {
+      const response = (await bg.sendMessage(request, contentSender)).resp;
+      assert.equal(response.success, false, `${request.action} must reject a content-script sender`);
+      assert.match(response.error, /extension/i, `${request.action} should explain the sender restriction`);
+    }
+    assert.equal(srv.fetchCalls.length, callsBeforeRejectedMessages, "rejected messages must not reach server APIs");
+    assert.equal(bg.localStore.serverUrl, undefined);
+    assert.equal(bg.localStore.autoLockMins, undefined);
+    assert.equal(tabQueries, 0, "rejected autofill must not inspect or target the active tab");
+    assert.equal(tabMessages, 0);
+
+    const spoofedExtensionUrl = (await bg.sendMessage(
+      { action: "getItems" },
+      { id: "attacker-extension", url: `chrome-extension://${bg.chromeMock.runtime.id}/popup/popup.html` }
+    )).resp;
+    assert.equal(spoofedExtensionUrl.success, false, "an extension URL without this extension's sender id must be rejected");
+
+    const saved = (await bg.sendMessage({
+      action: "saveItem",
+      item: { id: "content-save", title: "Saved from page", url: "https://bank.com/login", username: "bob", password: "save-secret" }
+    }, contentSender)).resp;
+    assert.equal(saved.success, true, "content scripts must retain the saveItem flow");
+
+    const blockedSubdomainFill = (await bg.sendMessage({ action: "autofill", itemId: "bank-login" })).resp;
+    assert.equal(blockedSubdomainFill.success, false, "an unapproved subdomain must not receive credentials");
+    assert.match(blockedSubdomainFill.error, /approved|domain/i);
+    assert.equal(tabMessages, 0);
+
+    bg.setTabsQuery((_query, cb) => cb([{ id: 72, url: "https://login.bank.com/signin" }]));
+    const approvedSubdomainFill = (await bg.sendMessage({ action: "autofill", itemId: "bank-login" })).resp;
+    assert.equal(approvedSubdomainFill.success, true, "an explicitly listed subdomain may receive credentials");
+    assert.equal(tabMessages, 1);
+  });
+
   await test("E2EE Autofill & Origin Security: zero network requests during getLoginsForHost and inspectLoginSubmit", async () => {
     const masterPw = "AutofillMaster!2026";
     const srv = await createMockZkServer({
@@ -1059,7 +1211,21 @@ async function main() {
       requires2fa: false,
       iterations: 100000,
       initialItems: [
-        { id: "b1", title: "Bank", url: "https://bank.com/login", username: "alice", password: "oldPassword!" }
+        {
+          id: "b1",
+          title: "Bank",
+          url: "https://bank.com/login",
+          urls: ["https://login.bank.com"],
+          username: "alice",
+          password: "oldPassword!"
+        },
+        {
+          id: "child-bank",
+          title: "Child Bank",
+          url: "https://child.bank.com/login",
+          username: "child",
+          password: "child-secret"
+        }
       ]
     });
     const bg = createBackgroundHarness();
@@ -1105,10 +1271,31 @@ async function main() {
     // Valid getLoginsForHost
     const validGet = (await bg.sendMessage(
       { action: "getLoginsForHost", host: "bank.com" },
-      { url: "https://app.bank.com/signin", tab: { url: "https://app.bank.com/signin" } }
+      { id: bg.chromeMock.runtime.id, url: "https://bank.com/signin", tab: { url: "https://bank.com/signin" } }
     )).resp;
     assert.equal(validGet.success, true);
     assert.equal(validGet.matched.length, 1);
+
+    const unapprovedSubdomain = (await bg.sendMessage(
+      { action: "getLoginsForHost", host: "evil.bank.com" },
+      { id: bg.chromeMock.runtime.id, url: "https://evil.bank.com/signin", tab: { url: "https://evil.bank.com/signin" } }
+    )).resp;
+    assert.equal(unapprovedSubdomain.success, true);
+    assert.equal(unapprovedSubdomain.matched.length, 0, "the parent-domain item must not match an unapproved subdomain");
+
+    const explicitlyApprovedSubdomain = (await bg.sendMessage(
+      { action: "getLoginsForHost", host: "login.bank.com" },
+      { id: bg.chromeMock.runtime.id, url: "https://login.bank.com/signin", tab: { url: "https://login.bank.com/signin" } }
+    )).resp;
+    assert.equal(explicitlyApprovedSubdomain.success, true);
+    assert.equal(explicitlyApprovedSubdomain.matched.length, 1, "an explicitly scoped subdomain should match");
+
+    const spoofedParentHost = (await bg.sendMessage(
+      { action: "getLoginsForHost", host: "bank.com" },
+      { id: bg.chromeMock.runtime.id, url: "https://evil.bank.com/signin", tab: { url: "https://evil.bank.com/signin" } }
+    )).resp;
+    assert.equal(spoofedParentHost.success, false, "the requested host must match the actual tab host exactly");
+    assert.match(spoofedParentHost.error, /Host mismatch/i);
 
     // Valid inspectLoginSubmit update & new
     const updateSubmit = (await bg.sendMessage(
@@ -1357,15 +1544,33 @@ async function main() {
   });
 
   await test("background: autofill responds asynchronously and propagates errors & content script result", async () => {
+    const masterPw = "AutofillItemMaster!2026";
+    const srv = await createMockZkServer({
+      username: "alice",
+      password: masterPw,
+      iterations: 100000,
+      initialItems: [{
+        id: "autofill-item",
+        title: "Example",
+        url: "https://example.com/login",
+        username: "alice",
+        password: "example-secret"
+      }]
+    });
     const bg = createBackgroundHarness();
+    bg.setFetch(srv.handler);
+    assert.equal((await bg.sendMessage({ action: "unlock", username: "alice", password: masterPw })).resp.success, true);
 
-    bg.setTabsQuery((_q, cb) => setTimeout(() => cb([{ id: 42 }]), 10));
+    bg.setTabsQuery((_q, cb) => setTimeout(() => cb([{ id: 42, url: "https://example.com/login" }]), 10));
     bg.setTabsSendMessage((tabId, msg, cb) => {
       assert.equal(tabId, 42);
       assert.equal(msg.action, "fillCredentials");
+      assert.equal(msg.host, "example.com");
+      assert.equal(msg.username, "alice");
+      assert.equal(msg.password, "example-secret");
       setTimeout(() => cb({ filled: true }), 10);
     });
-    const okRes = await bg.sendMessage({ action: "autofill", username: "u", password: "p", totp: "" });
+    const okRes = await bg.sendMessage({ action: "autofill", itemId: "autofill-item" });
     assert.equal(okRes.resp.success, true);
     assert.equal(okRes.resp.data.filled, true);
 
@@ -1374,12 +1579,12 @@ async function main() {
       cb(undefined);
       bg.chromeMock.runtime.lastError = null;
     });
-    const errRes = await bg.sendMessage({ action: "autofill", username: "u", password: "p" });
+    const errRes = await bg.sendMessage({ action: "autofill", itemId: "autofill-item" });
     assert.equal(errRes.resp.success, false);
     assert.match(errRes.resp.error, /Receiving end does not exist/);
 
     bg.setTabsQuery((_q, cb) => cb([]));
-    const noTabRes = await bg.sendMessage({ action: "autofill", username: "u", password: "p" });
+    const noTabRes = await bg.sendMessage({ action: "autofill", itemId: "autofill-item" });
     assert.equal(noTabRes.resp.success, false);
     assert.match(noTabRes.resp.error, /No active tab/i);
   });
@@ -1521,18 +1726,18 @@ async function main() {
 
     pop.setRuntimeLastError({ message: "Receiving end does not exist" });
     pop.setSendMessageResponder((_msg, cb) => cb(undefined));
-    pop.sandbox.autofillCredentials("alice", "pw", "");
+    pop.sandbox.autofillCredentials("item-1");
     assert.equal(toastEl.textContent, "Receiving end does not exist");
     assert.equal(toastEl.classList.contains("toast-error"), true);
 
     pop.setRuntimeLastError(null);
     pop.setSendMessageResponder((_msg, cb) => cb({ success: false, error: "No login fields found on page" }));
-    pop.sandbox.autofillCredentials("alice", "pw", "");
+    pop.sandbox.autofillCredentials("item-1");
     assert.equal(toastEl.textContent, "No login fields found on page");
     assert.equal(toastEl.classList.contains("toast-error"), true);
 
     pop.setSendMessageResponder((_msg, cb) => cb({ success: true }));
-    pop.sandbox.autofillCredentials("alice", "pw", "");
+    pop.sandbox.autofillCredentials("item-1");
     assert.equal(toastEl.textContent, "Autofilled login credentials!");
     assert.equal(toastEl.classList.contains("toast-error"), false);
   });
@@ -1609,6 +1814,121 @@ async function main() {
     assert.match(popupHtml, /id="linkLegacyUpgrade"[^>]*rel="noopener noreferrer"|rel="noopener noreferrer"[^>]*id="linkLegacyUpgrade"/);
   });
 
+  await test("popup: switching from a local single-user vault to cloud restores username entry", async () => {
+    const pop = createPopupHarness();
+    let serverUrl = "https://au1password.onrender.com";
+    let mode = { mode: "multi_user", user_count: 1 };
+    pop.setSendMessageResponder((msg, cb) => {
+      if (msg.action === "getStatus") return cb({ success: true, data: { unlocked: false, ...mode } });
+      if (msg.action === "getAutoLockMins") return cb({ success: true, autoLockMins: 15 });
+      if (msg.action === "getServerUrl") return cb({ success: true, serverUrl });
+      if (msg.action === "getSyncStatus") return cb({ success: true, data: {} });
+      if (msg.action === "setServerUrl") {
+        serverUrl = msg.serverUrl;
+        mode = serverUrl === "http://127.0.0.1:8765"
+          ? { mode: "single_user", user_count: 0 }
+          : { mode: "multi_user", user_count: 1 };
+        return cb({ success: true, serverUrl });
+      }
+      return cb({ success: false });
+    });
+
+    pop.getEl("btnPresetLocal").click();
+    assert.equal(pop.getEl("usernameInputWrapper").style.display, "none");
+
+    pop.getEl("btnPresetCloud").click();
+    assert.equal(pop.getEl("rememberedAccountBox").style.display, "none");
+    assert.equal(pop.getEl("usernameInputWrapper").style.display, "block");
+    assert.equal(pop.getEl("unlockSubtitle").textContent, "Enter your username and master password.");
+  });
+
+  await test("popup: every locked transition clears cached item secrets", async () => {
+    const pop = createPopupHarness();
+    vm.runInContext("allItems = [{ id: 'cached', password: 'popup-secret' }]", pop.sandbox);
+    pop.getEl("allItemsList").appendChild(makeMockElement("div", "cached-item"));
+    pop.setSendMessageResponder((msg, cb) => {
+      if (msg.action === "getStatus") return cb({ success: true, data: { unlocked: true, mode: "multi_user", user_count: 1 } });
+      if (msg.action === "getItems") return cb({ success: false, error: "Vault session expired" });
+      return cb({ success: false });
+    });
+
+    pop.sandbox.loadVaultData();
+    assert.equal(vm.runInContext("allItems.length", pop.sandbox), 0);
+    assert.equal(pop.getEl("allItemsList").children.length, 0);
+    assert.equal(pop.bodyEl.classList.contains("vault-locked"), true);
+  });
+
+  await test("popup: item ids stay out of rendered HTML and selectors", async () => {
+    const pop = createPopupHarness();
+    const hostileId = 'id"]><img src=x onerror="alert(1)">';
+    const card = await pop.sandbox.createItemCard({
+      id: hostileId,
+      type: "login",
+      title: "Safe title",
+      username: "alice",
+      password: "secret",
+      totp: "JBSWY3DPEHPK3PXP"
+    });
+
+    assert.equal(card.dataset.id, hostileId);
+    assert.equal(card.innerHTML.includes(hostileId), false, "item ids must not become markup attributes or selectors");
+    assert.match(card.innerHTML, /Copy OTP/);
+  });
+
+  await test("popup: only explicitly scoped hosts show credentials as site matches", async () => {
+    const pop = createPopupHarness();
+    vm.runInContext(`
+      allItems = [
+        { id: "bank", title: "Bank", url: "https://bank.com" },
+        { id: "login", title: "Login", url: "https://bank.com", urls: ["https://login.bank.com"] }
+      ];
+      currentHost = "evil.bank.com";
+    `, pop.sandbox);
+    await pop.sandbox.renderAllItems("");
+    assert.equal(pop.getEl("matchedList").children.length, 0);
+    assert.equal(pop.getEl("allItemsList").children.length, 2);
+
+    vm.runInContext('currentHost = "login.bank.com"', pop.sandbox);
+    await pop.sandbox.renderAllItems("");
+    assert.equal(pop.getEl("matchedList").children.length, 1);
+    assert.equal(pop.getEl("allItemsList").children.length, 1);
+  });
+
+  await test("autofill: selecting a credential fills TOTP without copying it; explicit copy remains available", async () => {
+    const af = createAutofillHarness({ origin: "https://bank.com", href: "https://bank.com/login" });
+    const usernameInput = makeMockElement("input");
+    usernameInput.type = "email";
+    const passwordInput = makeMockElement("input");
+    passwordInput.type = "password";
+    const otpInput = makeMockElement("input");
+    otpInput.autocomplete = "one-time-code";
+    af.setQuerySelectorAll((selector) => {
+      if (selector.includes("input[type=\"password\"]")) return [passwordInput];
+      if (selector.includes("one-time-code")) return [otpInput];
+      return [];
+    });
+    af.setSendMessageResponder((msg, cb) => cb({
+      success: true,
+      matched: [{ id: "bank", title: "Bank", username: "alice", password: "secret", totp: "JBSWY3DPEHPK3PXP" }]
+    }));
+    af.exports.toggleDropdown(usernameInput, makeMockElement("button"));
+    const dropdown = af.appendedToBody.find(el => el.className === "au1-autofill-dropdown");
+    assert.ok(dropdown);
+    dropdown.children[0].click();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(usernameInput.value, "alice");
+    assert.equal(passwordInput.value, "secret");
+    assert.match(otpInput.value, /^\d{6}$/);
+    assert.deepEqual(af.clipboardWrites, [], "selecting a credential must not copy its OTP");
+
+    const pop = createPopupHarness();
+    pop.getEl("editTotp").value = "JBSWY3DPEHPK3PXP";
+    pop.getEl("btnCopyEditTotp").click();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(pop.clipboardWrites.length, 1, "an explicit Copy OTP action should write the code");
+    assert.match(pop.clipboardWrites[0], /^\d{6}$/);
+  });
+
   await test("autofill: single showInlineToast, isTrusted save check, origin URL, lastError, fillCredentials, and nativeCryptoRand", async () => {
     const afSource = fs.readFileSync(path.join(repoRoot, "extension/scripts/autofill.js"), "utf8");
     const toastDecls = afSource.match(/function\s+showInlineToast\s*\(/g) || [];
@@ -1661,7 +1981,7 @@ async function main() {
     assert.equal(typeof msgListener, "function");
     af.setQuerySelectorAll(() => []);
     const emptyFillResp = await new Promise((resolve) => {
-      const ret = msgListener({ action: "fillCredentials", username: "a", password: "b" }, {}, resolve);
+      const ret = msgListener({ action: "fillCredentials", host: "localhost", username: "a", password: "b" }, {}, resolve);
       assert.equal(ret, true);
     });
     assert.equal(emptyFillResp.filled, false);
@@ -1670,8 +1990,15 @@ async function main() {
     const passEl = makeMockElement("input");
     passEl.type = "password";
     af.setQuerySelectorAll((sel) => (sel.includes("password") ? [passEl] : []));
+    const mismatchHostResp = await new Promise((resolve) => {
+      msgListener({ action: "fillCredentials", host: "evil.localhost", username: "a", password: "must-not-fill" }, {}, resolve);
+    });
+    assert.equal(mismatchHostResp.filled, false);
+    assert.match(mismatchHostResp.error, /website changed/i);
+    assert.equal(passEl.value, "", "a credential must not be filled after the page changes host");
+
     const okFillResp = await new Promise((resolve) => {
-      const ret = msgListener({ action: "fillCredentials", username: "a", password: "secret_pw" }, {}, resolve);
+      const ret = msgListener({ action: "fillCredentials", host: "localhost", username: "a", password: "secret_pw" }, {}, resolve);
       assert.equal(ret, true);
     });
     assert.equal(okFillResp.filled, true);

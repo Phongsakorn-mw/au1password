@@ -179,9 +179,14 @@ function extractDomainHostname(urlStr) {
 function domainMatches(itemUrl, targetHost) {
   const itemHost = extractDomainHostname(itemUrl);
   if (!itemHost || !targetHost) return false;
-  if (itemHost === targetHost) return true;
-  if (itemHost.endsWith("." + targetHost) || targetHost.endsWith("." + itemHost)) return true;
-  return false;
+  return itemHost === targetHost;
+}
+
+function itemMatchesHost(item, targetHost) {
+  if (!item || !targetHost) return false;
+  if (domainMatches(item.url, targetHost)) return true;
+  if (Array.isArray(item.urls) && item.urls.some(url => domainMatches(url, targetHost))) return true;
+  return Boolean(typeof item.rpId === "string" && item.rpId.toLowerCase() === targetHost);
 }
 
 // Toast helper
@@ -206,9 +211,9 @@ function copyToClipboard(val, label) {
 }
 
 // Autofill helper
-function autofillCredentials(username, password, totp) {
+function autofillCredentials(itemId) {
   if (window.chrome?.runtime?.sendMessage) {
-    chrome.runtime.sendMessage({ action: "autofill", username, password, totp }, (res) => {
+    chrome.runtime.sendMessage({ action: "autofill", itemId }, (res) => {
       const runtimeErr = chrome.runtime.lastError;
       if (runtimeErr || !res?.success) {
         showToast(res?.error || runtimeErr?.message || "Autofill failed", true);
@@ -217,7 +222,7 @@ function autofillCredentials(username, password, totp) {
       showToast("Autofilled login credentials!");
     });
   } else {
-    showToast(`Autofilled: ${username}`);
+    showToast("Autofill requires the extension background service", true);
   }
 }
 
@@ -286,7 +291,7 @@ async function createItemCard(it, isSuggested = false, reusedSet = null) {
         <div class="totp-row" onclick="event.stopPropagation()">
           <span class="totp-code">${fmtCode}</span>
           <span class="totp-timer">${totpData.secondsLeft}s</span>
-          <button class="btn-sm" style="margin-left: auto;" id="btnCopyTotp-${it.id}">Copy OTP</button>
+          <button class="btn-sm btn-copy-totp" style="margin-left: auto;">Copy OTP</button>
         </div>
       `;
     }
@@ -322,23 +327,23 @@ async function createItemCard(it, isSuggested = false, reusedSet = null) {
   let actionButtonsHtml = "";
   if (it.type === "note") {
     actionButtonsHtml = `
-      <button class="btn-sm" id="btnCopyNote-${it.id}" title="Copy Note">
+      <button class="btn-sm btn-copy-note" title="Copy Note">
         <span class="btn-text">Copy Note</span>
       </button>
     `;
   } else if (it.type === "passkey") {
     actionButtonsHtml = `
-      <button class="btn-sm btn-fill" id="btnFill-${it.id}" title="Use Passkey">
+      <button class="btn-sm btn-fill" title="Use Passkey">
         <span class="btn-text">Passkey</span>
       </button>
     `;
   } else {
     actionButtonsHtml = `
-      <button class="btn-sm btn-fill" id="btnFill-${it.id}" title="Fill credentials on page" aria-label="Fill">
+      <button class="btn-sm btn-fill" title="Fill credentials on page" aria-label="Fill">
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>
         <span class="btn-text">Fill</span>
       </button>
-      <button class="btn-sm" id="btnCopyPass-${it.id}" title="Copy Password" aria-label="Copy Password">
+      <button class="btn-sm btn-copy-pass" title="Copy Password" aria-label="Copy Password">
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
         <span class="btn-text">Copy</span>
       </button>
@@ -356,7 +361,7 @@ async function createItemCard(it, isSuggested = false, reusedSet = null) {
       </div>
       <div class="item-actions">
         ${actionButtonsHtml}
-        <button class="btn-sm btn-edit-item" id="btnEdit-${it.id}" title="Edit item" aria-label="Edit item">
+        <button class="btn-sm btn-edit-item" title="Edit item" aria-label="Edit item">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
         </button>
       </div>
@@ -368,15 +373,19 @@ async function createItemCard(it, isSuggested = false, reusedSet = null) {
     openItemEditor(it);
   });
 
-  const btnFill = card.querySelector(`#btnFill-${it.id}`);
+  const btnFill = card.querySelector(".btn-fill");
   if (btnFill) {
     btnFill.addEventListener("click", (e) => {
       e.stopPropagation();
-      autofillCredentials(it.username || it.user || "", it.password || "", it.totp || "");
+      if (!itemMatchesHost(it, currentHost)) {
+        showToast("This item is not approved for the active website", true);
+        return;
+      }
+      autofillCredentials(it.id);
     });
   }
 
-  const btnCopyPass = card.querySelector(`#btnCopyPass-${it.id}`);
+  const btnCopyPass = card.querySelector(".btn-copy-pass");
   if (btnCopyPass) {
     btnCopyPass.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -384,7 +393,7 @@ async function createItemCard(it, isSuggested = false, reusedSet = null) {
     });
   }
 
-  const btnCopyNote = card.querySelector(`#btnCopyNote-${it.id}`);
+  const btnCopyNote = card.querySelector(".btn-copy-note");
   if (btnCopyNote) {
     btnCopyNote.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -392,7 +401,7 @@ async function createItemCard(it, isSuggested = false, reusedSet = null) {
     });
   }
 
-  const btnEdit = card.querySelector(`#btnEdit-${it.id}`);
+  const btnEdit = card.querySelector(".btn-edit-item");
   if (btnEdit) {
     btnEdit.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -400,7 +409,7 @@ async function createItemCard(it, isSuggested = false, reusedSet = null) {
     });
   }
 
-  const btnCopyTotp = card.querySelector(`#btnCopyTotp-${it.id}`);
+  const btnCopyTotp = card.querySelector(".btn-copy-totp");
   if (btnCopyTotp) {
     btnCopyTotp.addEventListener("click", async (e) => {
       e.stopPropagation();
@@ -456,12 +465,7 @@ async function renderAllItems(query = "") {
   const otherItems = [];
 
   for (const it of validItems) {
-    const multiMatch = Array.isArray(it.urls) && it.urls.some(x => domainMatches(x, currentHost));
-    const isMatch = currentHost && (
-      domainMatches(it.url, currentHost) ||
-      multiMatch ||
-      (it.rpId && (it.rpId.toLowerCase() === currentHost || currentHost.endsWith("." + it.rpId.toLowerCase())))
-    );
+    const isMatch = currentHost && itemMatchesHost(it, currentHost);
 
     if (isMatch) {
       matchedItems.push(it);
@@ -1021,7 +1025,11 @@ function loadAutoLockSetting() {
 }
 
 function setExtensionLockedState(locked) {
+  if (locked) allItems = [];
+
   const badge = document.getElementById("vaultStatusBadge");
+  const matchedList = document.getElementById("matchedList");
+  const allItemsList = document.getElementById("allItemsList");
   const lockedView = document.getElementById("lockedView");
   const tabsNav = document.getElementById("popupTabsNav");
   const tabVault = document.getElementById("tabVault");
@@ -1034,6 +1042,8 @@ function setExtensionLockedState(locked) {
   const unauthenticatedInertEls = [tabsNav, tabVault, tabGen, tabSync, tabSettings, drawer, headerActions].filter(Boolean);
 
   if (locked) {
+    if (matchedList) matchedList.innerHTML = "";
+    if (allItemsList) allItemsList.innerHTML = "";
     document.body.classList.add("vault-locked");
     if (badge) {
       badge.textContent = "Locked";
@@ -1056,8 +1066,8 @@ function setExtensionLockedState(locked) {
 
     if (authMode === "unlock" && !isSingleUserServer && window.chrome?.storage?.local) {
       chrome.storage.local.get("lastUsername", (data) => {
-        if (data && data.lastUsername && typeof window.updateAccountUI === "function") {
-          window.updateAccountUI(data.lastUsername);
+        if (typeof window.updateAccountUI === "function") {
+          window.updateAccountUI(data?.lastUsername || "");
         }
       });
     }
@@ -1091,7 +1101,6 @@ function setExtensionLockedState(locked) {
 
 function handleLockVault() {
   window._isExplicitlyLocked = true;
-  allItems = [];
   clearSensitiveAuthInputs();
   setExtensionLockedState(true);
   if (window.chrome?.runtime?.sendMessage) {

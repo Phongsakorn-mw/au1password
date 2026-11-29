@@ -506,7 +506,7 @@
       filledAny = true;
     }
 
-    // 4. Handle 2FA TOTP Code Autofill & Clipboard Copy
+    // 4. Fill a visible 2FA input without copying the code to the clipboard
     let filledOtpToast = false;
     if (totpSecret) {
       const td = await getTotp(totpSecret);
@@ -518,12 +518,7 @@
           visibleOtp.dispatchEvent(new Event("input", { bubbles: true }));
           visibleOtp.dispatchEvent(new Event("change", { bubbles: true }));
           filledAny = true;
-        }
-        if (filledAny) {
-          if (navigator.clipboard?.writeText) {
-            navigator.clipboard.writeText(td.otp).catch(() => {});
-          }
-          showInlineToast(`Autofilled & 2FA Code copied: ${td.otp.slice(0, 3)} ${td.otp.slice(3)}`);
+          showInlineToast(`Autofilled 2FA code: ${td.otp.slice(0, 3)} ${td.otp.slice(3)}`);
           filledOtpToast = true;
         }
       }
@@ -598,6 +593,13 @@
   // Listen for background messages
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.action === "fillCredentials") {
+      const requestedHost = typeof msg.host === "string" ? msg.host.toLowerCase() : "";
+      const currentHost = (window.location.hostname || "").toLowerCase();
+      if (!requestedHost || requestedHost !== currentHost) {
+        sendResponse({ filled: false, error: "Active website changed before autofill" });
+        return;
+      }
+
       Promise.resolve(fillAccount({ username: msg.username, password: msg.password, totp: msg.totp, title: "Requested Account" }))
         .then((didFill) => {
           if (!didFill) {

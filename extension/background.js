@@ -9,6 +9,16 @@ const DEFAULT_AUTO_LOCK_MINS = 15;
 const ALLOWED_AUTO_LOCK_MINS = new Set([0, 5, 15, 30, 60]);
 const USERNAME_PATTERN = /^[a-zA-Z0-9_.-]{3,32}$/;
 const MAX_CONFLICT_RETRIES = 2;
+const POPUP_ONLY_ACTIONS = new Set([
+  "getItems",
+  "deleteItem",
+  "setServerUrl",
+  "setAutoLockMins",
+  "getSyncStatus",
+  "syncPush",
+  "syncPull",
+  "autofill"
+]);
 
 const SESSION_SECRET_KEYS = [
   "vaultKeyB64",
@@ -151,6 +161,18 @@ async function getAuthHeaders(extra = {}) {
   return h;
 }
 
+function isExtensionInternalSender(sender) {
+  if (!chrome.runtime?.id || sender?.id !== chrome.runtime.id || typeof sender.url !== "string") {
+    return false;
+  }
+  try {
+    const senderUrl = new URL(sender.url);
+    return senderUrl.protocol === "chrome-extension:" && senderUrl.host === chrome.runtime.id;
+  } catch (e) {
+    return false;
+  }
+}
+
 function clearAutoLockAlarm() {
   try {
     const res = chrome.alarms?.clear?.(AUTO_LOCK_ALARM_NAME);
@@ -202,20 +224,33 @@ async function clearSessionSecrets(reason = "locked") {
 }
 
 async function performLock({ reason = "locked", notifyServer = true } = {}) {
-  const token = await getSessionToken();
-  if (notifyServer && token) {
-    try {
-      const serverUrl = await getServerUrl();
-      const headers = await getAuthHeaders({ "Content-Type": "application/json" });
-      await fetchWithTimeout(`${serverUrl}/api/vault/lock`, {
-        method: "POST",
-        headers
-      });
-    } catch (e) {
-      // Lock locally even if server is unreachable
+  let lockRequest = null;
+  if (notifyServer) {
+    const [token, serverUrl] = await Promise.all([getSessionToken(), getServerUrl()]);
+    if (token) {
+      lockRequest = {
+        url: `${serverUrl}/api/vault/lock`,
+        options: {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+            "X-Vault-Token": token
+          }
+        }
+      };
     }
   }
+
   await clearSessionSecrets(reason);
+
+  if (lockRequest) {
+    try {
+      await fetchWithTimeout(lockRequest.url, lockRequest.options);
+    } catch (e) {
+      // Local lock is authoritative if server notification fails.
+    }
+  }
 }
 
 async function commitUnlockedSession({
@@ -439,12 +474,19 @@ function extractDomainHostname(urlStr) {
 function domainMatches(itemUrl, targetHost) {
   const itemHost = extractDomainHostname(itemUrl);
   if (!itemHost || !targetHost) return false;
-  if (itemHost === targetHost) return true;
-  return itemHost.endsWith("." + targetHost) || targetHost.endsWith("." + itemHost);
+  return itemHost === targetHost;
+}
+
+function itemMatchesHost(item, targetHost) {
+  if (!item || !targetHost) return false;
+  if (domainMatches(item.url, targetHost)) return true;
+  if (Array.isArray(item.urls) && item.urls.some(url => domainMatches(url, targetHost))) return true;
+  return Boolean(typeof item.rpId === "string" && item.rpId.toLowerCase() === targetHost);
 }
 
 function resolveVerifiedSenderHost(sender, requestedHost = "") {
-  const reqHost = String(requestedHost || "").toLowerCase().trim();
+  const requested = String(requestedHost || "").toLowerCase().trim();
+  const reqHost = extractDomainHostname(requested) || requested;
   const isExtensionInternal = Boolean(sender?.url && sender.url.startsWith("chrome-extension://"));
 
   if (isExtensionInternal) {
@@ -483,7 +525,7 @@ function resolveVerifiedSenderHost(sender, requestedHost = "") {
     }
   }
 
-  if (reqHost && tabHost !== reqHost && !tabHost.endsWith("." + reqHost) && !reqHost.endsWith("." + tabHost)) {
+  if (reqHost && tabHost !== reqHost) {
     console.warn(`[Security Alert] Rejected spoofed credential query. Tab origin: ${tabHost}, Requested host: ${reqHost}`);
     return { ok: false, error: "Security violation: Host mismatch between tab and query" };
   }
@@ -599,10 +641,7 @@ function mergeVaultsLWW(baseVault, remoteVault) {
 function matchLoginsForHost(items, targetHost) {
   return (Array.isArray(items) ? items : []).filter(it => {
     if (!it || it.trashed || it.archived) return false;
-    if (domainMatches(it.url, targetHost)) return true;
-    if (Array.isArray(it.urls) && it.urls.some(u => domainMatches(u, targetHost))) return true;
-    if (it.rpId && (it.rpId.toLowerCase() === targetHost || targetHost.endsWith("." + it.rpId.toLowerCase()))) return true;
-    return false;
+    return itemMatchesHost(it, targetHost);
   });
 }
 
@@ -610,7 +649,7 @@ function buildLoginSuggestion(items, creds, host) {
   const inputUser = (creds.username || "").toLowerCase();
   const matches = (Array.isArray(items) ? items : []).filter(it => {
     if (!it || it.trashed || it.archived) return false;
-    return domainMatches(it.url, host) || (Array.isArray(it.urls) && it.urls.some(u => domainMatches(u, host)));
+    return itemMatchesHost(it, host);
   });
 
   if (matches.length === 0) {
@@ -1052,6 +1091,11 @@ async function refreshVaultAfterSyncPull(serverUrl, pullData) {
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   (async () => {
     try {
+      if (POPUP_ONLY_ACTIONS.has(request.action) && !isExtensionInternalSender(sender)) {
+        sendResponse({ success: false, error: "This action is available only to extension pages" });
+        return;
+      }
+
       const serverUrl = await getServerUrl();
 
       if (request.action === "getServerUrl") {
@@ -1257,32 +1301,77 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       }
 
       if (request.action === "autofill") {
-        await refreshAutoLockIfUnlocked();
-        chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+        const itemId = typeof request.itemId === "string" ? request.itemId : "";
+        if (!itemId) {
+          sendResponse({ success: false, error: "Item id is required for autofill" });
+          return;
+        }
+        const session = await ensureUnlockedSession();
+        const item = (Array.isArray(session.vault?.items) ? session.vault.items : [])
+          .find(candidate => candidate && candidate.id === itemId && !candidate.trashed && !candidate.archived);
+        if (!item) {
+          sendResponse({ success: false, error: "Vault item is unavailable for autofill" });
+          return;
+        }
+
+        chrome.tabs.query({ active: true, currentWindow: true }, async (tabs) => {
           if (chrome.runtime.lastError) {
             sendResponse({ success: false, error: chrome.runtime.lastError.message || "Failed to query active tab" });
             return;
           }
-          if (!tabs || !tabs[0]?.id) {
+          const activeTab = tabs?.[0];
+          if (!activeTab?.id) {
             sendResponse({ success: false, error: "No active tab found for autofill" });
             return;
           }
-          chrome.tabs.sendMessage(tabs[0].id, {
-            action: "fillCredentials",
-            username: request.username,
-            password: request.password,
-            totp: request.totp
-          }, (tabResponse) => {
-            if (chrome.runtime.lastError) {
-              sendResponse({ success: false, error: chrome.runtime.lastError.message || "Content script unavailable on active tab" });
+
+          let activeHost = "";
+          try {
+            const activeUrl = new URL(activeTab.url);
+            if (activeUrl.protocol === "http:" || activeUrl.protocol === "https:") {
+              activeHost = activeUrl.hostname.toLowerCase();
+            }
+          } catch (e) {
+            activeHost = "";
+          }
+          if (!activeHost) {
+            sendResponse({ success: false, error: "Unable to verify the active website for autofill" });
+            return;
+          }
+
+          try {
+            const latestSession = await ensureUnlockedSession();
+            const latestItem = (Array.isArray(latestSession.vault?.items) ? latestSession.vault.items : [])
+              .find(candidate => candidate && candidate.id === itemId && !candidate.trashed && !candidate.archived);
+            if (!latestItem) {
+              sendResponse({ success: false, error: "Vault item is unavailable for autofill" });
               return;
             }
-            if (!tabResponse || tabResponse.filled === false || tabResponse.success === false) {
-              sendResponse({ success: false, error: tabResponse?.error || "Autofill failed in target tab" });
+            if (!itemMatchesHost(latestItem, activeHost)) {
+              sendResponse({ success: false, error: "This item is not approved for the active website" });
               return;
             }
-            sendResponse({ success: true, data: tabResponse });
-          });
+
+            chrome.tabs.sendMessage(activeTab.id, {
+              action: "fillCredentials",
+              host: activeHost,
+              username: latestItem.username || latestItem.user || "",
+              password: latestItem.password || "",
+              totp: latestItem.totp || ""
+            }, (tabResponse) => {
+              if (chrome.runtime.lastError) {
+                sendResponse({ success: false, error: chrome.runtime.lastError.message || "Content script unavailable on active tab" });
+                return;
+              }
+              if (!tabResponse || tabResponse.filled === false || tabResponse.success === false) {
+                sendResponse({ success: false, error: tabResponse?.error || "Autofill failed in target tab" });
+                return;
+              }
+              sendResponse({ success: true, data: tabResponse });
+            });
+          } catch (err) {
+            sendResponse({ success: false, error: err.message || "Autofill failed" });
+          }
         });
         return;
       }
