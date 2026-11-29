@@ -18,6 +18,7 @@ import test_deep_backend
 import test_live_browser
 import test_batch_delete
 import test_multi_user
+import test_wp3_sync_send
 
 def is_port_open(host="127.0.0.1", port=8765):
     try:
@@ -91,6 +92,12 @@ def main():
         total_passed += p7
         total_failed += f7
         all_errors.extend(errs7)
+
+        # 8. Run WP3 Sync, Multi-User Parity, SSRF & Au1Send Tests
+        p8, f8, errs8 = test_wp3_sync_send.run_tests()
+        total_passed += p8
+        total_failed += f8
+        all_errors.extend(errs8)
 
     finally:
         if server_proc:

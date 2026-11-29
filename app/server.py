@@ -22,6 +22,7 @@ import threading
 import re
 import hmac
 import hashlib
+import ipaddress
 import struct
 import urllib.parse
 import urllib.request
@@ -192,6 +193,7 @@ class DBWrapper:
         return self.conn.cursor()
 
 state_lock = threading.RLock()
+_config_lock = threading.RLock()
 _db_lock = threading.RLock()
 _db_initialized = False
 
@@ -423,18 +425,28 @@ SECRET_CONFIG_KEYS = {
     "token", "pat", "password", "secret", "api_key", "private_key"
 }
 
+def is_masked_or_empty_secret(val) -> bool:
+    """Return True if secret value is None, empty, or a masked placeholder."""
+    if val is None:
+        return True
+    s = str(val).strip()
+    if not s:
+        return True
+    if "••••" in s or "***" in s or set(s) <= {"*", "•"}:
+        return True
+    return False
+
 def _deep_merge_config(dst: dict, src: dict, preserve_secrets: bool = True) -> dict:
     """Recursively merge src dict into dst, preserving existing secrets when omitted or masked."""
     if not isinstance(src, dict):
         return dst
     for k, v in src.items():
-        if isinstance(v, dict) and isinstance(dst.get(k), dict):
+        if isinstance(v, dict):
+            if not isinstance(dst.get(k), dict):
+                dst[k] = {}
             _deep_merge_config(dst[k], v, preserve_secrets=preserve_secrets)
         elif preserve_secrets and k in SECRET_CONFIG_KEYS:
-            if v is None:
-                continue
-            s = str(v).strip()
-            if not s or "••••" in s:
+            if is_masked_or_empty_secret(v):
                 continue
             dst[k] = v
         else:
@@ -461,23 +473,41 @@ def redact_config(cfg: dict) -> dict:
     return _redact_dict_secrets(copy.deepcopy(cfg))
 
 def load_config():
-    cfg = copy.deepcopy(DEFAULT_CONFIG)
-    if DEFAULT_CONFIG_PATH.exists():
-        try:
-            with open(DEFAULT_CONFIG_PATH, "r", encoding="utf-8") as f:
-                user_cfg = json.load(f)
-                if isinstance(user_cfg, dict):
-                    _deep_merge_config(cfg, user_cfg, preserve_secrets=False)
-                return cfg
-        except Exception as e:
-            print(f"[Config] Error loading config: {e}, using defaults")
-    return cfg
+    with _config_lock:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        if DEFAULT_CONFIG_PATH.exists():
+            try:
+                with open(DEFAULT_CONFIG_PATH, "r", encoding="utf-8") as f:
+                    user_cfg = json.load(f)
+                    if isinstance(user_cfg, dict):
+                        _deep_merge_config(cfg, user_cfg, preserve_secrets=False)
+                    return cfg
+            except Exception as e:
+                print(f"[Config] Error loading config: {e}, using defaults")
+        return cfg
 
 def save_config(cfg):
-    DEFAULT_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    with open(DEFAULT_CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2)
-    return cfg
+    with _config_lock:
+        cfg_dir = DEFAULT_CONFIG_PATH.parent
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".config_", suffix=".tmp", dir=str(cfg_dir))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.chmod(tmp_name, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_name, DEFAULT_CONFIG_PATH)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return cfg
 
 def load_tokens():
     if DEFAULT_TOKEN_PATH.exists():
@@ -886,15 +916,136 @@ def github_download_vault(cfg_gh: dict, vault_path: Path) -> dict:
         write_envelope_atomically(vault_path, envelope, backup=True)
         return envelope
 
+_DISALLOWED_SYNC_HOSTNAMES = {
+    "localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback",
+    "metadata", "metadata.google.internal", "instance-data",
+}
+
+def _is_unsafe_ip(ip_obj) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+        return _is_unsafe_ip(ip_obj.ipv4_mapped)
+    if (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    ):
+        return True
+    if isinstance(ip_obj, ipaddress.IPv4Address):
+        if ip_obj in ipaddress.ip_network("100.64.0.0/10") or ip_obj in ipaddress.ip_network("0.0.0.0/8"):
+            return True
+    return False
+
+def _parse_ip_literal(host: str):
+    clean = host.strip("[]")
+    if "%" in clean:
+        clean = clean.split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(clean)
+    except ValueError:
+        pass
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(clean))
+    except OSError:
+        return None
+
+def validate_sync_url(url: str, resolve_dns: bool = True) -> str:
+    """Validate remote sync URLs against SSRF (HTTPS only, public hosts/IPs)."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("Sync URL is required")
+    cleaned = url.strip()
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme.lower() != "https":
+        raise ValueError("Sync URL must use the https:// scheme")
+    if parsed.username or parsed.password:
+        raise ValueError("Sync URL must not contain embedded credentials")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("Sync URL must include a valid hostname")
+    if (
+        host in _DISALLOWED_SYNC_HOSTNAMES
+        or host.endswith(".local")
+        or host.endswith(".localhost")
+        or host.endswith(".internal")
+        or host.endswith(".arpa")
+    ):
+        raise ValueError(f"Sync URL host '{host}' is disallowed")
+
+    ip_lit = _parse_ip_literal(host)
+    if ip_lit is not None:
+        if _is_unsafe_ip(ip_lit):
+            raise ValueError(f"Sync URL IP '{ip_lit}' is in a disallowed private, loopback, or metadata range")
+        return cleaned
+
+    if resolve_dns:
+        port = parsed.port or 443
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            for info in infos:
+                sockaddr = info[4]
+                if sockaddr:
+                    resolved_ip = _parse_ip_literal(sockaddr[0])
+                    if resolved_ip is not None and _is_unsafe_ip(resolved_ip):
+                        raise ValueError(f"Sync URL host '{host}' resolves to a disallowed IP address")
+        except socket.gaierror:
+            pass
+
+    return cleaned
+
+class _SafeSyncRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        validate_sync_url(newurl, resolve_dns=True)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+_SAFE_SYNC_OPENER = urllib.request.build_opener(_SafeSyncRedirectHandler)
+
+def _safe_sync_urlopen(req, timeout=15):
+    validate_sync_url(req.full_url, resolve_dns=True)
+    return _SAFE_SYNC_OPENER.open(req, timeout=timeout)
+
+def _normalize_sync_provider_fields(provider: str, p_cfg: dict) -> dict:
+    if not isinstance(p_cfg, dict):
+        return {}
+    out = dict(p_cfg)
+    if provider == "github" and "type" in out and "target_type" not in out:
+        out["target_type"] = out.pop("type")
+    elif provider == "gitlab":
+        if "server" in out and "server_url" not in out:
+            out["server_url"] = out.pop("server")
+        if "project" in out and "project_id" not in out:
+            out["project_id"] = out.pop("project")
+    elif provider == "safehost":
+        if "endpoint" in out and "endpoint_url" not in out:
+            out["endpoint_url"] = out.pop("endpoint")
+        if "token" in out and "auth_token" not in out:
+            out["auth_token"] = out.pop("token")
+    return out
+
+def _validate_sync_urls_in_config(sync_section: dict):
+    if not isinstance(sync_section, dict):
+        return
+    gl = sync_section.get("gitlab")
+    if isinstance(gl, dict):
+        gl_url = (gl.get("server_url") or "").strip()
+        if gl_url:
+            validate_sync_url(gl_url, resolve_dns=True)
+    sh = sync_section.get("safehost")
+    if isinstance(sh, dict):
+        sh_url = (sh.get("endpoint_url") or "").strip()
+        if sh_url:
+            validate_sync_url(sh_url, resolve_dns=True)
+
 def gitlab_test_connection(server_url: str, token: str) -> dict:
     """Validate GitLab Personal/Project Access Token."""
     if not token:
         raise ValueError("GitLab token is required")
-    base_url = (server_url or "https://gitlab.com").rstrip("/")
+    base_url = validate_sync_url((server_url or "https://gitlab.com").rstrip("/"))
     req = urllib.request.Request(f"{base_url}/api/v4/user")
     req.add_header("PRIVATE-TOKEN", token)
     req.add_header("User-Agent", "Au1Password-Vault/1.0")
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with _safe_sync_urlopen(req, timeout=10) as resp:
         data = json.loads(resp.read().decode("utf-8"))
         return {"username": data.get("username"), "name": data.get("name"), "id": data.get("id")}
 
@@ -910,7 +1061,7 @@ def gitlab_upload_vault(cfg_gl: dict, vault_path: Path) -> dict:
     if not project_id:
         raise ValueError("GitLab Project ID or URL-encoded path is required")
 
-    server_url = (cfg_gl.get("server_url") or "https://gitlab.com").rstrip("/")
+    server_url = validate_sync_url((cfg_gl.get("server_url") or "https://gitlab.com").rstrip("/"))
     branch = cfg_gl.get("branch", "main").strip() or "main"
     file_path = urllib.parse.quote(cfg_gl.get("file_path", "vault.enc").strip() or "vault.enc", safe="")
     encoded_project = urllib.parse.quote(project_id, safe="")
@@ -922,7 +1073,7 @@ def gitlab_upload_vault(cfg_gl: dict, vault_path: Path) -> dict:
         check_req = urllib.request.Request(check_url)
         check_req.add_header("PRIVATE-TOKEN", token)
         check_req.add_header("User-Agent", "Au1Password-Vault/1.0")
-        with urllib.request.urlopen(check_req, timeout=10) as resp:
+        with _safe_sync_urlopen(check_req, timeout=10) as resp:
             exists = True
     except urllib.error.HTTPError as e:
         if e.code == 404:
@@ -943,7 +1094,7 @@ def gitlab_upload_vault(cfg_gl: dict, vault_path: Path) -> dict:
     req.add_header("PRIVATE-TOKEN", token)
     req.add_header("Content-Type", "application/json")
     req.add_header("User-Agent", "Au1Password-Vault/1.0")
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with _safe_sync_urlopen(req, timeout=15) as resp:
         data = json.loads(resp.read().decode("utf-8"))
         return {"file_path": data.get("file_path"), "action": "updated" if exists else "created", "provider": "gitlab"}
 
@@ -956,7 +1107,7 @@ def gitlab_download_vault(cfg_gl: dict, vault_path: Path) -> dict:
     if not project_id:
         raise ValueError("GitLab Project ID is required")
 
-    server_url = (cfg_gl.get("server_url") or "https://gitlab.com").rstrip("/")
+    server_url = validate_sync_url((cfg_gl.get("server_url") or "https://gitlab.com").rstrip("/"))
     branch = cfg_gl.get("branch", "main").strip() or "main"
     file_path = urllib.parse.quote(cfg_gl.get("file_path", "vault.enc").strip() or "vault.enc", safe="")
     encoded_project = urllib.parse.quote(project_id, safe="")
@@ -965,7 +1116,7 @@ def gitlab_download_vault(cfg_gl: dict, vault_path: Path) -> dict:
     req = urllib.request.Request(raw_url)
     req.add_header("PRIVATE-TOKEN", token)
     req.add_header("User-Agent", "Au1Password-Vault/1.0")
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with _safe_sync_urlopen(req, timeout=15) as resp:
         content = resp.read().decode("utf-8")
         envelope = json.loads(content)
         write_envelope_atomically(vault_path, envelope, backup=True)
@@ -979,6 +1130,7 @@ def safehost_upload_vault(cfg_sh: dict, vault_path: Path) -> dict:
     endpoint_url = cfg_sh.get("endpoint_url", "").strip()
     if not endpoint_url:
         raise ValueError("SafeHost endpoint URL is not configured")
+    endpoint_url = validate_sync_url(endpoint_url)
 
     auth_type = cfg_sh.get("auth_type", "bearer").lower()
     auth_token = cfg_sh.get("auth_token", "").strip()
@@ -994,7 +1146,7 @@ def safehost_upload_vault(cfg_sh: dict, vault_path: Path) -> dict:
         elif auth_type == "header":
             req.add_header("X-SafeHost-Key", auth_token)
 
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with _safe_sync_urlopen(req, timeout=15) as resp:
         return {"status": resp.status, "action": "pushed", "provider": "safehost"}
 
 def safehost_download_vault(cfg_sh: dict, vault_path: Path) -> dict:
@@ -1002,6 +1154,7 @@ def safehost_download_vault(cfg_sh: dict, vault_path: Path) -> dict:
     endpoint_url = cfg_sh.get("endpoint_url", "").strip()
     if not endpoint_url:
         raise ValueError("SafeHost endpoint URL is not configured")
+    endpoint_url = validate_sync_url(endpoint_url)
 
     auth_type = cfg_sh.get("auth_type", "bearer").lower()
     auth_token = cfg_sh.get("auth_token", "").strip()
@@ -1016,7 +1169,7 @@ def safehost_download_vault(cfg_sh: dict, vault_path: Path) -> dict:
         elif auth_type == "header":
             req.add_header("X-SafeHost-Key", auth_token)
 
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with _safe_sync_urlopen(req, timeout=15) as resp:
         content = resp.read().decode("utf-8")
         envelope = json.loads(content)
         write_envelope_atomically(vault_path, envelope, backup=True)
@@ -1440,6 +1593,84 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
             write_envelope_atomically(vault_path, envelope, auto_backup)
 
+    class _BadRequestError(ValueError):
+        pass
+
+    class _PayloadTooLargeError(ValueError):
+        pass
+
+    MAX_BODY_SIZE = 10 * 1024 * 1024
+
+    def _read_json(self) -> dict:
+        cached = getattr(self, "_cached_json_body", None)
+        if cached is not None:
+            return cached
+
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is None or not str(raw_cl).strip():
+            content_len = 0
+        else:
+            try:
+                content_len = int(str(raw_cl).strip())
+            except (ValueError, TypeError):
+                raise self._BadRequestError("Invalid Content-Length header")
+            if content_len < 0:
+                raise self._BadRequestError("Invalid Content-Length header")
+
+        MAX_BODY_SIZE = 10 * 1024 * 1024
+        if content_len > MAX_BODY_SIZE:
+            raise self._PayloadTooLargeError("Payload Too Large: maximum allowed body size is 10MB")
+
+        if content_len == 0:
+            self._cached_json_body = {}
+            return self._cached_json_body
+
+        raw_bytes = self.rfile.read(content_len)
+        try:
+            text = raw_bytes.decode("utf-8")
+            parsed = json.loads(text) if text.strip() else {}
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise self._BadRequestError("Invalid JSON request body")
+
+        if not isinstance(parsed, dict):
+            raise self._BadRequestError("JSON request body must be an object")
+
+        self._cached_json_body = parsed
+        return parsed
+
+    def _read_json_body(self) -> dict:
+        return self._read_json()
+
+    def _prepare_sync_push_path(self, sess: dict, cfg: dict, tmp_dir: str):
+        username = sess.get("username")
+        if username:
+            init_db()
+            with get_db() as conn:
+                row = conn.execute("SELECT envelope FROM users WHERE username = ?", (username,)).fetchone()
+            if not row or not row[0]:
+                return None
+            tmp_vault = Path(tmp_dir) / "vault.enc"
+            tmp_vault.write_text(row[0], encoding="utf-8")
+            return tmp_vault
+        vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
+        return vault_path if vault_path.exists() else None
+
+    def _apply_pulled_envelope(self, sess: dict, downloaded_envelope: dict) -> tuple:
+        unlocked_updated = False
+        items_count = downloaded_envelope.get("meta", {}).get("item_count", 0)
+        if sess.get("unlocked") and sess.get("derived_key"):
+            try:
+                decrypted, _, _ = decrypt_vault(downloaded_envelope, key=sess["derived_key"])
+                with state_lock:
+                    sess["vault"] = decrypted
+                if sess.get("username"):
+                    self._save_session_vault(sess, auto_backup=False)
+                unlocked_updated = True
+                items_count = len(decrypted.get("items", []))
+            except Exception as de:
+                print(f"[Au1Password] Decryption notice after pull: {de}")
+        return unlocked_updated, items_count
+
     def _send_json(self, data, status=200, origin=None):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1616,9 +1847,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         }
 
         // Native WebCrypto AES-GCM Decryption
-        const rawKey = Uint8Array.from(atob(keyB64), c => c.charCodeAt(0));
-        const iv = Uint8Array.from(atob(ivB64), c => c.charCodeAt(0));
-        const ct = Uint8Array.from(atob(data.ciphertext), c => c.charCodeAt(0));
+        const rawKey = base64ToUint8(keyB64);
+        const iv = base64ToUint8(ivB64);
+        const ct = base64ToUint8(data.ciphertext);
 
         const cryptoKey = await window.crypto.subtle.importKey(
           "raw", rawKey, { name: "AES-GCM" }, false, ["decrypt"]
@@ -1677,7 +1908,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             <span class="field-label">Username</span>
             <div class="field-val-wrap">
               <span class="field-val">${escapeHtml(item.username)}</span>
-              <button class="btn-mini" onclick="copyText('${escapeAttr(item.username)}', this)" title="Copy Username">
+              <button class="btn-mini" data-copy-value="${escapeAttr(item.username)}" title="Copy Username">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
               </button>
             </div>
@@ -1692,10 +1923,10 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             <div class="field-val-wrap">
               <span class="field-val mono" id="passDisplay">••••••••••••</span>
               <div style="display:flex; align-items:center; gap:4px;">
-                <button class="btn-mini" id="btnTogglePass" onclick="togglePassVisibility()" title="Show/Hide Password">
+                <button class="btn-mini" id="btnTogglePass" type="button" title="Show/Hide Password">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
                 </button>
-                <button class="btn-mini" onclick="copyText('${escapeAttr(item.password)}', this)" title="Copy Password">
+                <button class="btn-mini" data-copy-value="${escapeAttr(item.password)}" title="Copy Password">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                 </button>
               </div>
@@ -1705,14 +1936,18 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
       }
 
       if (item.url) {
+        const safeUrl = sanitizeSafeUrl(item.url);
+        const linkHtml = safeUrl
+          ? `<a class="btn-mini" href="${escapeAttr(safeUrl)}" target="_blank" rel="noopener noreferrer" title="Open Link">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+              </a>`
+          : "";
         html += `
           <div class="field-row">
             <span class="field-label">Website URL</span>
             <div class="field-val-wrap">
               <span class="field-val" style="font-size:12px; color:#38bdf8;">${escapeHtml(item.url)}</span>
-              <a class="btn-mini" href="${escapeAttr(item.url)}" target="_blank" rel="noopener noreferrer" title="Open Link">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
-              </a>
+              ${linkHtml}
             </div>
           </div>
         `;
@@ -1740,7 +1975,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                   <div style="font-size:11px; color:#94a3b8;">${fSize}</div>
                 </div>
               </div>
-              <button class="btn-mini" onclick="downloadAttachedFile()" title="Download Decrypted File" style="background:#3b82f6; color:#fff; padding:6px 12px; border-radius:6px; font-weight:700; font-size:12px; display:flex; align-items:center; gap:6px;">
+              <button class="btn-mini" id="btnDownloadAttachedFile" type="button" title="Download Decrypted File" style="background:#3b82f6; color:#fff; padding:6px 12px; border-radius:6px; font-weight:700; font-size:12px; display:flex; align-items:center; gap:6px;">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
                 <span>Download</span>
               </button>
@@ -1750,12 +1985,22 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
       }
 
       container.innerHTML = html;
+      container.querySelectorAll("[data-copy-value]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          copyText(btn.getAttribute("data-copy-value") || "", btn);
+        });
+      });
+      const toggleBtn = document.getElementById("btnTogglePass");
+      if (toggleBtn) toggleBtn.addEventListener("click", togglePassVisibility);
+      const dlBtn = document.getElementById("btnDownloadAttachedFile");
+      if (dlBtn) dlBtn.addEventListener("click", downloadAttachedFile);
       document.getElementById("structuredView").style.display = "block";
     }
 
     function downloadAttachedFile() {
       if (!globalDecryptedPayload || !globalDecryptedPayload.file) return;
       const f = globalDecryptedPayload.file;
+      if (typeof f.data !== "string" || !/^data:/i.test(f.data.trim())) return;
       const a = document.createElement("a");
       a.href = f.data;
       a.download = f.name || "downloaded-file";
@@ -1800,14 +2045,46 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
       }
     }
 
+    function base64ToUint8(b64) {
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) {
+        out[i] = bin.charCodeAt(i);
+      }
+      return out;
+    }
+
+    function sanitizeSafeUrl(rawUrl) {
+      if (!rawUrl) return "";
+      const trimmed = String(rawUrl).trim();
+      if (!/^https?:[/][/]/i.test(trimmed)) return "";
+      try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+          return parsed.href;
+        }
+      } catch (_) {}
+      return "";
+    }
+
     function escapeHtml(str) {
-      if (!str) return "";
-      return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+      if (str === null || str === undefined) return "";
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
     }
 
     function escapeAttr(str) {
-      if (!str) return "";
-      return String(str).replace(/"/g, "&quot;");
+      if (str === null || str === undefined) return "";
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
     }
 
     decryptPayload();
@@ -2229,26 +2506,23 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps({"error": "Forbidden: cross-origin request rejected"}).encode("utf-8"))
             return
 
+        self._cached_json_body = None
         url = urllib.parse.urlparse(self.path)
-        content_len = int(self.headers.get("Content-Length", 0))
-
-        # DoS Protection: Maximum request body size limit (10MB)
-        MAX_BODY_SIZE = 10 * 1024 * 1024
-        if content_len > MAX_BODY_SIZE:
-            self.send_response(413)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self._apply_security_headers()
-            self.end_headers()
-            self.wfile.write(json.dumps({"error": "Payload Too Large: maximum allowed body size is 10MB"}).encode("utf-8"))
+        try:
+            body = self._read_json()
+        except self._PayloadTooLargeError as ple:
+            self._send_json({"error": str(ple)}, 413, origin)
+            return
+        except self._BadRequestError as bre:
+            self._send_json({"error": str(bre)}, 400, origin)
             return
 
         try:
-            body = json.loads(self.rfile.read(content_len).decode("utf-8")) if content_len > 0 else {}
-        except Exception:
-            body = {}
-
-        try:
             self._handle_post(url, body, origin)
+        except self._PayloadTooLargeError as ple:
+            self._send_json({"error": str(ple)}, 413, origin)
+        except self._BadRequestError as bre:
+            self._send_json({"error": str(bre)}, 400, origin)
         except Exception as ex:
             sys.stderr.write(f"[Server Exception in do_POST] {ex}\n")
             import traceback
@@ -2258,8 +2532,15 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
     def _handle_post(self, url, body, origin):
         if url.path == "/api/send/create":
             ciphertext = body.get("ciphertext")
-            expires_secs = int(body.get("expires_secs", 86400))
-            max_views = int(body.get("max_views", 1))
+            try:
+                expires_secs = int(body.get("expires_secs", 86400))
+                max_views = int(body.get("max_views", 1))
+            except (ValueError, TypeError):
+                self._send_json({"error": "Invalid expires_secs or max_views"}, 400, origin)
+                return
+            if expires_secs < 1 or max_views < 1:
+                self._send_json({"error": "expires_secs and max_views must be positive integers"}, 400, origin)
+                return
             if not ciphertext:
                 self._send_json({"error": "Missing ciphertext"}, 400, origin)
                 return
@@ -2269,20 +2550,21 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
 
             # Prune expired entries to prevent memory exhaustion DoS
             now = time.time()
-            expired_keys = [k for k, v in ephemeral_sends.items() if v.get("expires_at", 0) < now or v.get("views_left", 0) <= 0]
-            for k in expired_keys:
-                ephemeral_sends.pop(k, None)
-            if len(ephemeral_sends) >= 100:
-                self._send_json({"error": "Ephemeral send capacity reached. Please try again later."}, 503, origin)
-                return
+            with state_lock:
+                expired_keys = [k for k, v in ephemeral_sends.items() if v.get("expires_at", 0) < now or v.get("views_left", 0) <= 0]
+                for k in expired_keys:
+                    ephemeral_sends.pop(k, None)
+                if len(ephemeral_sends) >= 100:
+                    self._send_json({"error": "Ephemeral send capacity reached. Please try again later."}, 503, origin)
+                    return
 
-            send_id = secrets.token_urlsafe(16)
-            ephemeral_sends[send_id] = {
-                "ciphertext": ciphertext,
-                "expires_at": now + expires_secs,
-                "views_left": max_views,
-                "created_at": now
-            }
+                send_id = secrets.token_urlsafe(16)
+                ephemeral_sends[send_id] = {
+                    "ciphertext": ciphertext,
+                    "expires_at": now + expires_secs,
+                    "views_left": max_views,
+                    "created_at": now
+                }
             save_ephemeral_send(send_id, ciphertext, now + expires_secs, max_views, now)
             self._send_json({"success": True, "send_id": send_id}, 200, origin)
             return
@@ -2344,9 +2626,22 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             if not self._validate_session_token():
                 self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
                 return
-            cfg = load_config()
-            _deep_merge_config(cfg, body, preserve_secrets=True)
-            save_config(cfg)
+            with _config_lock:
+                cfg = load_config()
+                normalized_body = copy.deepcopy(body)
+                if isinstance(normalized_body.get("sync"), dict):
+                    for pname in ("github", "gitlab", "safehost"):
+                        if isinstance(normalized_body["sync"].get(pname), dict):
+                            normalized_body["sync"][pname] = _normalize_sync_provider_fields(
+                                pname, normalized_body["sync"][pname]
+                            )
+                _deep_merge_config(cfg, normalized_body, preserve_secrets=True)
+                try:
+                    _validate_sync_urls_in_config(cfg.get("sync", {}))
+                except ValueError as ve:
+                    self._send_json({"error": str(ve)}, 400, origin)
+                    return
+                save_config(cfg)
             self._send_json({"success": True, "config": redact_config(cfg)}, 200, origin)
 
         elif url.path == "/api/gdrive/auth-url":
@@ -2380,30 +2675,35 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 return
             if DEFAULT_TOKEN_PATH.exists():
                 DEFAULT_TOKEN_PATH.unlink()
-            cfg = load_config()
-            cfg["gdrive"]["account_email"] = None
-            save_config(cfg)
+            with _config_lock:
+                cfg = load_config()
+                cfg["gdrive"]["account_email"] = None
+                save_config(cfg)
             self._send_json({"success": True, "message": "Google Drive disconnected"}, 200, origin)
 
         elif url.path == "/api/gdrive/sync":
             if not self._validate_session_token():
                 self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
                 return
+            sess = self._get_active_session()
             cfg = load_config()
-            vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
-            if not vault_path.exists():
-                self._send_json({"error": "Local vault file does not exist yet. Please add an item first."}, 400, origin)
-                return
 
             try:
-                token = gdrive_get_valid_token(cfg)
-                target_folder = cfg["gdrive"].get("target_folder", "appDataFolder")
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    vault_path = self._prepare_sync_push_path(sess, cfg, tmp_dir)
+                    if not vault_path:
+                        self._send_json({"error": "Local vault file does not exist yet. Please add an item first."}, 400, origin)
+                        return
+                    token = gdrive_get_valid_token(cfg)
+                    target_folder = cfg["gdrive"].get("target_folder", "appDataFolder")
 
-                # Perform actual Google Drive upload
-                res_meta, action = gdrive_upload_vault(token, vault_path, target_folder)
+                    # Perform actual Google Drive upload
+                    res_meta, action = gdrive_upload_vault(token, vault_path, target_folder)
 
-                cfg["gdrive"]["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                save_config(cfg)
+                with _config_lock:
+                    cfg = load_config()
+                    cfg["gdrive"]["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                    save_config(cfg)
 
                 self._send_json({
                     "success": True,
@@ -2434,18 +2734,22 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             if not self._validate_session_token():
                 self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
                 return
+            sess = self._get_active_session()
             cfg = load_config()
-            vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
-            if not vault_path.exists():
-                self._send_json({"error": "Local vault file does not exist yet. Please add an item first."}, 400, origin)
-                return
 
             try:
-                token = gdrive_get_valid_token(cfg)
-                target_folder = cfg["gdrive"].get("target_folder", "appDataFolder")
-                res_meta, action = gdrive_upload_vault(token, vault_path, target_folder)
-                cfg["gdrive"]["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                save_config(cfg)
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    vault_path = self._prepare_sync_push_path(sess, cfg, tmp_dir)
+                    if not vault_path:
+                        self._send_json({"error": "Local vault file does not exist yet. Please add an item first."}, 400, origin)
+                        return
+                    token = gdrive_get_valid_token(cfg)
+                    target_folder = cfg["gdrive"].get("target_folder", "appDataFolder")
+                    res_meta, action = gdrive_upload_vault(token, vault_path, target_folder)
+                with _config_lock:
+                    cfg = load_config()
+                    cfg["gdrive"]["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                    save_config(cfg)
                 self._send_json({
                     "success": True,
                     "direction": "push",
@@ -2463,7 +2767,6 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 return
             sess = self._get_active_session()
             cfg = load_config()
-            vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
             try:
                 token = gdrive_get_valid_token(cfg)
                 target_folder = cfg["gdrive"].get("target_folder", "appDataFolder")
@@ -2471,20 +2774,19 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 if not cloud_file:
                     self._send_json({"error": "No vault file (au1password-vault.enc) found on Google Drive. Sync Up first."}, 404, origin)
                     return
-                downloaded_envelope = gdrive_download_vault(token, cloud_file["id"], vault_path)
-                cfg["gdrive"]["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                save_config(cfg)
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    dest_path = (
+                        Path(tmp_dir) / "vault.enc"
+                        if sess.get("username")
+                        else Path(os.path.expanduser(cfg["vault"]["file_path"]))
+                    )
+                    downloaded_envelope = gdrive_download_vault(token, cloud_file["id"], dest_path)
+                with _config_lock:
+                    cfg = load_config()
+                    cfg["gdrive"]["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                    save_config(cfg)
 
-                unlocked_updated = False
-                items_count = downloaded_envelope.get("meta", {}).get("item_count", 0)
-                if sess.get("unlocked") and sess.get("derived_key"):
-                    try:
-                        decrypted, _, _ = decrypt_vault(downloaded_envelope, key=sess["derived_key"])
-                        sess["vault"] = decrypted
-                        unlocked_updated = True
-                        items_count = len(decrypted.get("items", []))
-                    except Exception as de:
-                        print(f"[Au1Password] Decryption warning after pull: {de}")
+                unlocked_updated, items_count = self._apply_pulled_envelope(sess, downloaded_envelope)
 
                 self._send_json({
                     "success": True,
@@ -2506,57 +2808,71 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             if not self._validate_session_token():
                 self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
                 return
-            req_data = body
-            provider = req_data.get("provider", "gdrive").lower().strip()
+            req_data = self._read_json()
+            provider = str(req_data.get("provider", "gdrive")).lower().strip()
             if provider not in ("gdrive", "github", "gitlab", "safehost"):
                 self._send_json({"error": "Invalid provider. Supported: gdrive, github, gitlab, safehost"}, 400, origin)
                 return
-            cfg = load_config()
-            if "sync" not in cfg:
-                cfg["sync"] = {}
-            cfg["sync"]["active_provider"] = provider
-            save_config(cfg)
+            with _config_lock:
+                cfg = load_config()
+                if "sync" not in cfg:
+                    cfg["sync"] = {}
+                cfg["sync"]["active_provider"] = provider
+                save_config(cfg)
             self._send_json({"success": True, "active_provider": provider, "message": f"Active sync provider set to {provider}"}, 200, origin)
 
         elif url.path == "/api/sync/config":
             if not self._validate_session_token():
                 self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
                 return
-            req_data = body
-            cfg = load_config()
-            if "sync" not in cfg:
-                cfg["sync"] = {}
+            req_data = self._read_json()
+            with _config_lock:
+                cfg = load_config()
+                if "sync" not in cfg:
+                    cfg["sync"] = {}
 
-            provider = req_data.get("provider")
-            if provider in ("github", "gitlab", "safehost"):
-                if provider not in cfg["sync"]:
-                    cfg["sync"][provider] = {}
-                p_cfg = req_data.get("config", {})
-                _deep_merge_config(cfg["sync"][provider], p_cfg, preserve_secrets=True)
-                if "enabled" in req_data:
-                    cfg["sync"][provider]["enabled"] = bool(req_data["enabled"])
+                provider = req_data.get("provider")
+                if provider in ("github", "gitlab", "safehost"):
+                    if provider not in cfg["sync"]:
+                        cfg["sync"][provider] = {}
+                    p_cfg = _normalize_sync_provider_fields(provider, req_data.get("config", {}))
+                    _deep_merge_config(cfg["sync"][provider], p_cfg, preserve_secrets=True)
+                    if "enabled" in req_data:
+                        cfg["sync"][provider]["enabled"] = bool(req_data["enabled"])
 
-            if "active_provider" in req_data:
-                cfg["sync"]["active_provider"] = req_data["active_provider"]
-            if "sync_mode" in req_data:
-                cfg["sync"]["sync_mode"] = req_data["sync_mode"]
-            if "conflict_policy" in req_data:
-                cfg["sync"]["conflict_policy"] = req_data["conflict_policy"]
+                if "active_provider" in req_data:
+                    ap = str(req_data["active_provider"]).lower().strip()
+                    if ap not in ("gdrive", "github", "gitlab", "safehost"):
+                        self._send_json({"error": "Invalid active_provider. Supported: gdrive, github, gitlab, safehost"}, 400, origin)
+                        return
+                    cfg["sync"]["active_provider"] = ap
+                if "sync_mode" in req_data:
+                    cfg["sync"]["sync_mode"] = req_data["sync_mode"]
+                if "conflict_policy" in req_data:
+                    cfg["sync"]["conflict_policy"] = req_data["conflict_policy"]
 
-            save_config(cfg)
+                try:
+                    _validate_sync_urls_in_config(cfg["sync"])
+                except ValueError as ve:
+                    self._send_json({"error": str(ve)}, 400, origin)
+                    return
+
+                save_config(cfg)
             self._send_json({"success": True, "message": "Cloud sync settings saved successfully"}, 200, origin)
 
         elif url.path == "/api/sync/push":
             if not self._validate_session_token():
                 self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
                 return
+            sess = self._get_active_session()
             cfg = load_config()
-            vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
-            if not vault_path.exists():
-                self._send_json({"error": "Local vault file does not exist yet. Please create an item first."}, 400, origin)
-                return
             try:
-                res_meta, provider_name = sync_push_active(cfg, vault_path)
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    vault_path = self._prepare_sync_push_path(sess, cfg, tmp_dir)
+                    if not vault_path:
+                        self._send_json({"error": "Local vault file does not exist yet. Please create an item first."}, 400, origin)
+                        return
+                    res_meta, provider_name = sync_push_active(cfg, vault_path)
                 self._send_json({
                     "success": True,
                     "direction": "push",
@@ -2574,19 +2890,15 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 return
             sess = self._get_active_session()
             cfg = load_config()
-            vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
             try:
-                downloaded_envelope, provider_name = sync_pull_active(cfg, vault_path)
-                unlocked_updated = False
-                items_count = downloaded_envelope.get("meta", {}).get("item_count", 0)
-                if sess.get("unlocked") and sess.get("derived_key"):
-                    try:
-                        decrypted, _, _ = decrypt_vault(downloaded_envelope, key=sess["derived_key"])
-                        sess["vault"] = decrypted
-                        unlocked_updated = True
-                        items_count = len(decrypted.get("items", []))
-                    except Exception as de:
-                        print(f"[Au1Password] Decryption notice after pull: {de}")
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    vault_path = (
+                        Path(tmp_dir) / "vault.enc"
+                        if sess.get("username")
+                        else Path(os.path.expanduser(cfg["vault"]["file_path"]))
+                    )
+                    downloaded_envelope, provider_name = sync_pull_active(cfg, vault_path)
+                unlocked_updated, items_count = self._apply_pulled_envelope(sess, downloaded_envelope)
 
                 self._send_json({
                     "success": True,
@@ -2604,12 +2916,12 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             if not self._validate_session_token():
                 self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
                 return
-            req_data = body
-            provider = req_data.get("provider", "").lower()
-            token = req_data.get("token", "").strip()
+            req_data = self._read_json()
+            provider = str(req_data.get("provider", "")).lower().strip()
+            token = str(req_data.get("token", "")).strip()
             # If token is masked or omitted, pull stored token from config
             cfg = load_config()
-            if not token or "••••" in token:
+            if is_masked_or_empty_secret(token):
                 token = cfg.get("sync", {}).get(provider, {}).get("token") or cfg.get("sync", {}).get(provider, {}).get("auth_token", "")
 
             try:
@@ -2617,13 +2929,15 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                     info = github_test_connection(token)
                     self._send_json({"success": True, "provider": "GitHub", "message": f"Connected to GitHub as @{info.get('login')}"}, 200, origin)
                 elif provider == "gitlab":
-                    server_url = req_data.get("server_url") or cfg.get("sync", {}).get("gitlab", {}).get("server_url", "https://gitlab.com")
+                    server_url = req_data.get("server_url") or req_data.get("server") or cfg.get("sync", {}).get("gitlab", {}).get("server_url", "https://gitlab.com")
+                    server_url = validate_sync_url(server_url)
                     info = gitlab_test_connection(server_url, token)
                     self._send_json({"success": True, "provider": "GitLab", "message": f"Connected to GitLab as @{info.get('username')}"}, 200, origin)
                 elif provider == "safehost":
-                    endpoint_url = req_data.get("endpoint_url") or cfg.get("sync", {}).get("safehost", {}).get("endpoint_url", "")
+                    endpoint_url = req_data.get("endpoint_url") or req_data.get("endpoint") or cfg.get("sync", {}).get("safehost", {}).get("endpoint_url", "")
                     if not endpoint_url:
                         raise ValueError("SafeHost endpoint URL is required")
+                    endpoint_url = validate_sync_url(endpoint_url)
                     self._send_json({"success": True, "provider": "SafeHost", "message": f"SafeHost endpoint ready ({endpoint_url})"}, 200, origin)
                 elif provider == "gdrive":
                     g_token = gdrive_get_valid_token(cfg)
@@ -2638,7 +2952,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
                 return
             sess = self._get_active_session()
-            if not sess.get("unlocked"):
+            if not sess.get("unlocked") or not sess.get("vault"):
                 self._send_json({"error": "Vault is locked. Unlock before importing."}, 401, origin)
                 return
             imported_items = body.get("items", [])
@@ -2646,18 +2960,23 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "Invalid items list payload"}, 400, origin)
                 return
 
-            existing_items = sess["vault"].get("items", [])
-            existing_ids = {it.get("id") for it in existing_items if it.get("id")}
-            count = 0
-            for item in imported_items:
-                if not item.get("id") or item.get("id") in existing_ids:
-                    item["id"] = str(uuid.uuid4())
-                existing_items.append(item)
-                existing_ids.add(item["id"])
-                count += 1
+            with state_lock:
+                existing_items = list(sess["vault"].get("items", []))
+                existing_ids = {it.get("id") for it in existing_items if isinstance(it, dict) and it.get("id")}
+                count = 0
+                for item in imported_items:
+                    if not isinstance(item, dict):
+                        continue
+                    item_copy = copy.deepcopy(item)
+                    if not item_copy.get("id") or item_copy.get("id") in existing_ids:
+                        item_copy["id"] = str(uuid.uuid4())
+                    existing_items.append(item_copy)
+                    existing_ids.add(item_copy["id"])
+                    count += 1
 
-            sess["vault"]["items"] = existing_items
-            sess["vault"]["updated_at"] = int(time.time())
+                sess["vault"]["items"] = existing_items
+                sess["vault"]["updated_at"] = int(time.time())
+                total_items = len(existing_items)
 
             cfg = load_config()
             self._save_session_vault(sess, cfg["vault"]["auto_backup"])
@@ -2668,8 +2987,10 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 try:
                     token = gdrive_get_valid_token(cfg)
                     gdrive_upload_vault(token, vault_path, cfg["gdrive"]["target_folder"])
-                    cfg["gdrive"]["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                    save_config(cfg)
+                    with _config_lock:
+                        cfg = load_config()
+                        cfg["gdrive"]["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                        save_config(cfg)
                     auto_synced = True
                 except Exception:
                     pass
@@ -2677,10 +2998,10 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             self._send_json({
                 "success": True,
                 "imported_count": count,
-                "total_items": len(existing_items),
+                "total_items": total_items,
                 "auto_synced": auto_synced,
                 "message": f"Successfully imported {count} items into vault."
-            })
+            }, 200, origin)
 
         elif url.path in ("/api/auth/register", "/api/auth/signup"):
             username = body.get("username", "").strip()
