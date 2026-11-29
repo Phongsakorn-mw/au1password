@@ -1573,10 +1573,12 @@ document.addEventListener("DOMContentLoaded", () => {
   // Server setting controls
   function applyServerUrlSetting(val, successMsg) {
     if (window.chrome?.runtime?.sendMessage) {
+      setExtensionLockedState(true);
       chrome.runtime.sendMessage({ action: "setServerUrl", serverUrl: val }, (res) => {
         const runtimeErr = chrome.runtime.lastError;
         if (runtimeErr || !res || !res.success) {
           showToast(res?.error || runtimeErr?.message || "Invalid server URL", true);
+          loadVaultData();
           return;
         }
         updateServerUrlUI(res.serverUrl);

@@ -1869,6 +1869,53 @@ async function main() {
     assert.equal(pop.bodyEl.classList.contains("vault-locked"), true);
   });
 
+  await test("popup: server switching invalidates pending item responses before new status returns", async () => {
+    const pop = createPopupHarness();
+    let statusRequests = 0;
+    let finishOldItems;
+    let finishNewStatus;
+    let switchedServerUrl = "http://127.0.0.1:8765";
+    pop.setSendMessageResponder((msg, cb) => {
+      if (msg.action === "getStatus") {
+        statusRequests += 1;
+        if (statusRequests === 1) {
+          return cb({ success: true, data: { unlocked: true, mode: "single_user", user_count: 0 } });
+        }
+        finishNewStatus = cb;
+        return;
+      }
+      if (msg.action === "getItems") {
+        finishOldItems = cb;
+        return;
+      }
+      if (msg.action === "setServerUrl") {
+        switchedServerUrl = msg.serverUrl;
+        return cb({ success: true, serverUrl: switchedServerUrl });
+      }
+      return cb({ success: false });
+    });
+
+    pop.sandbox.loadVaultData();
+    assert.equal(typeof finishOldItems, "function", "the local unlocked vault should start a getItems request");
+
+    pop.getEl("btnPresetCloud").click();
+    assert.equal(switchedServerUrl, "https://au1password.onrender.com");
+    assert.equal(typeof finishNewStatus, "function", "the new server status should remain pending");
+
+    finishOldItems({
+      success: true,
+      items: [{ id: "old-vault-item", title: "Old local item", username: "alice", password: "old-secret" }]
+    });
+
+    assert.equal(vm.runInContext("allItems.length", pop.sandbox), 0, "old server items must not repopulate the popup");
+    assert.equal(pop.getEl("allItemsList").children.length, 0, "old server credentials must not be rendered");
+    assert.equal(pop.bodyEl.classList.contains("vault-locked"), true, "the popup must stay locked while new status is pending");
+
+    finishNewStatus({ success: true, data: { unlocked: false, mode: "multi_user", user_count: 1 } });
+    assert.equal(vm.runInContext("allItems.length", pop.sandbox), 0);
+    assert.equal(pop.bodyEl.classList.contains("vault-locked"), true);
+  });
+
   await test("popup: delayed getItems success cannot repopulate items after the vault locks", async () => {
     const pop = createPopupHarness();
     let finishGetItems;
