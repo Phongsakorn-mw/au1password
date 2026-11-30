@@ -345,9 +345,24 @@ class CDPClient {
         this.consoleErrors.push(msg.params.args?.map(a => a.value ?? a.description).join(" ") || "console.error");
       }
     });
+    this.ws.addEventListener("close", () => {
+      for (const [, entry] of this.pending) {
+        entry.reject(new Error("CDP target closed"));
+      }
+      this.pending.clear();
+    });
+    this.ws.addEventListener("error", () => {
+      for (const [, entry] of this.pending) {
+        entry.reject(new Error("CDP socket error"));
+      }
+      this.pending.clear();
+    });
   }
 
   send(method, params = {}) {
+    if (!this.ws || this.ws.readyState !== 1) {
+      return Promise.reject(new Error("CDP target closed"));
+    }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
@@ -384,13 +399,34 @@ class CDPClient {
     throw lastErr || new Error(`Timed out waiting for: ${predicateExpr}`);
   }
 
+  async navigate(url) {
+    await this.eval(`window.__au1NavNonce = (window.__au1NavNonce || 0) + 1;`);
+    await this.send("Page.navigate", { url });
+    await this.waitFor('!window.__au1NavNonce && document.readyState === "complete"');
+  }
+
   async clickSelector(selector) {
-    await this.waitFor(`(() => {
-      const el = document.querySelector(${JSON.stringify(selector)});
-      if (!el) return false;
-      const r = el.getBoundingClientRect();
-      return r.width > 0 && r.height > 0;
-    })()`);
+    try {
+      await this.waitFor(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      })()`);
+    } catch (err) {
+      const diag = await this.eval(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        const sw = document.getElementById("lockedServerSwitchBox");
+        return JSON.stringify({
+          exists: !!el,
+          rect: el ? el.getBoundingClientRect() : null,
+          vaultLocked: document.body.classList.contains("vault-locked"),
+          switchDisplay: sw ? sw.style.display : null,
+          unlockErr: document.getElementById("popupUnlockError")?.textContent || ""
+        });
+      })()`).catch(() => "");
+      throw new Error(`${err.message} [selector=${selector} diag=${diag}]`);
+    }
     const box = await this.eval(`(() => {
       const el = document.querySelector(${JSON.stringify(selector)});
       el.scrollIntoView({ block: "center", inline: "center" });
@@ -644,6 +680,8 @@ async function main() {
     // --------------------------------------------------------------------------
     // Scenario 2: Multi-User ZK Register / Unlock / 2FA + 404 Non-ZK Fail-Closed
     // --------------------------------------------------------------------------
+    let alice2faSecret = null;
+    const alicePass = "CdpAliceMaster!2026";
     await test("CDP Scenario 2: Multi-user ZK Register/Unlock/2FA + 404 non-ZK fail-closed + non-enumerating legacy hint", async () => {
       mock404 = await startMock404NonZkServer();
       muSrv = await startBackendServer(muDir);
@@ -652,9 +690,11 @@ async function main() {
       // Lock first
       await popupCdp.clickSelector("#btnQuickLock");
       await popupCdp.waitFor('document.body.classList.contains("vault-locked")');
+      await browser.swCdp.waitFor('(async () => !(await chrome.storage.session.get("vaultKeyB64")).vaultKeyB64)()');
 
       // Switch to 404 non-ZK mock server
       await popupCdp.clickSelector("#btnToggleLockedServerSwitch");
+      await popupCdp.waitFor('document.getElementById("lockedServerSwitchBox").style.display === "block"');
       await popupCdp.typeIntoSelector("#lockedServerUrlInput", mock404.baseUrl);
       await popupCdp.clickSelector("#btnLockedSaveServerUrl");
       await popupCdp.waitFor('document.getElementById("currentServerLabel").textContent === ' + JSON.stringify(mock404.baseUrl));
@@ -685,7 +725,6 @@ async function main() {
       await popupCdp.waitFor('document.getElementById("currentServerLabel").textContent === ' + JSON.stringify(muProxy.baseUrl));
 
       // Register cdp_alice
-      const alicePass = "CdpAliceMaster!2026";
       await popupCdp.clickSelector("#btnToggleAuthMode");
       await popupCdp.typeIntoSelector("#popupUsername", "cdp_alice");
       await popupCdp.typeIntoSelector("#popupMasterPass", alicePass);
@@ -702,6 +741,7 @@ async function main() {
         body: "{}"
       })).json();
       assert.ok(setup2fa.secret);
+      alice2faSecret = setup2fa.secret;
       const enable2faRes = await fetch(`${muSrv.baseUrl}/api/auth/2fa/enable`, {
         method: "POST",
         headers: { Authorization: `Bearer ${aliceToken}`, "Content-Type": "application/json" },
@@ -709,9 +749,14 @@ async function main() {
       });
       assert.equal(enable2faRes.status, 200);
 
-      // Lock -> wrong password shows non-enumerating Migrate Legacy Vault link (?action=migrate-legacy)
+      // Lock -> Register->Lock keeps Migrate Legacy Vault row visible, and wrong password shows link (?action=migrate-legacy)
       await popupCdp.clickSelector("#btnQuickLock");
       await popupCdp.waitFor('document.body.classList.contains("vault-locked")');
+      assert.equal(
+        await popupCdp.eval('document.getElementById("popupMigrateLegacyRow").style.display'),
+        "block",
+        "Register -> Quick Lock must keep #popupMigrateLegacyRow visible"
+      );
       await popupCdp.typeIntoSelector("#popupMasterPass", "WrongMultiPass!999");
       await popupCdp.clickSelector("#btnPopupUnlock");
       await popupCdp.waitFor('document.getElementById("legacyUpgradeBox").style.display === "block"');
@@ -782,7 +827,7 @@ async function main() {
     // Scenario 4: SPA "Continue" Login: 401 Suppression, DOM Swap Save & "Never"
     // --------------------------------------------------------------------------
     await test("CDP Scenario 4: SPA Continue button 401 suppression + DOM swap save + Never origin suppression", async () => {
-      await pageCdp.eval(`window.location.href = ${JSON.stringify(`http://127.0.0.1:${siteSrv.port}/spa`)}`);
+      await pageCdp.navigate(`http://127.0.0.1:${siteSrv.port}/spa`);
       await pageCdp.waitFor('window.location.pathname === "/spa" && document.getElementById("btnContinue")');
       await pageCdp.waitFor('document.querySelector(".au1-field-badge")');
 
@@ -813,7 +858,7 @@ async function main() {
 
       // Test "Never" suppression on second origin http://localhost:<sitePort>
       const neverOriginUrl = `http://localhost:${siteSrv.port}/spa`;
-      await pageCdp.eval(`window.location.href = ${JSON.stringify(neverOriginUrl)}`);
+      await pageCdp.navigate(neverOriginUrl);
       await pageCdp.waitFor('window.location.hostname === "localhost" && document.getElementById("btnContinue")');
       await pageCdp.typeIntoSelector("#spaUser", "never_user@test.local");
       await pageCdp.typeIntoSelector("#spaPass", "NeverSecret!2026");
@@ -824,7 +869,7 @@ async function main() {
       await pageCdp.waitFor('!document.getElementById("au1-save-banner")');
 
       // Reload /spa on localhost and log in again -> Never suppresses save banner
-      await pageCdp.eval(`window.location.href = ${JSON.stringify(neverOriginUrl)}`);
+      await pageCdp.navigate(neverOriginUrl);
       await pageCdp.waitFor('document.getElementById("btnContinue")');
       await pageCdp.typeIntoSelector("#spaUser", "never_user2@test.local");
       await pageCdp.typeIntoSelector("#spaPass", "NeverSecret!2026");
@@ -843,7 +888,7 @@ async function main() {
       await popupCdp.waitFor('document.body.classList.contains("vault-locked")');
 
       // Navigate page tab to /login where alice_302 was saved
-      await pageCdp.eval(`window.location.href = ${JSON.stringify(`http://127.0.0.1:${siteSrv.port}/login`)}`);
+      await pageCdp.navigate(`http://127.0.0.1:${siteSrv.port}/login`);
       await pageCdp.waitFor('window.location.pathname === "/login" && document.querySelector(".au1-field-badge")');
 
       // Click badge -> locked dropdown renders with Sign in / Unlock Au1Password button
@@ -894,9 +939,133 @@ async function main() {
       await pageCdp.waitFor('document.getElementById("u").value === "alice_302" && document.getElementById("p").value === "ValidPass!302"');
     });
 
+    // --------------------------------------------------------------------------
+    // Scenario 6: 2FA Account Locked-Vault Save Recovery & Dropdown CTA Unlock (HIGH-2)
+    // --------------------------------------------------------------------------
+    await test("CDP Scenario 6: 2FA locked-vault save recovery + 2FA dropdown Sign in/Unlock -> live refresh & popup close", async () => {
+      assert.ok(alice2faSecret, "Expected 2FA secret from Scenario 2");
+      const unlockLaunchedPopup2fa = async () => {
+        const beforeTargets = await browser.listTargets();
+        const beforeIds = new Set(beforeTargets.map(t => t.id));
+        return {
+          beforeIds,
+          async attachAndUnlock() {
+            let launchedTarget = null;
+            for (let i = 0; i < 40; i += 1) {
+              const targets = await browser.listTargets();
+              launchedTarget = targets.find(
+                t => !beforeIds.has(t.id) && t.url.startsWith(`chrome-extension://${browser.extId}/popup/popup.html`)
+              );
+              if (launchedTarget) break;
+              await sleep(100);
+            }
+            assert.ok(launchedTarget, "Expected extension unlock popup target to launch");
+            const launchedCdp = await browser.connectTarget(launchedTarget);
+            try {
+              await launchedCdp.waitFor('document.getElementById("popupMasterPass")');
+              const userVisible = await launchedCdp.eval('document.getElementById("usernameInputWrapper").style.display !== "none"');
+              if (!userVisible) {
+                await launchedCdp.clickSelector("#btnSwitchAccount");
+                await launchedCdp.waitFor('document.getElementById("usernameInputWrapper").style.display !== "none"');
+              }
+              await launchedCdp.typeIntoSelector("#popupUsername", "cdp_alice");
+              await launchedCdp.typeIntoSelector("#popupMasterPass", alicePass);
+              await launchedCdp.clickSelector("#btnPopupUnlock");
+              await launchedCdp.waitFor('document.getElementById("popup2faWrapper").style.display === "block"');
+              await launchedCdp.typeIntoSelector("#popup2faCode", totpNow(alice2faSecret));
+              await launchedCdp.clickSelector("#btnPopupUnlock");
+              const deadline = Date.now() + 12000;
+              while (Date.now() < deadline) {
+                const targets = await browser.listTargets();
+                if (!targets.some(t => t.id === launchedTarget.id)) {
+                  break;
+                }
+                let state = null;
+                try {
+                  state = await launchedCdp.eval(`({
+                    locked: document.body.classList.contains("vault-locked"),
+                    errDisplay: document.getElementById("popupUnlockError")?.style.display || "",
+                    errText: document.getElementById("popupUnlockError")?.textContent || ""
+                  })`);
+                } catch (_) {
+                  break;
+                }
+                if (state && state.errDisplay === "block" && state.errText) {
+                  throw new Error(`2FA popup unlock failed (url=${launchedTarget.url}): ${state.errText}`);
+                }
+                if (state && !state.locked) {
+                  break;
+                }
+                await sleep(75);
+              }
+            } finally {
+              launchedCdp.close();
+            }
+            // Wait for launched popup (?from=dropdown window or action_popup) to close automatically on unlock
+            let closed = false;
+            for (let i = 0; i < 40; i += 1) {
+              const targets = await browser.listTargets();
+              if (!targets.some(t => t.id === launchedTarget.id)) {
+                closed = true;
+                break;
+              }
+              await sleep(100);
+            }
+            assert.equal(closed, true, `Auxiliary popup window must close cleanly after 2FA unlock (url=${launchedTarget.url})`);
+          }
+        };
+      };
+
+      const lockPopupCleanly = async () => {
+        await popupCdp.send("Page.bringToFront");
+        await popupCdp.eval("window.location.reload()");
+        await popupCdp.waitFor('!document.body.classList.contains("vault-locked") && document.getElementById("btnQuickLock")');
+        await popupCdp.clickSelector("#btnQuickLock");
+        await popupCdp.waitFor('document.body.classList.contains("vault-locked")');
+        await browser.swCdp.waitFor('(async () => !(await chrome.storage.session.get("vaultKeyB64")).vaultKeyB64)()');
+        await pageCdp.send("Page.bringToFront");
+      };
+
+      // Part A: Log in while locked -> #au1-save-banner shows Unlock -> 2FA unlock preserves pendingLoginSaves & saves
+      await lockPopupCleanly();
+      await pageCdp.navigate(`http://127.0.0.1:${siteSrv.port}/login`);
+      await pageCdp.waitFor('window.location.pathname === "/login" && document.querySelector(".au1-field-badge")');
+      await pageCdp.typeIntoSelector("#u", "tfa_rec_user");
+      await pageCdp.typeIntoSelector("#p", "ValidPass!302");
+      await pageCdp.clickSelector("#btnLoginSubmit");
+      await pageCdp.waitFor('window.location.pathname === "/dashboard" && document.getElementById("au1-save-banner")');
+      await pageCdp.waitFor('document.getElementById("au1SaveLockedRow")?.style.display === "flex"');
+
+      const recLauncher = await unlockLaunchedPopup2fa();
+      await pageCdp.clickSelector("#btnUnlockAu1Save");
+      await recLauncher.attachAndUnlock();
+
+      await pageCdp.waitFor('document.getElementById("au1SaveLockedRow")?.style.display === "none"');
+      await pageCdp.clickSelector("#btnConfirmAu1Save");
+      await pageCdp.waitFor('document.getElementById("au1-save-banner")?.innerText.includes("Password Saved")');
+
+      const aliceItems = await popupCdp.eval(`new Promise(r => chrome.runtime.sendMessage({ action: "getItems" }, r))`);
+      assert.ok(aliceItems.items.some(it => it.username === "tfa_rec_user" && it.password === "ValidPass!302"), "2FA recovery unlock must preserve and save pendingLoginSaves");
+
+      // Part B: Lock -> locked dropdown CTA -> 2FA unlock -> open dropdown refreshes & popup closes
+      await lockPopupCleanly();
+      await pageCdp.navigate(`http://127.0.0.1:${siteSrv.port}/login`);
+      await pageCdp.waitFor('window.location.pathname === "/login" && document.querySelector(".au1-field-badge")');
+      await pageCdp.clickSelector(".au1-field-badge");
+      await pageCdp.waitFor('document.querySelector(".au1-autofill-dropdown .au1-dd-unlock-btn")');
+
+      const ddLauncher = await unlockLaunchedPopup2fa();
+      await pageCdp.clickSelector(".au1-dd-unlock-btn");
+      await ddLauncher.attachAndUnlock();
+
+      await pageCdp.waitFor('(() => { const dd = document.querySelector(".au1-autofill-dropdown"); return dd && !dd.querySelector(".au1-dd-unlock-btn") && dd.innerText.includes("tfa_rec_user"); })()');
+      await pageCdp.clickSelector(".au1-autofill-dropdown div[style*='cursor: pointer']");
+      await pageCdp.waitFor('document.getElementById("u").value === "tfa_rec_user" && document.getElementById("p").value === "ValidPass!302"');
+    });
+
     assert.deepEqual(browser.swCdp.exceptions, [], `SW uncaught exceptions: ${browser.swCdp.exceptions.join("; ")}`);
     assert.deepEqual(browser.swCdp.consoleErrors, [], `SW console errors: ${browser.swCdp.consoleErrors.join("; ")}`);
-    assertZeroLeaks(muProxy.captured, [user1faPass, "ValidPass!302", "SpaSecret!2026", "NeverSecret!2026"], "All scenarios");
+    assertZeroLeaks(muProxy.captured, [alicePass, user1faPass, "ValidPass!302", "SpaSecret!2026", "NeverSecret!2026"], "All scenarios");
   } finally {
     popupCdp?.close();
     pageCdp?.close();

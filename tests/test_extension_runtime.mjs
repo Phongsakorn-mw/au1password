@@ -582,6 +582,13 @@ function createAutofillHarness({ origin = "http://localhost:8765", href = "http:
 
   const bodyEl = {
     appendChild(el) {
+      el.isConnected = true;
+      el.remove = () => {
+        el.isConnected = false;
+        if (el.id && byId.get(el.id) === el) {
+          byId.delete(el.id);
+        }
+      };
       appendedToBody.push(el);
       if (el.id) byId.set(el.id, el);
       indexBannerButtons(el);
@@ -683,7 +690,7 @@ function createAutofillHarness({ origin = "http://localhost:8765", href = "http:
   };
 
   const code = fs.readFileSync(path.join(repoRoot, "extension/scripts/autofill.js"), "utf8");
-  const wrapped = code.replace(/\}\)\(\);\s*$/, "  window.__testExports = { showSmartSaveBanner, toggleDropdown, showInlineToast, AU1_AF_I18N };\n})();");
+  const wrapped = code.replace(/\}\)\(\);\s*$/, "  window.__testExports = { showSmartSaveBanner, checkAndShowPendingSave, toggleDropdown, showInlineToast, AU1_AF_I18N };\n})();");
   vm.runInNewContext(wrapped, sandbox, { filename: "extension/scripts/autofill.js" });
 
   return {
@@ -3126,6 +3133,57 @@ async function main() {
     assert.ok(bg.sessionStore.pendingLoginSaves?.["56"]);
     await bg.sendMessage({ action: "lock" }, extSenderPopup);
     assert.equal(bg.sessionStore.pendingLoginSaves, undefined, "lock/clearSessionSecrets must wipe pendingLoginSaves");
+
+    // 7. HIGH-2 regression: requires_2fa: true must preserve pendingLoginSaves, pendingUnlockTab & unlockPopupWindowId until verify2faAndDecrypt
+    delete bg.localStore.neverSaveOrigins;
+    const srv2fa = await createMockZkServer({ username: "alice2fa", password: "Master2faSecret!26", requires2fa: true });
+    bg.setFetch(srv2fa.handler);
+    await bg.sendMessage({ action: "setServerUrl", serverUrl: "https://au1password.onrender.com" }, extSenderPopup);
+    await bg.sendMessage({
+      action: "captureLoginCandidate",
+      creds: { host: "app.example", username: "tfa_site_user", password: "SitePassword2fa!9" }
+    }, tabSender);
+    assert.ok(bg.sessionStore.pendingLoginSaves?.["55"], "pendingLoginSaves must be staged before 2FA unlock");
+
+    sentTabMessages.length = 0;
+    bg.windowsCreateCalls.length = 0;
+    bg.windowsRemoveCalls.length = 0;
+    const open2faPopup = (await bg.sendMessage({ action: "openUnlockPopup", host: "app.example" }, {
+      id: bg.chromeMock.runtime.id,
+      url: "https://app.example/dashboard",
+      tab: { id: 55, windowId: 7, url: "https://app.example/dashboard" }
+    })).resp;
+    assert.equal(open2faPopup.success, true);
+    const popupWin2fa = bg.windowsCreateCalls[0].id;
+
+    const pre2faRes = (await bg.sendMessage({ action: "unlock", username: "alice2fa", password: "Master2faSecret!26" }, extSenderPopup)).resp;
+    assert.equal(pre2faRes.success, true);
+    assert.equal(pre2faRes.requires_2fa, true);
+    assert.equal(bg.sessionStore.vaultKeyB64, undefined, "Vault key must stay cleared while awaiting 2FA");
+    assert.ok(bg.sessionStore.pendingLoginSaves?.["55"], "requires_2fa must preserve pendingLoginSaves");
+    assert.equal(bg.sessionStore.pendingUnlockTab?.tabId, 55, "requires_2fa must preserve pendingUnlockTab");
+
+    const post2faRes = (await bg.sendMessage({
+      action: "verify2faAndDecrypt",
+      temp_token: pre2faRes.temp_token,
+      totp_code: "654321",
+      username: "alice2fa",
+      password: "Master2faSecret!26"
+    }, extSenderPopup)).resp;
+    assert.equal(post2faRes.success, true);
+    assert.equal(post2faRes.unlocked, true);
+    await new Promise(r => setTimeout(r, 10));
+    assert.ok(sentTabMessages.some(m => m.tabId === 55 && m.msg.action === "vaultUnlocked"), "2FA completion must emit vaultUnlocked to pending tab");
+    assert.ok(bg.windowsRemoveCalls.includes(popupWin2fa), "2FA completion must close auxiliary popup window");
+
+    const commitAfter2fa = (await bg.sendMessage({ action: "commitPendingLoginSave" }, {
+      id: bg.chromeMock.runtime.id,
+      url: "https://app.example/dashboard",
+      tab: { id: 55, windowId: 7, url: "https://app.example/dashboard" }
+    })).resp;
+    assert.equal(commitAfter2fa.success, true, "Pending login save must remain committable after 2FA unlock");
+    const itemsAfter2fa = (await bg.sendMessage({ action: "getItems" }, extSenderPopup)).resp.items;
+    assert.ok(itemsAfter2fa.some(it => it.username === "tfa_site_user" && it.password === "SitePassword2fa!9"));
   });
 
   await test("popup: locked server switcher, single-user exists=false guidance, hideUnlockNotices clear, unsupported_zk_server, legacy link, and tabId target", async () => {
@@ -3244,6 +3302,29 @@ async function main() {
     assert.equal(pop.getEl("rememberedAccountBox").style.display, "flex");
     pop.getEl("btnSwitchAccount").click();
     assert.equal(pop.getEl("usernameInputWrapper").style.display, "block");
+
+    // 3. LOW-1 regression: Register -> Quick Lock preserves #popupMigrateLegacyRow visibility
+    const popReg = createPopupHarness();
+    popReg.setSendMessageResponder((msg, cb) => {
+      if (msg.action === "getServerUrl") return cb({ success: true, serverUrl: "https://au1password.onrender.com" });
+      if (msg.action === "getAutoLockMins") return cb({ success: true, autoLockMins: 15 });
+      if (msg.action === "getStatus") return cb({ success: true, data: { unlocked: false, exists: true, user_count: 1, mode: "multi_user" }, serverUrl: "https://au1password.onrender.com" });
+      if (msg.action === "register") return cb({ success: true, unlocked: true, data: { username: "reg_alice", items: [] } });
+      if (msg.action === "getItems") return cb({ success: true, items: [] });
+      if (msg.action === "getSyncStatus") return cb({ success: true, data: {} });
+      if (msg.action === "getRecoveryState") return cb({ success: true, state: null, twofa_enabled: false });
+      if (msg.action === "lock") return cb({ success: true });
+      return cb({ success: false });
+    });
+    popReg.sandbox.loadVaultData();
+    popReg.getEl("btnToggleAuthMode").click();
+    assert.equal(popReg.getEl("popupMigrateLegacyRow").style.display, "none");
+    popReg.getEl("popupUsername").value = "reg_alice";
+    popReg.getEl("popupMasterPass").value = "RegisterStrongPass!2026";
+    popReg.getEl("popupConfirmPass").value = "RegisterStrongPass!2026";
+    popReg.sandbox.handlePopupUnlock({ preventDefault() {} });
+    popReg.getEl("btnQuickLock").click();
+    assert.equal(popReg.getEl("popupMigrateLegacyRow").style.display, "block", "Register -> Lock must restore #popupMigrateLegacyRow");
   });
 
   await test("autofill: interactive locked dropdown CTA (isTrusted), vaultUnlocked live refresh, container capture & metadata-only save banner", async () => {
@@ -3418,33 +3499,144 @@ async function main() {
       title: "App",
       locked: false
     });
-    dismissBtn.click({ isTrusted: true });
+    // LOW-2 regression: #btnDismissAu1Save must reject { isTrusted: undefined } and {}
+    const dismissBtn2 = af.byId.get("btnDismissAu1Save");
+    af.sentMessages.length = 0;
+    dismissBtn2.click({ isTrusted: undefined });
+    dismissBtn2.click({});
+    assert.equal(af.sentMessages.some(m => m.action === "dismissPendingLoginSave"), false, "Dismiss with non-boolean isTrusted must be ignored");
+    assert.equal(af.byId.get("au1-save-banner")?.isConnected, true);
+
+    dismissBtn2.click({ isTrusted: true });
     assert.ok(af.sentMessages.some(m => m.action === "dismissPendingLoginSave" && m.neverForSite === false));
 
-    // 6. checkPendingLoginSave suppresses on visible error and waits during 2FA OTP
+    // HIGH-1 regression: overlapping checkAndShowPendingSave during in-flight commitPendingLoginSave must NOT detach #au1-save-banner
+    const savedPage = {
+      url: "https://app.example/dashboard",
+      pathname: "/dashboard"
+    };
+    assert.ok(savedPage);
+    let pendingCommitCb = null;
+    let pendingGetSaveCb = null;
+    let getSaveCalls = 0;
     af.sentMessages.length = 0;
+    af.setSendMessageResponder((msg, cb) => {
+      if (msg.action === "getPendingLoginSave") {
+        getSaveCalls += 1;
+        pendingGetSaveCb = cb;
+        return;
+      }
+      if (msg.action === "commitPendingLoginSave") {
+        pendingCommitCb = cb;
+        return;
+      }
+      cb({ success: true });
+    });
+
+    // Overlapping checkAndShowPendingSave calls coalesce single-flight
+    af.exports.checkAndShowPendingSave("succeeded");
+    af.exports.checkAndShowPendingSave("succeeded");
+    assert.equal(getSaveCalls, 1, "Concurrent checkAndShowPendingSave must deduplicate single-flight");
+    pendingGetSaveCb({
+      success: true,
+      eligible: true,
+      actionType: "new",
+      host: "app.example",
+      username: "race_user@app.example",
+      title: "App",
+      locked: false
+    });
+    const activeBanner = af.byId.get("au1-save-banner");
+    assert.ok(activeBanner && activeBanner.isConnected);
+    const activeConfirmBtn = af.byId.get("btnConfirmAu1Save");
+
+    // Start in-flight commitPendingLoginSave -> button disabled
+    activeConfirmBtn.click({ isTrusted: true });
+    assert.equal(activeConfirmBtn.disabled, true, "Save button must be disabled while commitPendingLoginSave is in-flight");
+    assert.ok(pendingCommitCb);
+
+    // Trigger duplicate checkPendingLoginSave + showSmartSaveBanner while commit is in-flight
+    listener({ action: "checkPendingLoginSave" }, {}, () => {});
+    assert.equal(getSaveCalls, 1, "checkPendingLoginSave must not fire while commit is in-flight");
+    af.exports.showSmartSaveBanner({
+      eligible: true,
+      actionType: "new",
+      host: "app.example",
+      username: "race_user@app.example",
+      title: "App",
+      locked: false
+    });
+    assert.equal(af.byId.get("au1-save-banner"), activeBanner, "Active committing banner must NOT be detached or replaced");
+    assert.equal(activeBanner.isConnected, true);
+
+    // Finish commit -> writes confirmation to the same connected banner
+    pendingCommitCb({ success: true });
+    assert.ok(activeBanner.innerHTML.includes("Password Saved"), "Confirmation must render into the active connected banner");
+
+    // Stale in-flight getPendingLoginSave response cannot resurrect dismissed banner
+    pendingCommitCb = null;
+    activeBanner.remove();
+    af.exports.checkAndShowPendingSave("succeeded");
+    assert.equal(getSaveCalls, 2);
+    const staleCb = pendingGetSaveCb;
+    staleCb({
+      success: true,
+      eligible: true,
+      actionType: "new",
+      host: "app.example",
+      username: "ghost@app.example",
+      title: "App",
+      locked: false
+    });
+    const ghostBanner = af.byId.get("au1-save-banner");
+    assert.ok(ghostBanner);
+    // Re-test dismissal while second getPendingLoginSave is in-flight
+    af.exports.checkAndShowPendingSave("succeeded");
+    assert.equal(getSaveCalls, 3);
+    const secondStaleCb = pendingGetSaveCb;
+    af.byId.get("btnDismissAu1Save").click({ isTrusted: true });
+    assert.equal(af.byId.get("au1-save-banner") || null, null);
+    secondStaleCb({
+      success: true,
+      eligible: true,
+      actionType: "new",
+      host: "app.example",
+      username: "ghost@app.example",
+      title: "App",
+      locked: false
+    });
+    assert.equal(af.byId.get("au1-save-banner") || null, null, "Stale getPendingLoginSave callback after dismiss must NOT resurrect banner");
+
+    // 6. checkPendingLoginSave does not wipe a candidate captured on the same page, and suppresses on visible error / waits on 2FA OTP post-navigation
+    af.setSendMessageResponder((_msg, cb) => cb({ success: true }));
+    af.sentMessages.length = 0;
+    listener({ action: "checkPendingLoginSave" }, {}, () => {});
+    assert.equal(af.sentMessages.some(m => m.action === "getPendingLoginSave"), false, "Same-page checkPendingLoginSave after capture must not emit outcome=failed");
+
+    const afPostNav = createAutofillHarness({ origin: "https://app.example", href: "https://app.example/dashboard" });
+    const postNavListener = afPostNav.getOnMessageListener();
     const errBox = makeMockElement("div");
     errBox.innerText = "Invalid password";
     const visPass = makeMockElement("input");
     visPass.type = "password";
-    af.setQuerySelectorAll((sel) => {
+    afPostNav.setQuerySelectorAll((sel) => {
       if (sel.includes('type="password"') && !sel.includes(':not([type="password"])')) return [visPass];
       if (sel.includes('[role="alert"]')) return [errBox];
       return [];
     });
-    listener({ action: "checkPendingLoginSave" }, {}, () => {});
-    const failOutcomeMsg = af.sentMessages.find(m => m.action === "getPendingLoginSave");
+    postNavListener({ action: "checkPendingLoginSave" }, {}, () => {});
+    const failOutcomeMsg = afPostNav.sentMessages.find(m => m.action === "getPendingLoginSave");
     assert.equal(failOutcomeMsg?.outcome, "failed", "Visible password + visible error must report outcome=failed");
 
-    af.sentMessages.length = 0;
+    afPostNav.sentMessages.length = 0;
     const visOtp = makeMockElement("input");
     visOtp.autocomplete = "one-time-code";
-    af.setQuerySelectorAll((sel) => {
+    afPostNav.setQuerySelectorAll((sel) => {
       if (sel.includes("one-time-code")) return [visOtp];
       return [];
     });
-    listener({ action: "checkPendingLoginSave" }, {}, () => {});
-    const otpOutcomeMsg = af.sentMessages.find(m => m.action === "getPendingLoginSave");
+    postNavListener({ action: "checkPendingLoginSave" }, {}, () => {});
+    const otpOutcomeMsg = afPostNav.sentMessages.find(m => m.action === "getPendingLoginSave");
     assert.equal(otpOutcomeMsg?.outcome, "pending_2fa", "Missing password + visible OTP must report outcome=pending_2fa");
 
     // 7. openUnlockPopup calls chrome.action.openPopup first when available (without windows.create)

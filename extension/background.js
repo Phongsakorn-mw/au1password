@@ -38,7 +38,7 @@ const POPUP_ONLY_ACTIONS = new Set([
   "autofill"
 ]);
 
-const SESSION_SECRET_KEYS = [
+const VAULT_SESSION_SECRET_KEYS = [
   "vaultKeyB64",
   "encryptedEnvelope",
   "vaultEtag",
@@ -47,7 +47,11 @@ const SESSION_SECRET_KEYS = [
   "lastUsername",
   "vaultAccountId",
   "lockState",
-  "lastLockReason",
+  "lastLockReason"
+];
+
+const SESSION_SECRET_KEYS = [
+  ...VAULT_SESSION_SECRET_KEYS,
   "pendingLoginSaves",
   "pendingUnlockTab"
 ];
@@ -239,7 +243,7 @@ async function refreshAutoLock(minsOverride) {
   return deadline;
 }
 
-async function clearSessionSecrets(reason = "locked") {
+async function clearSessionSecrets(reason = "locked", { preservePendingFlows = false } = {}) {
   extensionSessionToken = null;
   inMemoryVault = null;
   inMemoryKey = null;
@@ -248,11 +252,13 @@ async function clearSessionSecrets(reason = "locked") {
   inMemoryAutoLockDeadline = null;
   inMemoryUsername = "";
   inMemoryAccountId = null;
-  unlockPopupWindowId = null;
+  if (!preservePendingFlows) {
+    unlockPopupWindowId = null;
+  }
   wipeInMemoryRecoveryContext();
 
   clearAutoLockAlarm();
-  await sessionRemove(SESSION_SECRET_KEYS);
+  await sessionRemove(preservePendingFlows ? VAULT_SESSION_SECRET_KEYS : SESSION_SECRET_KEYS);
 
   if (reason === "auto_locked" || reason === "key_rotated") {
     await sessionSet({
@@ -772,6 +778,8 @@ async function openUnlockPopupForTab(tabCtx) {
   if (typeof chrome.action?.openPopup === "function") {
     try {
       await chrome.action.openPopup({ windowId: tabCtx.windowId });
+      pendingUnlock.launchedVia = "action_popup";
+      await sessionSet({ pendingUnlockTab: pendingUnlock });
       return { success: true, launchedVia: "action_popup" };
     } catch (_) {
       // Fallback to single tracked popup window below
@@ -1339,7 +1347,7 @@ async function handleZkUnlock(serverUrl, request) {
   }
 
   if (loginData.requires_2fa) {
-    await clearSessionSecrets("locked");
+    await clearSessionSecrets("locked", { preservePendingFlows: true });
     return {
       success: true,
       requires_2fa: true,
@@ -2210,7 +2218,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       }
 
       const sendUnlockResult = async (result) => {
-        sendResponse(result);
+        let closeActionPopup = false;
+        if (result?.success && result?.unlocked) {
+          const pending = (await sessionGet(["pendingUnlockTab"]))?.pendingUnlockTab;
+          closeActionPopup = pending?.launchedVia === "action_popup";
+        }
+        sendResponse(closeActionPopup ? { ...result, closeActionPopup: true } : result);
         if (result?.success && result?.unlocked) {
           await notifyPendingUnlockTab();
         }

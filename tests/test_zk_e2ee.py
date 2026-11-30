@@ -238,6 +238,25 @@ def run_tests():
             st_stat1, stat1 = _http_json(f"{su_base}/api/vault/status", "GET")
             assert st_stat1 == 200 and stat1.get("exists") is True and stat1.get("mode") == "single_user" and stat1.get("zk_supported") is True
 
+            # Valid local-session with bracketed IPv6 loopback Host ([::1] and [::1]:port) succeeds; malformed bracket host rejects
+            for ipv6_host in ("[::1]", f"[::1]:{su_port}"):
+                st_v6, res_v6 = _http_json(
+                    f"{su_base}/api/auth/zk/local-session",
+                    "POST",
+                    {},
+                    {"Host": ipv6_host, **ext_origin},
+                )
+                assert st_v6 == 200 and res_v6.get("token") and res_v6.get("mode") == "single_user", (
+                    f"Expected 200 on Host {ipv6_host} local-session, got {st_v6} {res_v6}"
+                )
+            st_v6_bad, _ = _http_json(
+                f"{su_base}/api/auth/zk/local-session",
+                "POST",
+                {},
+                {"Host": "[::1]evil.com", **ext_origin},
+            )
+            assert st_v6_bad in (401, 403), f"Expected 401/403 on malformed bracket Host [::1]evil.com, got {st_v6_bad}"
+
             st_get, get_res = _http_json(f"{su_base}/api/vault/blob", "GET", None, ext_origin)
             assert st_get == 200 and get_res.get("etag") == etag1 and get_res.get("mode") == "single_user"
             dec_su, _, _ = decrypt_vault(get_res["envelope"], key=su_mat["k_vault"])

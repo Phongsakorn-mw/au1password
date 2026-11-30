@@ -1831,13 +1831,31 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
         self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 
+    def _normalize_host_header(self) -> str:
+        """Extract hostname from HTTP Host header, handling bracketed IPv6 literals cleanly."""
+        host = (self.headers.get("Host") or "").strip().lower()
+        if not host:
+            return ""
+        if host.startswith("["):
+            end_bracket = host.find("]")
+            if end_bracket == -1:
+                return host
+            inner = host[1:end_bracket]
+            rest = host[end_bracket + 1:]
+            if not rest or (rest.startswith(":") and rest[1:].isdigit()):
+                return inner
+            return host
+        if host.count(":") > 1:
+            return host
+        return host.split(":", 1)[0]
+
     def _validate_origin_and_host(self) -> tuple:
         """Check Origin and Host against strict whitelist to prevent DNS Rebinding and CSRF/SOP bypass."""
         origin = self.headers.get("Origin")
-        host_header = self.headers.get("Host", "").split(":")[0].lower()
+        host_header = self._normalize_host_header()
 
         # 1. Host Validation (Prevent DNS Rebinding attacks)
-        if host_header and host_header not in ("127.0.0.1", "localhost", "0.0.0.0"):
+        if host_header and host_header not in ("127.0.0.1", "localhost", "0.0.0.0", "::1"):
             cfg = load_config()
             allowed_hosts = set(cfg.get("server", {}).get("allowed_hosts", []))
             env_allowed_hosts = os.environ.get("ALLOWED_HOSTS", "")
@@ -1928,8 +1946,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         return ""
 
     def _is_loopback_host(self) -> bool:
-        host_hdr = self.headers.get("Host", "").split(":")[0].lower()
-        return host_hdr in ("127.0.0.1", "localhost", "::1")
+        return self._normalize_host_header() in ("127.0.0.1", "localhost", "::1")
 
     def _validate_session_token(self) -> bool:
         """Enforce cryptographic Bearer Session Token for sensitive vault operations."""

@@ -996,13 +996,62 @@
   let activeSpaMutationTimer = null;
   let activeSpaRouteListener = null;
   let activeSpaToken = 0;
+  let initialPendingSaveTimer = null;
+  let pendingSaveQueryInFlight = false;
+  let pendingSaveBannerSeq = 0;
+  let pendingSaveBannerState = {
+    active: false,
+    status: "idle",
+    candidateKey: "",
+    bannerEl: null
+  };
+
+  function buildPendingSaveCandidateKey(suggestion) {
+    if (!suggestion) return "";
+    return `${suggestion.host || ""}|${suggestion.username || ""}|${suggestion.actionType || ""}|${afLang}`;
+  }
+
+  function clearPendingSaveBannerState(bannerEl = null) {
+    if (!bannerEl || pendingSaveBannerState.bannerEl === bannerEl) {
+      pendingSaveBannerState = { active: false, status: "idle", candidateKey: "", bannerEl: null };
+    }
+  }
 
   function showSmartSaveBanner(suggestion) {
     const existing = document.getElementById("au1-save-banner");
+    const candidateKey = buildPendingSaveCandidateKey(suggestion);
+    const isSameActiveBanner = Boolean(
+      existing &&
+      pendingSaveBannerState.active &&
+      pendingSaveBannerState.bannerEl === existing &&
+      pendingSaveBannerState.candidateKey === candidateKey
+    );
+
+    if (existing && pendingSaveBannerState.active && pendingSaveBannerState.bannerEl === existing) {
+      const st = pendingSaveBannerState.status;
+      if (st === "committing" || st === "dismissing") {
+        return;
+      }
+      if (isSameActiveBanner) {
+        if (st === "saved") return;
+        const existingLockedRow = document.getElementById("au1SaveLockedRow");
+        if (existingLockedRow) {
+          existingLockedRow.style.display = suggestion.locked ? "flex" : "none";
+        }
+        return;
+      }
+    }
+
     if (existing) existing.remove();
 
     const banner = document.createElement("div");
     banner.id = "au1-save-banner";
+    pendingSaveBannerState = {
+      active: true,
+      status: "showing",
+      candidateKey,
+      bannerEl: banner
+    };
     Object.assign(banner.style, {
       position: "fixed",
       top: "16px",
@@ -1064,21 +1113,44 @@
 
     const lockedRowEl = document.getElementById("au1SaveLockedRow");
     const unlockBtnEl = document.getElementById("btnUnlockAu1Save");
+    const dismissBtnEl = document.getElementById("btnDismissAu1Save");
+    const ignoreBtnEl = document.getElementById("btnIgnoreAu1Save");
+    const confirmBtnEl = document.getElementById("btnConfirmAu1Save");
 
-    document.getElementById("btnDismissAu1Save")?.addEventListener("click", (e) => {
-      if (e && e.isTrusted === false) return;
+    const setBannerBusy = (isBusy) => {
+      [dismissBtnEl, ignoreBtnEl, confirmBtnEl].forEach((b) => {
+        if (!b) return;
+        b.disabled = Boolean(isBusy);
+        if (b.style) b.style.opacity = isBusy ? "0.6" : "1";
+      });
+    };
+
+    const closeBanner = () => {
+      pendingSaveBannerSeq += 1;
+      banner.remove();
+      clearPendingSaveBannerState(banner);
+    };
+
+    dismissBtnEl?.addEventListener("click", (e) => {
+      if (!e || !e.isTrusted) return;
+      if (pendingSaveBannerState.status !== "showing") return;
+      pendingSaveBannerState.status = "dismissing";
+      setBannerBusy(true);
       if (!isLegacyDirectSave && window.chrome?.runtime?.id) {
         chrome.runtime.sendMessage({ action: "dismissPendingLoginSave", neverForSite: false }, () => {});
       }
-      banner.remove();
+      closeBanner();
     });
 
-    document.getElementById("btnIgnoreAu1Save")?.addEventListener("click", (e) => {
+    ignoreBtnEl?.addEventListener("click", (e) => {
       if (!e || !e.isTrusted) return;
+      if (pendingSaveBannerState.status !== "showing") return;
+      pendingSaveBannerState.status = "dismissing";
+      setBannerBusy(true);
       if (!isLegacyDirectSave && window.chrome?.runtime?.id) {
         chrome.runtime.sendMessage({ action: "dismissPendingLoginSave", neverForSite: true }, () => {});
       }
-      banner.remove();
+      closeBanner();
     });
 
     unlockBtnEl?.addEventListener("click", (e) => {
@@ -1089,6 +1161,7 @@
     });
 
     const showSavedBannerConfirmation = () => {
+      pendingSaveBannerState.status = "saved";
       const savedText = afT("pw_saved");
       banner.innerHTML = `
         <div style="display: flex; align-items: center; gap: 8px; color: #3b82f6; font-weight: 700; font-size: 12.5px; padding: 4px 0;">
@@ -1097,28 +1170,37 @@
         </div>
       `;
       showInlineToast(savedText);
-      setTimeout(() => banner.remove(), 2200);
+      setTimeout(closeBanner, 2200);
     };
 
-    document.getElementById("btnConfirmAu1Save")?.addEventListener("click", (e) => {
+    confirmBtnEl?.addEventListener("click", (e) => {
       if (!e || !e.isTrusted) return;
+      if (pendingSaveBannerState.status !== "showing") return;
+      pendingSaveBannerState.status = "committing";
+      setBannerBusy(true);
       if (!isLegacyDirectSave) {
         chrome.runtime.sendMessage({ action: "commitPendingLoginSave" }, (resp) => {
           if (chrome.runtime.lastError) {
+            pendingSaveBannerState.status = "showing";
+            setBannerBusy(false);
             showInlineToast(afT("save_failed_prefix", { err: chrome.runtime.lastError.message }), true);
             return;
           }
           if (resp && resp.locked) {
+            pendingSaveBannerState.status = "showing";
+            setBannerBusy(false);
             if (lockedRowEl) lockedRowEl.style.display = "flex";
             showInlineToast(afT("save_locked_hint"), true);
             return;
           }
           if (resp && resp.expired) {
             showInlineToast(afT("save_expired"), true);
-            banner.remove();
+            closeBanner();
             return;
           }
           if (!resp || !resp.success) {
+            pendingSaveBannerState.status = "showing";
+            setBannerBusy(false);
             showInlineToast(afT("save_failed_prefix", { err: resp?.error || afT("save_failed_default") }), true);
             return;
           }
@@ -1144,6 +1226,8 @@
 
       chrome.runtime.sendMessage({ action: "saveItem", item: itemToSave }, (resp) => {
         if (chrome.runtime.lastError || !resp || !resp.success) {
+          pendingSaveBannerState.status = "showing";
+          setBannerBusy(false);
           const errMsg = chrome.runtime.lastError?.message || resp?.error || afT("save_failed_default");
           showInlineToast(afT("save_failed_prefix", { err: errMsg }), true);
           return;
@@ -1288,9 +1372,25 @@
 
   function checkAndShowPendingSave(explicitOutcome = null) {
     if (!window.chrome?.runtime?.id) return;
+    if (!explicitOutcome && lastCaptureAt > 0) return;
+    if (pendingSaveQueryInFlight) return;
+    const existing = document.getElementById("au1-save-banner");
+    if (
+      existing &&
+      pendingSaveBannerState.active &&
+      pendingSaveBannerState.bannerEl === existing &&
+      (pendingSaveBannerState.status === "committing" ||
+        pendingSaveBannerState.status === "dismissing" ||
+        pendingSaveBannerState.status === "saved")
+    ) {
+      return;
+    }
     const outcome = explicitOutcome || evaluateLoginOutcome({ isPostNavigation: true });
+    pendingSaveQueryInFlight = true;
+    const querySeq = pendingSaveBannerSeq;
     chrome.runtime.sendMessage({ action: "getPendingLoginSave", outcome }, (res) => {
-      if (chrome.runtime.lastError) return;
+      pendingSaveQueryInFlight = false;
+      if (chrome.runtime.lastError || querySeq !== pendingSaveBannerSeq) return;
       if (res && res.success && res.eligible) {
         showSmartSaveBanner(res);
       }
@@ -1360,6 +1460,10 @@
     if (sig === lastCaptureSignature && now - lastCaptureAt < 400) return;
     lastCaptureSignature = sig;
     lastCaptureAt = now;
+    if (initialPendingSaveTimer) {
+      clearTimeout(initialPendingSaveTimer);
+      initialPendingSaveTimer = null;
+    }
 
     const sourceUrl = window.location.href;
     const hadErrAtSubmit = hasVisibleAuthError();
@@ -1390,8 +1494,9 @@
     captureCandidateCreds(creds, passInput);
   }
 
-  // Track active credential form edits for best-effort pagehide fallback
+  // Track active user credential form edits for best-effort pagehide fallback (ignore synthetic autofill events)
   document.addEventListener("input", (e) => {
+    if (!e || !e.isTrusted) return;
     const t = e.target;
     if (markPasswordInput(t)) {
       const container = findCredentialContainer(t);
@@ -1442,10 +1547,16 @@
   });
 
   if (document.readyState === "complete") {
-    setTimeout(() => checkAndShowPendingSave(), 150);
+    initialPendingSaveTimer = setTimeout(() => {
+      initialPendingSaveTimer = null;
+      checkAndShowPendingSave();
+    }, 150);
   } else {
     window.addEventListener("load", () => {
-      setTimeout(() => checkAndShowPendingSave(), 150);
+      initialPendingSaveTimer = setTimeout(() => {
+        initialPendingSaveTimer = null;
+        checkAndShowPendingSave();
+      }, 150);
     });
   }
 

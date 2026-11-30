@@ -1859,6 +1859,25 @@ function hideUnlockNotices() {
   if (bannerEl) bannerEl.style.display = "none";
 }
 
+function resetUnlockFormChrome() {
+  const heading = document.getElementById("unlockHeading");
+  const confirmWrap = document.getElementById("confirmPassWrapper");
+  const policyBox = document.getElementById("popupSignupPolicyBox");
+  const regRecBox = document.getElementById("popupRegRecoveryBox");
+  const forgotRow = document.getElementById("popupForgotRow");
+  const migrateRow = document.getElementById("popupMigrateLegacyRow");
+  const btnUnlock = document.getElementById("btnPopupUnlock");
+  const btnToggle = document.getElementById("btnToggleAuthMode");
+  if (heading) heading.innerHTML = `${escapeHtml(extT("unlock_title"))} <span style="color:#3B82F6;">Au1</span>Password`;
+  if (confirmWrap) confirmWrap.style.display = "none";
+  if (policyBox) policyBox.style.display = "none";
+  if (regRecBox) regRecBox.style.display = "none";
+  if (forgotRow) forgotRow.style.display = "block";
+  if (migrateRow) migrateRow.style.display = "block";
+  if (btnUnlock) btnUnlock.textContent = extT("unlock_btn");
+  if (btnToggle) btnToggle.textContent = extT("create_btn");
+}
+
 function setAuthMode(mode) {
   authMode = mode === "register" ? "register" : "unlock";
   clearSensitiveAuthInputs();
@@ -1896,14 +1915,7 @@ function setAuthMode(mode) {
     return;
   }
 
-  if (heading) heading.innerHTML = `${escapeHtml(extT("unlock_title"))} <span style="color:#3B82F6;">Au1</span>Password`;
-  if (confirmWrap) confirmWrap.style.display = "none";
-  if (policyBox) policyBox.style.display = "none";
-  if (regRecBox) regRecBox.style.display = "none";
-  if (forgotRow) forgotRow.style.display = "block";
-  if (migrateRow) migrateRow.style.display = "block";
-  if (btnUnlock) btnUnlock.textContent = extT("unlock_btn");
-  if (btnToggle) btnToggle.textContent = extT("create_btn");
+  resetUnlockFormChrome();
 
   if (isSingleUserServer) {
     if (acctBox) acctBox.style.display = "none";
@@ -2054,7 +2066,7 @@ function handleLockVault() {
   }
 }
 
-function completeAuthUnlockSuccess(username) {
+function completeAuthUnlockSuccess(username, { closeActionPopup = false } = {}) {
   clearSensitiveAuthInputs();
   hideUnlockNotices();
   if (username && !isSingleUserServer && username !== "Local Vault" && window.chrome?.storage?.local) {
@@ -2066,6 +2078,19 @@ function completeAuthUnlockSuccess(username) {
   window._isExplicitlyLocked = false;
   setExtensionLockedState(false);
   loadVaultData();
+  if (
+    closeActionPopup &&
+    typeof window.chrome?.tabs?.getCurrent === "function" &&
+    typeof window.close === "function"
+  ) {
+    chrome.tabs.getCurrent((tab) => {
+      if (!tab) {
+        setTimeout(() => {
+          try { window.close(); } catch (_) {}
+        }, 40);
+      }
+    });
+  }
 }
 
 // UNLOCK / REGISTER / 2FA HANDLER
@@ -2138,7 +2163,7 @@ function handlePopupUnlock(e) {
         btnUnlock.disabled = false;
         const runtimeErr = chrome.runtime.lastError;
         if (!runtimeErr && res && res.success) {
-          completeAuthUnlockSuccess(res.data?.username || pending2faUsername || username);
+          completeAuthUnlockSuccess(res.data?.username || pending2faUsername || username, { closeActionPopup: Boolean(res.closeActionPopup) });
           showToast(currentPopupLang === "th"
             ? `ยืนยันด้วยรหัสสำรองแล้ว (เหลือ ${res.remaining_count ?? "?"} รหัส)`
             : `Signed in with backup code (${res.remaining_count ?? "?"} remaining)`);
@@ -2179,7 +2204,7 @@ function handlePopupUnlock(e) {
       btnUnlock.disabled = false;
       const runtimeErr = chrome.runtime.lastError;
       if (!runtimeErr && res && res.success) {
-        completeAuthUnlockSuccess(res.data?.username || pending2faUsername || username);
+        completeAuthUnlockSuccess(res.data?.username || pending2faUsername || username, { closeActionPopup: Boolean(res.closeActionPopup) });
       } else {
         const msg = runtimeErr?.message || res?.error || extT("err_invalid_totp");
         if (/expired|password/i.test(msg)) {
@@ -2269,20 +2294,8 @@ function handlePopupUnlock(e) {
         if (!runtimeErr && res && res.success) {
           resetPopupRegRecoveryUi();
           authMode = "unlock";
-          const confirmWrap = document.getElementById("confirmPassWrapper");
-          const policyBox = document.getElementById("popupSignupPolicyBox");
-          const regRecBox = document.getElementById("popupRegRecoveryBox");
-          const forgotRow = document.getElementById("popupForgotRow");
-          const btnToggle = document.getElementById("btnToggleAuthMode");
-          const heading = document.getElementById("unlockHeading");
-          if (confirmWrap) confirmWrap.style.display = "none";
-          if (policyBox) policyBox.style.display = "none";
-          if (regRecBox) regRecBox.style.display = "none";
-          if (forgotRow) forgotRow.style.display = "block";
-          if (btnToggle) btnToggle.textContent = extT("create_btn");
-          if (heading) heading.innerHTML = `${escapeHtml(extT("unlock_title"))} <span style="color:#3B82F6;">Au1</span>Password`;
-          btnUnlock.textContent = extT("unlock_btn");
-          completeAuthUnlockSuccess(res.data?.username || username);
+          resetUnlockFormChrome();
+          completeAuthUnlockSuccess(res.data?.username || username, { closeActionPopup: Boolean(res.closeActionPopup) });
         } else {
           showUnlockError(runtimeErr?.message || res?.error || extT("err_create_failed"));
         }
@@ -2357,7 +2370,7 @@ function handlePopupUnlock(e) {
       }
 
       if (!runtimeErr && res && res.success) {
-        completeAuthUnlockSuccess(res.data?.username || username);
+        completeAuthUnlockSuccess(res.data?.username || username, { closeActionPopup: Boolean(res.closeActionPopup) });
       } else {
         const rawErr = runtimeErr?.message || res?.error || extT("err_bad_creds");
         const isMultiUserCredErr = !runtimeErr && !isSingleUserServer && !/too many failed|unavailable|timed out|required/i.test(rawErr);
