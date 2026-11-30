@@ -3750,7 +3750,7 @@
           const cleanName = acc.name.includes(":") ? acc.name.split(":")[1].trim() : acc.name;
           const issuer = acc.issuer || (acc.name.includes(":") ? acc.name.split(":")[0].trim() : "");
           return {
-            id: "totp_" + Math.random().toString(36).substring(2, 11),
+            id: generateSecureId("totp"),
             type: "authenticator",
             title: issuer ? `${issuer} (${cleanName})` : cleanName,
             username: cleanName,
@@ -3773,7 +3773,7 @@
       try {
         const accounts = parseStandardOtpAuthUri(rawText.trim());
         const items = accounts.map(acc => ({
-          id: "totp_" + Math.random().toString(36).substring(2, 11),
+          id: generateSecureId("totp"),
           type: "authenticator",
           title: acc.issuer ? `${acc.issuer} (${acc.name})` : acc.name,
           username: acc.name,
@@ -3802,7 +3802,7 @@
             uri = login.uris[0].uri || "";
           }
           parsedItems.push({
-            id: "bw_" + (it.id || Math.random().toString(36).substring(2, 9)),
+            id: it.id ? ("bw_" + it.id) : generateSecureId("bw"),
             type: it.type === 1 ? "login" : it.type === 2 ? "note" : it.type === 3 ? "card" : "login",
             title: it.name || uri || "Untitled",
             username: login.username || "",
@@ -3864,7 +3864,7 @@
       if (!password && !username && !url) continue;
 
       parsedItems.push({
-        id: "imp_" + Math.random().toString(36).substring(2, 9),
+        id: generateSecureId("imp"),
         type: "login",
         title: title,
         username: username,
@@ -3944,7 +3944,49 @@
   }
 
   function escapeHtml(str) {
-    return String(str || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function safeHttpUrl(rawUrl) {
+    const trimmed = String(rawUrl || "").trim();
+    if (!trimmed) return null;
+    let candidate = trimmed;
+    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(candidate)) {
+      candidate = "https://" + candidate;
+    }
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return parsed.href;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function cryptoRandInt(maxExclusive) {
+    if (!Number.isInteger(maxExclusive) || maxExclusive <= 0 || maxExclusive > 0xffffffff) {
+      throw new RangeError("Invalid maxExclusive for cryptoRandInt");
+    }
+    const limit = Math.floor(0x100000000 / maxExclusive) * maxExclusive;
+    const buf = new Uint32Array(1);
+    let val = 0;
+    do {
+      crypto.getRandomValues(buf);
+      val = buf[0];
+    } while (val >= limit);
+    return val % maxExclusive;
+  }
+
+  function generateSecureId(prefix = "id") {
+    const bytes = new Uint8Array(6);
+    crypto.getRandomValues(bytes);
+    const hex = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+    return `${prefix}_${Date.now()}_${hex}`;
   }
 
   // Themes
@@ -4438,7 +4480,7 @@
 
     let pass = "";
     for (let i = 0; i < length; i++) {
-      pass += charPool.charAt(Math.floor(Math.random() * charPool.length));
+      pass += charPool.charAt(cryptoRandInt(charPool.length));
     }
     return pass;
   }
@@ -4638,7 +4680,7 @@
                   <span style="font-size:11px; color:var(--text-muted);">(${escapeHtml(it.username || it.user || "no username")})</span>
                   ${it.folder ? `<span class="badge-chip folder">${escapeHtml(it.folder)}</span>` : ""}
                 </div>
-                <button class="btn-primary btn-action-sm" style="white-space:nowrap;" onclick="closeModal('healthModal'); selectItem('${it.id}'); editItem('${it.id}');" title="Fix This Item" aria-label="Fix This Item">
+                <button class="btn-primary btn-action-sm" style="white-space:nowrap;" data-audit-action="fix-item" data-item-id="${escapeHtml(it.id)}" title="Fix This Item" aria-label="Fix This Item">
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
                   <span class="action-text">Fix (แก้ทีละอัน)</span>
                 </button>
@@ -4684,7 +4726,7 @@
                   ${it.folder ? `<span class="badge-chip folder">${escapeHtml(it.folder)}</span>` : ""}
                   ${audit.reusedPassItemIds.has(it.id) ? `<span class="badge-chip warning"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="margin-right:2px;"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>Reused Pass</span>` : `<span class="badge-chip" style="background:rgba(16,185,129,0.15); color:var(--accent);"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="margin-right:2px;"><polyline points="20 6 9 17 4 12"/></svg>Unique Pass</span>`}
                 </div>
-                <button class="btn-secondary btn-action-sm" style="white-space:nowrap;" onclick="closeModal('healthModal'); selectItem('${it.id}'); editItem('${it.id}');" title="Review / Edit" aria-label="Review / Edit">
+                <button class="btn-secondary btn-action-sm" style="white-space:nowrap;" data-audit-action="fix-item" data-item-id="${escapeHtml(it.id)}" title="Review / Edit" aria-label="Review / Edit">
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
                   <span class="action-text">Review / Edit</span>
                 </button>
@@ -4717,7 +4759,7 @@
             <strong style="color:var(--rose);">Weak Password (< 10 chars)</strong>: ${escapeHtml(it.title)}
             <div style="font-size:11px; color:var(--text-muted);">${escapeHtml(it.username || "")} &bull; Current Length: ${(it.password || "").length}</div>
           </div>
-          <button class="btn-secondary btn-action-sm" onclick="closeModal('healthModal'); selectItem('${it.id}'); editItem('${it.id}');" title="Fix Weak Password" aria-label="Fix Weak Password">
+          <button class="btn-secondary btn-action-sm" data-audit-action="fix-item" data-item-id="${escapeHtml(it.id)}" title="Fix Weak Password" aria-label="Fix Weak Password">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
             <span class="action-text">Fix Now</span>
           </button>
@@ -4756,10 +4798,10 @@
         <div class="folder-actions-wrap">
           <span class="nav-badge folder-badge">${count}</span>
           <div class="folder-hover-actions">
-            <button class="btn-folder-action" onclick="event.stopPropagation(); renameFolder('${escapeHtml(f)}')" title="Rename Folder">
+            <button class="btn-folder-action" data-folder-action="rename" data-folder-name="${escapeHtml(f)}" title="Rename Folder">
               <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
             </button>
-            <button class="btn-folder-action delete" onclick="event.stopPropagation(); deleteFolder('${escapeHtml(f)}')" title="Delete Folder">
+            <button class="btn-folder-action delete" data-folder-action="delete" data-folder-name="${escapeHtml(f)}" title="Delete Folder">
               <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
             </button>
           </div>
@@ -4772,7 +4814,10 @@
     if (sel) {
       sel.innerHTML = `<option value="">(No Folder)</option>`;
       folderSet.forEach(f => {
-        sel.innerHTML += `<option value="${escapeHtml(f)}">${escapeHtml(f)}</option>`;
+        const opt = document.createElement("option");
+        opt.value = f;
+        opt.textContent = f;
+        sel.appendChild(opt);
       });
     }
   }
@@ -4897,11 +4942,11 @@
             <span style="font-size:11px; color:var(--text-muted); background:rgba(255,255,255,0.06); padding:1px 6px; border-radius:10px;">${count} items</span>
           </div>
           <div style="display:flex; gap:6px;">
-            <button class="btn-action-sm" onclick="renameFolder('${escapeHtml(f)}')" title="Rename Folder" aria-label="Rename Folder">
+            <button class="btn-action-sm" data-folder-action="rename" data-folder-name="${escapeHtml(f)}" title="Rename Folder" aria-label="Rename Folder">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
               <span class="action-text">Rename</span>
             </button>
-            <button class="btn-action-sm" onclick="deleteFolder('${escapeHtml(f)}')" style="color:var(--rose); border-color:rgba(244,63,94,0.3);" title="Delete Folder" aria-label="Delete Folder">
+            <button class="btn-action-sm" data-folder-action="delete" data-folder-name="${escapeHtml(f)}" style="color:var(--rose); border-color:rgba(244,63,94,0.3);" title="Delete Folder" aria-label="Delete Folder">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
               <span class="action-text">Delete</span>
             </button>
@@ -5030,7 +5075,7 @@
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="1.8"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
           <span><strong>Reused Passwords</strong>: ${list.length} accounts share passwords</span>
         </div>
-        <button class="btn-secondary" style="font-size:10.5px; padding:2px 6px;" onclick="openHealthAuditModal()">Inspect Groups</button>
+        <button class="btn-secondary" style="font-size:10.5px; padding:2px 6px;" data-vault-action="open-health-reused">Inspect Groups</button>
       `;
       container.appendChild(banner);
     } else if (activeCategory === "duplicate_usernames") {
@@ -5041,7 +5086,7 @@
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#60a5fa" stroke-width="1.8"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
           <span><strong>Duplicate Usernames</strong>: ${list.length} accounts share usernames</span>
         </div>
-        <button class="btn-secondary" style="font-size:10.5px; padding:2px 6px;" onclick="openHealthAuditModal(); switchAuditTab('users');">Inspect Groups</button>
+        <button class="btn-secondary" style="font-size:10.5px; padding:2px 6px;" data-vault-action="open-health-users">Inspect Groups</button>
       `;
       container.appendChild(banner);
     }
@@ -5084,8 +5129,8 @@
       let chkHtml = "";
       if (batchSelectMode) {
         chkHtml = `
-          <div class="item-batch-chk-wrap" onclick="toggleSelectItem('${item.id}', event)">
-            <input type="checkbox" class="item-batch-chk" data-item-id="${item.id}" ${isSelected ? "checked" : ""}>
+          <div class="item-batch-chk-wrap" data-item-id="${escapeHtml(item.id)}">
+            <input type="checkbox" class="item-batch-chk" data-item-id="${escapeHtml(item.id)}" ${isSelected ? "checked" : ""}>
           </div>
         `;
       }
@@ -5120,8 +5165,48 @@
     document.getElementById("itemDetailPane").classList.remove("mobile-open");
   }
 
+  let detailCopyEntries = [];
+
+  function registerDetailCopy(value, label) {
+    const idx = detailCopyEntries.length;
+    detailCopyEntries.push({
+      value: value == null ? "" : String(value),
+      label: label == null ? "Value" : String(label)
+    });
+    return idx;
+  }
+
+  function renderDetailUrlRow(labelText, rawUrl, copyLabel) {
+    const safeUrl = safeHttpUrl(rawUrl);
+    const copyIdx = registerDetailCopy(rawUrl || "", copyLabel);
+    const displayHtml = safeUrl
+      ? `<a class="field-text" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--primary);text-decoration:none;">${escapeHtml(rawUrl)}</a>`
+      : `<span class="field-text" data-unsafe-url="true" style="color:var(--text-muted);">${escapeHtml(rawUrl)}</span>`;
+    const openBtnHtml = safeUrl
+      ? `
+                <a class="btn-action-sm" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" title="Open Link in New Tab" aria-label="Open Link">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+                  <span class="action-text">Open</span>
+                </a>`
+      : "";
+    return `
+          <div class="field-row">
+            <span class="field-label">${escapeHtml(labelText)}</span>
+            <div class="field-value">
+              ${displayHtml}
+              <div class="field-actions">${openBtnHtml}
+                <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${copyIdx}" title="Copy ${escapeHtml(copyLabel)}" aria-label="Copy ${escapeHtml(copyLabel)}">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  <span class="action-text">Copy</span>
+                </button>
+              </div>
+            </div>
+          </div>`;
+  }
+
   async function renderItemDetail(id) {
     const pane = document.getElementById("itemDetailPane");
+    detailCopyEntries = [];
     const item = vaultItems.find(i => i.id === id);
     if (!item) {
       pane.innerHTML = `<div style="margin:auto;text-align:center;color:var(--text-dim);font-size:13px;">Item not found</div>`;
@@ -5129,6 +5214,7 @@
     }
 
     const typeSvg = getItemTypeSvg(item.type, 20);
+    const safeItemId = escapeHtml(item.id);
 
     let trashBannerHtml = "";
     if (item.trashed) {
@@ -5136,8 +5222,8 @@
         <div class="trash-banner">
           <div><strong>Item in Trash:</strong> Soft-deleted on ${new Date(item.trashed_at || Date.now()).toLocaleDateString()}.</div>
           <div style="display:flex; gap:6px;">
-            <button class="btn-primary" style="font-size:11px;" onclick="restoreItem('${item.id}')">Restore</button>
-            <button class="btn-secondary" style="font-size:11px; color:var(--rose);" onclick="permanentlyDeleteItem('${item.id}')">Delete Permanently</button>
+            <button class="btn-primary" style="font-size:11px;" data-detail-action="restore" data-item-id="${safeItemId}">Restore</button>
+            <button class="btn-secondary" style="font-size:11px; color:var(--rose);" data-detail-action="delete-permanent" data-item-id="${safeItemId}">Delete Permanently</button>
           </div>
         </div>
       `;
@@ -5148,18 +5234,19 @@
       const td = await computeTotp(item.totp);
       const code = td ? `${td.otp.slice(0,3)} ${td.otp.slice(3)}` : "--- ---";
       const secs = td ? td.secondsLeft : 0;
+      const otpCopyIdx = registerDetailCopy(td ? td.otp : "", "OTP Code");
       totpHtml = `
         <div class="totp-display-card">
           <div>
             <div style="font-size: 11px; font-weight: 700; color: var(--amber); text-transform: uppercase;">One-Time Password (2FA)</div>
-            <div class="totp-code-large" id="detailTotpCode">${code}</div>
+            <div class="totp-code-large" id="detailTotpCode">${escapeHtml(code)}</div>
           </div>
           <div style="display: flex; align-items: center; gap: 8px;">
             <div class="totp-countdown-pill" id="detailTotpSecs">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
               <span>${secs}s</span>
             </div>
-            <button class="btn-primary btn-action-sm" onclick="copyText('${td ? td.otp : ""}', 'OTP Code')" title="Copy OTP Code" aria-label="Copy OTP">
+            <button class="btn-primary btn-action-sm" data-detail-action="copy" data-copy-idx="${otpCopyIdx}" title="Copy OTP Code" aria-label="Copy OTP">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
               <span class="action-text">Copy OTP</span>
             </button>
@@ -5170,13 +5257,15 @@
 
     let contentHtml = "";
     if (item.type === "passkey") {
+      const rpCopyIdx = registerDetailCopy(item.rpId || "", "RP ID");
+      const uhCopyIdx = registerDetailCopy(item.userHandle || "", "User Handle");
       contentHtml = `
         <div class="fields-section">
           <div class="field-row">
             <span class="field-label">RP ID</span>
             <div class="field-value">
               <span class="field-text">${escapeHtml(item.rpId || "")}</span>
-              <button class="btn-action-sm" onclick="copyText('${escapeHtml(item.rpId || "")}', 'RP ID')" title="Copy RP ID" aria-label="Copy RP ID">
+              <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${rpCopyIdx}" title="Copy RP ID" aria-label="Copy RP ID">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                 <span class="action-text">Copy</span>
               </button>
@@ -5186,7 +5275,7 @@
             <span class="field-label">User Handle</span>
             <div class="field-value">
               <span class="field-text">${escapeHtml(item.userHandle || "")}</span>
-              <button class="btn-action-sm" onclick="copyText('${escapeHtml(item.userHandle || "")}', 'User Handle')" title="Copy User Handle" aria-label="Copy User Handle">
+              <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${uhCopyIdx}" title="Copy User Handle" aria-label="Copy User Handle">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                 <span class="action-text">Copy</span>
               </button>
@@ -5195,13 +5284,15 @@
         </div>
       `;
     } else if (item.type === "card") {
+      const chCopyIdx = registerDetailCopy(item.cardholder || "", "Cardholder");
+      const cnCopyIdx = registerDetailCopy(item.cardNumber || "", "Card Number");
       contentHtml = `
         <div class="fields-section">
           <div class="field-row">
             <span class="field-label">Cardholder</span>
             <div class="field-value">
               <span class="field-text">${escapeHtml(item.cardholder || "")}</span>
-              <button class="btn-action-sm" onclick="copyText('${escapeHtml(item.cardholder || "")}', 'Cardholder')" title="Copy Cardholder" aria-label="Copy Cardholder">
+              <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${chCopyIdx}" title="Copy Cardholder" aria-label="Copy Cardholder">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                 <span class="action-text">Copy</span>
               </button>
@@ -5211,7 +5302,7 @@
             <span class="field-label">Card Number</span>
             <div class="field-value">
               <span class="field-text" style="font-family:monospace;">${escapeHtml(item.cardNumber || "")}</span>
-              <button class="btn-action-sm" onclick="copyText('${escapeHtml(item.cardNumber || "")}', 'Card Number')" title="Copy Card Number" aria-label="Copy Card Number">
+              <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${cnCopyIdx}" title="Copy Card Number" aria-label="Copy Card Number">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                 <span class="action-text">Copy</span>
               </button>
@@ -5242,7 +5333,7 @@
             </div>
             <div class="audit-related-list" style="max-height: 120px; overflow-y: auto;">
               ${previewOthers.map(m => `
-                <button class="btn-related-item" onclick="selectItem('${m.id}')" title="คลิกเพื่อไปดูบัญชีนี้">
+                <button class="btn-related-item" data-detail-action="select-item" data-item-id="${escapeHtml(m.id)}" title="คลิกเพื่อไปดูบัญชีนี้">
                   <span>${escapeHtml(m.title)}</span> ↗
                 </button>
               `).join("")}
@@ -5268,7 +5359,7 @@
             </div>
             <div class="audit-related-list" style="max-height: 120px; overflow-y: auto;">
               ${previewOthers.map(m => `
-                <button class="btn-related-item" onclick="selectItem('${m.id}')" title="คลิกเพื่อไปดูและแก้ไขรายการนี้">
+                <button class="btn-related-item" data-detail-action="select-item" data-item-id="${escapeHtml(m.id)}" title="คลิกเพื่อไปดูและแก้ไขรายการนี้">
                   <span>${escapeHtml(m.title)}</span>
                   <span style="opacity:0.6; font-size:10px;">(${escapeHtml(m.username || 'no user')})</span> ↗
                 </button>
@@ -5276,7 +5367,7 @@
               ${remCount > 0 ? `<span class="badge-chip warning" style="cursor:default; align-self:center; font-size:10px; padding:3px 6px;">+ อีก ${remCount} บัญชี</span>` : ""}
             </div>
             <div style="margin-top:8px;">
-              <button class="btn-primary" style="font-size:11px; padding:5px 12px; display:inline-flex; align-items:center; gap:6px;" onclick="editItem('${item.id}')">
+              <button class="btn-primary" style="font-size:11px; padding:5px 12px; display:inline-flex; align-items:center; gap:6px;" data-detail-action="edit-item" data-item-id="${safeItemId}">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
                 <span>Change / Generate Unique Password</span>
               </button>
@@ -5285,13 +5376,15 @@
         `;
       }
 
+      const usernameCopyIdx = registerDetailCopy(item.username || item.user || "", "Username");
+      const passwordCopyIdx = registerDetailCopy(item.password || "", "Password");
       contentHtml = `
         <div class="fields-section">
           <div class="field-row">
             <span class="field-label">Username</span>
             <div class="field-value">
               <span class="field-text">${escapeHtml(item.username || item.user || "")}</span>
-              <button class="btn-action-sm" onclick="copyText('${escapeHtml(item.username || item.user || "")}', 'Username')" title="Copy Username" aria-label="Copy Username">
+              <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${usernameCopyIdx}" title="Copy Username" aria-label="Copy Username">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                 <span class="action-text">Copy</span>
               </button>
@@ -5303,11 +5396,11 @@
             <div class="field-value">
               <span class="field-text" id="passMaskedVal" style="font-family:monospace;">••••••••••••</span>
               <div class="field-actions">
-                <button class="btn-action-sm" onclick="togglePassVisibility('${escapeHtml(item.password || "")}')" title="Reveal / Hide Password" aria-label="Reveal Password">
+                <button class="btn-action-sm" data-detail-action="toggle-pass" data-item-id="${safeItemId}" title="Reveal / Hide Password" aria-label="Reveal Password">
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
                   <span class="action-text">Reveal</span>
                 </button>
-                <button class="btn-action-sm" onclick="copyText('${escapeHtml(item.password || "")}', 'Password')" title="Copy Password" aria-label="Copy Password">
+                <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${passwordCopyIdx}" title="Copy Password" aria-label="Copy Password">
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                   <span class="action-text">Copy</span>
                 </button>
@@ -5315,40 +5408,8 @@
             </div>
           </div>
           ${reusedPassAlertHtml}
-          ${item.url ? `
-          <div class="field-row">
-            <span class="field-label">Website URL</span>
-            <div class="field-value">
-              <a class="field-text" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer" style="color:var(--primary);text-decoration:none;">${escapeHtml(item.url)}</a>
-              <div class="field-actions">
-                <a class="btn-action-sm" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer" title="Open Link in New Tab" aria-label="Open Link">
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
-                  <span class="action-text">Open</span>
-                </a>
-                <button class="btn-action-sm" onclick="copyText('${escapeHtml(item.url)}', 'URL')" title="Copy URL" aria-label="Copy URL">
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                  <span class="action-text">Copy</span>
-                </button>
-              </div>
-            </div>
-          </div>` : ""}
-          ${Array.isArray(item.urls) && item.urls.length > 0 ? item.urls.map((u, uidx) => `
-          <div class="field-row">
-            <span class="field-label">Host #${uidx + 1}</span>
-            <div class="field-value">
-              <a class="field-text" href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer" style="color:var(--primary);text-decoration:none;">${escapeHtml(u)}</a>
-              <div class="field-actions">
-                <a class="btn-action-sm" href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer" title="Open Host Link" aria-label="Open Link">
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
-                  <span class="action-text">Open</span>
-                </a>
-                <button class="btn-action-sm" onclick="copyText('${escapeHtml(u)}', 'Host URL')" title="Copy Host URL" aria-label="Copy Host URL">
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                  <span class="action-text">Copy</span>
-                </button>
-              </div>
-            </div>
-          </div>`).join("") : ""}
+          ${item.url ? renderDetailUrlRow("Website URL", item.url, "URL") : ""}
+          ${Array.isArray(item.urls) && item.urls.length > 0 ? item.urls.map((u, uidx) => renderDetailUrlRow(`Host #${uidx + 1}`, u, "Host URL")).join("") : ""}
           ${item.folder ? `
           <div class="field-row">
             <span class="field-label">Folder</span>
@@ -5374,15 +5435,17 @@
           ${item.customFields.map((cf, idx) => {
             const isHidden = cf.type === "hidden";
             const fieldId = `detail_cf_val_${idx}`;
+            const cfLabel = cf.label || "Field";
             const rawVal = escapeHtml(cf.value || "");
+            const cfCopyIdx = registerDetailCopy(cf.value || "", cfLabel);
             return `
               <div class="field-row">
-                <span class="field-label">${escapeHtml(cf.label || "Field")}</span>
+                <span class="field-label">${escapeHtml(cfLabel)}</span>
                 <div class="field-value">
                   <span class="field-text" id="${fieldId}" style="${isHidden ? "font-family:monospace;" : ""}">${isHidden ? "••••••••••••" : rawVal}</span>
                   <div class="field-actions">
-                    ${isHidden ? `<button class="btn-action-sm" onclick="toggleCustomFieldVal('${fieldId}', '${rawVal}')" title="Reveal / Hide Field" aria-label="Reveal Field"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg><span class="action-text">Reveal</span></button>` : ""}
-                    <button class="btn-action-sm" onclick="copyText('${rawVal}', '${escapeHtml(cf.label || "Field")}')" title="Copy ${escapeHtml(cf.label || "Field")}" aria-label="Copy">
+                    ${isHidden ? `<button class="btn-action-sm" data-detail-action="toggle-cf" data-item-id="${safeItemId}" data-cf-target="${fieldId}" data-cf-idx="${idx}" title="Reveal / Hide Field" aria-label="Reveal Field"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg><span class="action-text">Reveal</span></button>` : ""}
+                    <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${cfCopyIdx}" title="Copy ${escapeHtml(cfLabel)}" aria-label="Copy">
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                       <span class="action-text">Copy</span>
                     </button>
@@ -5416,7 +5479,7 @@
                   <div class="attachment-name" title="${escapeHtml(att.name || "attachment")}">${escapeHtml(att.name || "attachment")}</div>
                   <div class="attachment-size">${formatFileSize(att.size || 0)}</div>
                 </div>
-                <button class="btn-primary btn-action-sm" onclick="downloadAttachment('${item.id}', ${idx})" title="Download Decrypted File" aria-label="Download File">
+                <button class="btn-primary btn-action-sm" data-detail-action="download-attachment" data-item-id="${safeItemId}" data-att-idx="${idx}" title="Download Decrypted File" aria-label="Download File">
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
                   <span class="action-text">Download</span>
                 </button>
@@ -5441,7 +5504,7 @@
     const archiveLabel = item.archived ? "Unarchive" : "Archive";
 
     pane.innerHTML = `
-      <button class="btn-secondary mobile-back-btn" onclick="closeMobileDetail()">
+      <button class="btn-secondary mobile-back-btn" data-detail-action="close-mobile">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="15 18 9 12 15 6"/></svg>
         <span>Back to Items</span>
       </button>
@@ -5457,22 +5520,22 @@
           </div>
         </div>
         <div class="hero-actions">
-          <button class="btn-icon" onclick="toggleFavorite('${item.id}')" title="Favorite" aria-label="Favorite">
+          <button class="btn-icon" data-detail-action="toggle-favorite" data-item-id="${safeItemId}" title="Favorite" aria-label="Favorite">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="${item.favorite ? "#eab308" : "none"}" stroke="${starColor}" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
           </button>
-          <button class="btn-secondary btn-responsive-action" onclick="toggleArchive('${item.id}')" title="${archiveLabel}" aria-label="${archiveLabel}">
+          <button class="btn-secondary btn-responsive-action" data-detail-action="toggle-archive" data-item-id="${safeItemId}" title="${archiveLabel}" aria-label="${archiveLabel}">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></svg>
             <span class="action-text">${archiveLabel}</span>
           </button>
-          <button class="btn-secondary btn-responsive-action" onclick="editItem('${item.id}')" title="Edit Item" aria-label="Edit Item">
+          <button class="btn-secondary btn-responsive-action" data-detail-action="edit-item" data-item-id="${safeItemId}" title="Edit Item" aria-label="Edit Item">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
             <span class="action-text">Edit</span>
           </button>
-          <button class="btn-secondary btn-responsive-action" onclick="openSendModal('${item.id}')" title="Share One-Time Link (Au1Send)" aria-label="Share One-Time Link">
+          <button class="btn-secondary btn-responsive-action" data-detail-action="open-send" data-item-id="${safeItemId}" title="Share One-Time Link (Au1Send)" aria-label="Share One-Time Link">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
             <span class="action-text">Share Link</span>
           </button>
-          <button class="btn-secondary btn-responsive-action" style="color:var(--rose);" onclick="softDeleteItem('${item.id}')" title="Delete Item" aria-label="Delete Item">
+          <button class="btn-secondary btn-responsive-action" style="color:var(--rose);" data-detail-action="soft-delete" data-item-id="${safeItemId}" title="Delete Item" aria-label="Delete Item">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>
             <span class="action-text">Delete</span>
           </button>
@@ -5590,7 +5653,7 @@
       selectedItemIds.add(id);
     }
     updateBatchBarUI();
-    const chk = document.querySelector(`.item-batch-chk[data-item-id="${id}"]`);
+    const chk = Array.from(document.querySelectorAll(".item-batch-chk")).find(el => el.dataset.itemId === id);
     if (chk) chk.checked = selectedItemIds.has(id);
     const entry = chk ? chk.closest(".item-entry") : null;
     if (entry) {
@@ -5736,8 +5799,10 @@
     row.className = "modal-dynamic-row modal-url-row";
     row.innerHTML = `
       <input type="text" class="form-input modal-url-input" placeholder="https://additional-domain.com" value="${escapeHtml(val)}" style="flex:1;">
-      <button type="button" class="btn-icon-del" onclick="this.parentElement.remove()" title="Remove host">&times;</button>
+      <button type="button" class="btn-icon-del" title="Remove host">&times;</button>
     `;
+    const delBtn = row.querySelector(".btn-icon-del");
+    if (delBtn) delBtn.addEventListener("click", () => row.remove());
     list.appendChild(row);
   }
 
@@ -5752,12 +5817,21 @@
     row.innerHTML = `
       <input type="text" class="form-input modal-cf-label" placeholder="Label (e.g. PIN, API Key)" value="${escapeHtml(initialLabel)}" style="flex:1.2;">
       <input type="${isHidden ? "password" : "text"}" class="form-input modal-cf-val" placeholder="Value" value="${escapeHtml(initialVal)}" style="flex:1.8;">
-      <select class="form-select modal-cf-type" style="width:90px;" onchange="this.parentElement.querySelector('.modal-cf-val').type = (this.value === 'hidden' ? 'password' : 'text')">
+      <select class="form-select modal-cf-type" style="width:90px;">
         <option value="text" ${!isHidden ? "selected" : ""}>Text</option>
         <option value="hidden" ${isHidden ? "selected" : ""}>Hidden</option>
       </select>
-      <button type="button" class="btn-icon-del" onclick="this.parentElement.remove()" title="Remove field">&times;</button>
+      <button type="button" class="btn-icon-del" title="Remove field">&times;</button>
     `;
+    const typeSel = row.querySelector(".modal-cf-type");
+    const valInput = row.querySelector(".modal-cf-val");
+    if (typeSel && valInput) {
+      typeSel.addEventListener("change", () => {
+        valInput.type = typeSel.value === "hidden" ? "password" : "text";
+      });
+    }
+    const delBtn = row.querySelector(".btn-icon-del");
+    if (delBtn) delBtn.addEventListener("click", () => row.remove());
     list.appendChild(row);
   }
 
@@ -5771,7 +5845,7 @@
       const reader = new FileReader();
       reader.onload = (e) => {
         modalCurrentAttachments.push({
-          id: "att_" + Date.now() + "_" + Math.random().toString(36).substr(2, 6),
+          id: generateSecureId("att"),
           name: file.name,
           size: file.size,
           type: file.type || "application/octet-stream",
@@ -5808,8 +5882,10 @@
           <div class="attachment-name">${escapeHtml(att.name)}</div>
           <div class="attachment-size">${formatFileSize(att.size)}</div>
         </div>
-        <button type="button" class="btn-icon-del" onclick="removeModalAttachment(${idx})" title="Remove attachment">&times;</button>
+        <button type="button" class="btn-icon-del" title="Remove attachment">&times;</button>
       `;
+      const delBtn = row.querySelector(".btn-icon-del");
+      if (delBtn) delBtn.addEventListener("click", () => removeModalAttachment(idx));
       list.appendChild(row);
     });
   }
@@ -6289,7 +6365,7 @@
         vaultItems[idx] = { ...vaultItems[idx], ...itemData };
       }
     } else {
-      itemData.id = "item_" + Math.random().toString(36).substring(2, 11);
+      itemData.id = generateSecureId("item");
       itemData.created_at = Math.floor(Date.now() / 1000);
       itemData.favorite = false;
       itemData.archived = false;
@@ -6343,6 +6419,7 @@
     vaultItems = [];
     userFolders = ["Personal", "Work", "Finance", "Social"];
     activeItemId = null;
+    detailCopyEntries = [];
     selectedItemIds.clear();
     sessionStorage.removeItem("au1_session_token");
     sessionStorage.removeItem("au1_vault_key_b64");
@@ -6350,6 +6427,20 @@
       currentUsername = null;
       sessionStorage.removeItem("au1_username");
     }
+  }
+
+  function lockDueToKeyRotation() {
+    clearClientVaultSession();
+    setVaultLockedState(true);
+    renderUserBadge();
+    updateBadges();
+    renderFoldersList();
+    renderVaultItems("");
+    const detailPane = document.getElementById("itemDetailPane");
+    if (detailPane) {
+      detailPane.innerHTML = `<div style="margin:auto;text-align:center;color:var(--text-dim);font-size:13px;">Vault locked. Please sign in again.</div>`;
+    }
+    showToast("Vault encryption key changed remotely. Please sign in again.");
   }
 
   function extractVaultExtraProps(vaultObj) {
@@ -6511,20 +6602,14 @@
             return false;
           }
           if (hasKdfChanged(workingEnvelope, remoteData.envelope)) {
-            clearClientVaultSession();
-            setVaultLockedState(true);
-            renderUserBadge();
-            showToast("Vault encryption key changed remotely. Please sign in again.");
+            lockDueToKeyRotation();
             return false;
           }
           let decryptedRemote;
           try {
             decryptedRemote = await Au1Crypto.decryptVaultEnvelope(remoteData.envelope, activeVaultKey);
           } catch (_) {
-            clearClientVaultSession();
-            setVaultLockedState(true);
-            renderUserBadge();
-            showToast("Vault encryption key changed remotely. Please sign in again.");
+            lockDueToKeyRotation();
             return false;
           }
           candidateVault = mergeVaultsLWW(candidateVault, decryptedRemote.vault);
@@ -7870,7 +7955,7 @@
       if (!matched) {
         const title = issuer ? `${issuer} (${cleanName})` : (cleanName || "Authenticator Account");
         const newItem = {
-          id: "totp_" + Math.random().toString(36).substring(2, 11),
+          id: generateSecureId("totp"),
           type: "authenticator",
           title: title,
           username: cleanName,
@@ -7996,7 +8081,11 @@
       filename = "au1password-export.json";
     } else {
       try {
-        const res = await fetch("/api/vault/export?format=envelope", { headers: getAuthHeaders() });
+        const res = await fetch("/api/vault/export?format=encrypted", { headers: getAuthHeaders() });
+        if (res.status === 401) {
+          handleSessionUnauthorized();
+          return;
+        }
         if (res.ok) {
           const blob = await res.blob();
           const url = URL.createObjectURL(blob);
@@ -8007,7 +8096,8 @@
           URL.revokeObjectURL(url);
           showToast("Exported encrypted vault file");
         } else {
-          showToast("Export failed: unauthorized");
+          const errData = await res.json().catch(() => ({}));
+          showToast("Export failed: " + (errData.error || `HTTP ${res.status}`));
         }
       } catch (e) {
         showToast("Export error: " + e.message);
@@ -8113,7 +8203,112 @@
     }
   }, 1000);
 
+  function bindDelegatedUiHandlers() {
+    const healthList = document.getElementById("healthIssuesList");
+    if (healthList && !healthList.dataset.delegatedBound) {
+      healthList.dataset.delegatedBound = "1";
+      healthList.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-audit-action='fix-item']");
+        if (!btn) return;
+        const itemId = btn.dataset.itemId;
+        if (itemId) {
+          closeModal("healthModal");
+          editItem(itemId);
+        }
+      });
+    }
+
+    const handleFolderListClick = (e) => {
+      const btn = e.target.closest("[data-folder-action]");
+      if (!btn) return;
+      e.stopPropagation();
+      const folderName = btn.dataset.folderName;
+      if (folderName === undefined) return;
+      if (btn.dataset.folderAction === "rename") {
+        renameFolder(folderName);
+      } else if (btn.dataset.folderAction === "delete") {
+        deleteFolder(folderName);
+      }
+    };
+
+    const sidebarFolders = document.getElementById("sidebarFoldersList");
+    if (sidebarFolders && !sidebarFolders.dataset.delegatedBound) {
+      sidebarFolders.dataset.delegatedBound = "1";
+      sidebarFolders.addEventListener("click", handleFolderListClick);
+    }
+
+    const manageFolders = document.getElementById("manageFoldersList");
+    if (manageFolders && !manageFolders.dataset.delegatedBound) {
+      manageFolders.dataset.delegatedBound = "1";
+      manageFolders.addEventListener("click", handleFolderListClick);
+    }
+
+    const vaultList = document.getElementById("vaultItemsContainer");
+    if (vaultList && !vaultList.dataset.delegatedBound) {
+      vaultList.dataset.delegatedBound = "1";
+      vaultList.addEventListener("click", (e) => {
+        const actionBtn = e.target.closest("[data-vault-action]");
+        if (!actionBtn) return;
+        const action = actionBtn.dataset.vaultAction;
+        if (action === "open-health-reused") {
+          openHealthAuditModal("reused");
+        } else if (action === "open-health-users") {
+          openHealthAuditModal("users");
+        }
+      });
+    }
+
+    const detailPane = document.getElementById("itemDetailPane");
+    if (detailPane && !detailPane.dataset.delegatedBound) {
+      detailPane.dataset.delegatedBound = "1";
+      detailPane.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-detail-action]");
+        if (!btn) return;
+        const action = btn.dataset.detailAction;
+        const itemId = btn.dataset.itemId;
+        if (action === "copy") {
+          const idx = Number(btn.dataset.copyIdx);
+          const entry = Number.isInteger(idx) ? detailCopyEntries[idx] : null;
+          if (entry) copyText(entry.value, entry.label);
+        } else if (action === "toggle-pass") {
+          const item = vaultItems.find(i => i.id === itemId);
+          togglePassVisibility(item ? (item.password || "") : "");
+        } else if (action === "toggle-cf") {
+          const targetId = btn.dataset.cfTarget;
+          const cfIdx = Number(btn.dataset.cfIdx);
+          const item = vaultItems.find(i => i.id === itemId);
+          const cf = (item && Array.isArray(item.customFields) && Number.isInteger(cfIdx))
+            ? item.customFields[cfIdx]
+            : null;
+          if (targetId && cf) toggleCustomFieldVal(targetId, cf.value || "");
+        } else if (action === "download-attachment") {
+          const attIdx = Number(btn.dataset.attIdx);
+          if (itemId && Number.isInteger(attIdx)) downloadAttachment(itemId, attIdx);
+        } else if (action === "select-item") {
+          if (itemId) selectItem(itemId);
+        } else if (action === "edit-item") {
+          if (itemId) editItem(itemId);
+        } else if (action === "restore") {
+          if (itemId) restoreItem(itemId);
+        } else if (action === "delete-permanent") {
+          if (itemId) permanentlyDeleteItem(itemId);
+        } else if (action === "toggle-favorite") {
+          if (itemId) toggleFavorite(itemId);
+        } else if (action === "toggle-archive") {
+          if (itemId) toggleArchive(itemId);
+        } else if (action === "open-send") {
+          if (itemId) openSendModal(itemId);
+        } else if (action === "soft-delete") {
+          if (itemId) softDeleteItem(itemId);
+        } else if (action === "close-mobile") {
+          closeMobileDetail();
+        }
+      });
+    }
+  }
+
   document.addEventListener("DOMContentLoaded", () => {
+    bindDelegatedUiHandlers();
     loadSavedTheme();
     initLanguage();
     checkVaultStatus();

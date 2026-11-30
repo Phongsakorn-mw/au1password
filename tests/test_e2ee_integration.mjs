@@ -861,6 +861,197 @@ with sqlite3.connect(${JSON.stringify(dbPath)}) as conn:
     assert.ok(proxy.captured.some(r => r.method === "PUT" && r.url === "/api/vault/blob" && r.statusCode === 200));
     assertZeroKnowledgeCapture(proxy.captured, [legPass, legItemTitle, legItemPass, extConcurrentTitle, webConcurrentTitle, "ExtConcPass!1", "WebConcPass!2"], "Concurrent 409 LWW Merge");
   });
+
+  await test("DOM XSS & URL Sanitization (Chromium): single quotes, javascript: URLs, folder & customFields never execute JS or leak vault key", async () => {
+    const { cdp } = browser;
+    const xssPass = "p'); window.__xssProof = sessionStorage.getItem('au1_vault_key_b64'); ('";
+    const xssUser = "u'); window.__xssProof = sessionStorage.getItem('au1_vault_key_b64'); ('";
+    const xssFolder = "F'); window.__xssProof='folder'; ('";
+    const xssCfVal = "cfv'); window.__xssProof='cf_val'; ('";
+    const xssCfLabel = "cfl'); window.__xssProof='cf_lbl'; ('";
+
+    await cdp.eval(`
+      (async () => {
+        window.__xssProof = undefined;
+        window.__copiedValues = [];
+        if (navigator.clipboard) {
+          navigator.clipboard.writeText = async (t) => { window.__copiedValues.push(t); };
+        }
+        window.prompt = () => null;
+        window.confirm = () => false;
+        userFolders.push(${JSON.stringify(xssFolder)});
+        vaultItems.unshift({
+          id: "xss-test-1",
+          type: "login",
+          title: "XSS 'Title' <img src=x onerror=\\"window.__xssProof='title'\\">",
+          username: ${JSON.stringify(xssUser)},
+          password: ${JSON.stringify(xssPass)},
+          url: "javascript:window.__xssProof='url_js'",
+          urls: ["javascript:alert(1)", "data:text/html,<script>window.__xssProof=1</script>", "https://safe.example/login?a=1&b='2'"],
+          folder: ${JSON.stringify(xssFolder)},
+          customFields: [{ label: ${JSON.stringify(xssCfLabel)}, value: ${JSON.stringify(xssCfVal)}, type: "hidden" }],
+          created_at: Math.floor(Date.now() / 1000),
+          updated_at: Math.floor(Date.now() / 1000)
+        });
+        await saveVaultItems();
+        renderFoldersList();
+        renderVaultItems();
+        await renderItemDetail("xss-test-1");
+      })()
+    `);
+    await cdp.waitFor('document.querySelector("#itemDetailPane .detail-hero-card") !== null');
+
+    const auditResult = await cdp.eval(`
+      (async () => {
+        const pane = document.getElementById("itemDetailPane");
+        const hrefs = Array.from(pane.querySelectorAll("a[href]")).map(a => a.getAttribute("href"));
+        const buttons = Array.from(pane.querySelectorAll("button"));
+        const hasInlineSecretOnclick = buttons.some(b => {
+          const oc = b.getAttribute("onclick") || "";
+          return oc.includes("window.__xssProof") || oc.includes("copyText(") || oc.includes("togglePassVisibility(") || oc.includes("toggleCustomFieldVal(");
+        });
+        // Click every button in detail pane (Reveal, Copy Password, Copy Username, Copy URL, Reveal CF, Copy CF)
+        for (const btn of buttons) {
+          const act = btn.getAttribute("data-detail-action") || "";
+          if (act === "copy" || act === "toggle-pass" || act === "toggle-cf") {
+            btn.click();
+          } else if (btn.getAttribute("onclick")) {
+            btn.click();
+          }
+        }
+        // Also click folder rename/delete action buttons in sidebar
+        document.querySelectorAll("#sidebarFoldersList .btn-folder-action").forEach(b => b.click());
+        const revealedPass = document.getElementById("passMaskedVal")?.textContent;
+        const revealedCf = document.getElementById("detail_cf_val_0")?.textContent;
+        return {
+          xssProof: window.__xssProof ?? null,
+          hrefs,
+          hasInlineSecretOnclick,
+          revealedPass,
+          revealedCf,
+          copiedValues: window.__copiedValues
+        };
+      })()
+    `);
+
+    assert.equal(auditResult.xssProof, null, `DOM XSS executed: ${auditResult.xssProof}`);
+    assert.equal(auditResult.hasInlineSecretOnclick, false, "Detail pane buttons must not use inline onclick interpolations");
+    assert.ok(
+      auditResult.hrefs.every(h => h.startsWith("https://") || h.startsWith("http://")),
+      `Unsafe href rendered in detail pane: ${JSON.stringify(auditResult.hrefs)}`
+    );
+    assert.ok(
+      auditResult.hrefs.some(h => h.startsWith("https://safe.example/")),
+      `Safe https URL missing from detail pane hrefs: ${JSON.stringify(auditResult.hrefs)}`
+    );
+    assert.equal(auditResult.revealedPass, xssPass, "Reveal Password should show exact raw password");
+    assert.equal(auditResult.revealedCf, xssCfVal, "Reveal Custom Field should show exact raw value");
+    assert.ok(auditResult.copiedValues.includes(xssPass), "Copy Password should copy exact raw password");
+  });
+
+  await test("Encrypted Vault Export (Chromium): exportVault('encrypted') returns 200 encrypted envelope with zero plaintext", async () => {
+    const { cdp } = browser;
+    proxy.clear();
+    await cdp.eval(`
+      (async () => {
+        window.__downloadedBlobText = null;
+        const origCreate = URL.createObjectURL.bind(URL);
+        URL.createObjectURL = (blob) => {
+          blob.text().then(t => { window.__downloadedBlobText = t; });
+          return origCreate(blob);
+        };
+        await exportVault("encrypted");
+      })()
+    `);
+    await cdp.waitFor("window.__downloadedBlobText !== null");
+    const exportReq = proxy.captured.find(r => r.method === "GET" && r.url.startsWith("/api/vault/export"));
+    assert.ok(exportReq, "Expected GET /api/vault/export request");
+    assert.equal(exportReq.url, "/api/vault/export?format=encrypted");
+    assert.equal(exportReq.statusCode, 200, `Expected 200 on encrypted export, got ${exportReq.statusCode}`);
+    const downloadedText = await cdp.eval("window.__downloadedBlobText");
+    const env = JSON.parse(downloadedText);
+    assert.equal(env.format, "au1password-vault-v1");
+    assert.equal(env.cipher?.algorithm, "AES-256-GCM");
+    assert.equal(env.items, undefined);
+    assert.ok(!downloadedText.includes("LegacySecretMigratedTitle"));
+    assert.ok(!downloadedText.includes("WebConcPass!2"));
+  });
+
+  await test("CSPRNG Generator & 409 Remote KDF Rotation DOM Cleanup (Chromium)", async () => {
+    const { cdp } = browser;
+
+    // 1. Verify generateStandardPassword uses crypto.getRandomValues and NOT Math.random
+    const genCheck = await cdp.eval(`
+      (() => {
+        let randomValuesCalls = 0;
+        let mathRandomCalls = 0;
+        const origGetRand = crypto.getRandomValues.bind(crypto);
+        const origMathRand = Math.random;
+        crypto.getRandomValues = (arr) => { randomValuesCalls += 1; return origGetRand(arr); };
+        Math.random = () => { mathRandomCalls += 1; return origMathRand(); };
+        try {
+          const pw = generateStandardPassword(24);
+          return { len: pw.length, randomValuesCalls, mathRandomCalls };
+        } finally {
+          crypto.getRandomValues = origGetRand;
+          Math.random = origMathRand;
+        }
+      })()
+    `);
+    assert.equal(genCheck.len, 24);
+    assert.ok(genCheck.randomValuesCalls >= 24, `Expected CSPRNG calls >= 24, got ${genCheck.randomValuesCalls}`);
+    assert.equal(genCheck.mathRandomCalls, 0, "generateStandardPassword must not call Math.random()");
+
+    // 2. Rotate password/KDF remotely on server for legacy_web_e2ee, then trigger saveVaultItems in Chromium
+    const legUser = "legacy_web_e2ee";
+    const curPass = "LegacyWebPass!2026";
+    const newPass = "RotatedRemotePass!2026";
+    const preCur = await (await fetch(`${proxy.baseUrl}/api/auth/zk/prelogin`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: legUser })
+    })).json();
+    const curProof = await Au1Crypto.deriveAuthProofBase64(curPass, preCur.auth_salt_base64, preCur.kdf_iterations);
+    const tokFromWeb = await cdp.eval('sessionStorage.getItem("au1_session_token")');
+    const curBlob = await (await fetch(`${proxy.baseUrl}/api/vault/blob`, {
+      headers: { Authorization: `Bearer ${tokFromWeb}` }
+    })).json();
+
+    const newAuthSaltB64 = Au1Crypto.bytesToBase64(Au1Crypto.randomBytes(32));
+    const newAuthProofB64 = await Au1Crypto.deriveAuthProofBase64(newPass, newAuthSaltB64, Au1Crypto.DEFAULT_KDF_ITERATIONS);
+    const rotatedEmpty = await Au1Crypto.createEmptyEncryptedVault(newPass, Au1Crypto.DEFAULT_KDF_ITERATIONS);
+    const cpwRes = await fetch(`${proxy.baseUrl}/api/auth/zk/change-password`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokFromWeb}` },
+      body: JSON.stringify({
+        current_auth_proof_base64: curProof,
+        new_auth_salt_base64: newAuthSaltB64,
+        new_auth_proof_base64: newAuthProofB64,
+        new_kdf_iterations: Au1Crypto.DEFAULT_KDF_ITERATIONS,
+        new_envelope: rotatedEmpty.envelope,
+        expected_etag: curBlob.etag
+      })
+    });
+    assert.equal(cpwRes.status, 200);
+
+    // Web triggers saveVaultItems() -> hits 409 -> detects KDF rotation -> locks & clears DOM
+    await cdp.eval("saveVaultItems();");
+    await cdp.waitFor("isVaultLocked()");
+    const domState = await cdp.eval(`({
+      locked: isVaultLocked(),
+      itemsLen: vaultItems.length,
+      entryCount: document.querySelectorAll("#vaultItemsContainer .item-entry").length,
+      badgeAll: document.getElementById("badgeAll")?.textContent,
+      vaultKeyB64: sessionStorage.getItem("au1_vault_key_b64"),
+      sessionToken: sessionStorage.getItem("au1_session_token")
+    })`);
+    assert.equal(domState.locked, true);
+    assert.equal(domState.itemsLen, 0);
+    assert.equal(domState.entryCount, 0, "Stale .item-entry DOM remained after 409 KDF rotation lock");
+    assert.equal(domState.badgeAll, "0", "Stale badge count remained after 409 KDF rotation lock");
+    assert.equal(domState.vaultKeyB64, null);
+    assert.equal(domState.sessionToken, null);
+  });
 } finally {
   if (browser) await browser.cleanup();
   if (proxy) await proxy.close();
