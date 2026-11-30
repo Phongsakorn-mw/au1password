@@ -81,7 +81,10 @@
       <div id="popupLockReasonBanner" class="lock-reason-banner" style="display: none;"></div>
       <div id="popupServerBootBanner" style="display:none; width:100%; margin-bottom:8px; padding:6px 8px; border-radius:6px; background:rgba(59,130,246,0.12); border:1px solid rgba(59,130,246,0.3); font-size:11px; align-items:center; justify-content:space-between; gap:6px;">
         <span id="popupServerBootText">Connecting…</span>
-        <button type="button" id="btnRetryPopupStatus" class="btn-sm btn-secondary" style="display:none; padding:2px 7px; font-size:10.5px;">Retry</button>
+        <div style="display:flex; gap:4px; align-items:center;">
+          <button type="button" id="btnBootSwitchServer" class="btn-sm btn-secondary" style="display:none; padding:2px 7px; font-size:10.5px;">Switch Server</button>
+          <button type="button" id="btnRetryPopupStatus" class="btn-sm btn-secondary" style="display:none; padding:2px 7px; font-size:10.5px;">Retry</button>
+        </div>
       </div>
 
       <form id="popupUnlockForm" novalidate style="width: 100%;">
@@ -147,14 +150,31 @@
         </div>
         <div id="popupUnlockError" class="unlock-error" style="display: none;"></div>
         <div id="legacyUpgradeBox" class="legacy-upgrade-box" style="display: none;">
-          <a href="https://au1password.onrender.com" target="_blank" rel="noopener noreferrer" class="btn-secondary legacy-upgrade-link" id="linkLegacyUpgrade">Open Web Vault</a>
+          <a href="https://au1password.onrender.com/?action=migrate-legacy" target="_blank" rel="noopener noreferrer" class="btn-secondary legacy-upgrade-link" id="linkLegacyUpgrade">Migrate Legacy Vault</a>
         </div>
         <div id="popupForgotRow" style="margin-top:6px; text-align:center;">
           <button type="button" class="btn-text-link" id="btnPopupForgotRecovery" style="font-size:10.5px;">Forgot password? Recover with Recovery Key</button>
         </div>
-        <div style="margin-top: 8px; display: flex; justify-content: space-between; align-items: center; font-size: 10.5px; color: var(--muted);">
-          <span>Server: <span id="currentServerLabel" style="color: #60a5fa;">https://au1password.onrender.com</span></span>
+        <div id="popupMigrateLegacyRow" style="margin-top:4px; text-align:center;">
+          <a href="https://au1password.onrender.com/?action=migrate-legacy" target="_blank" rel="noopener noreferrer" class="btn-text-link" id="linkLockedMigrateLegacy" style="font-size:10.5px;">Migrate Legacy Vault</a>
+        </div>
+        <div class="locked-server-row">
+          <span style="display:inline-flex; align-items:center; gap:4px; flex-wrap:wrap; text-align:left;">
+            <span id="lockedServerPrefix">Server:</span>
+            <span id="currentServerLabel" style="color: #60a5fa;">https://au1password.onrender.com</span>
+            <button type="button" class="btn-text-link" id="btnToggleLockedServerSwitch" style="font-size:10.5px;">Change</button>
+          </span>
           <button type="button" class="btn-text-link" id="btnToggleAuthMode">Create Account</button>
+        </div>
+        <div id="lockedServerSwitchBox" class="locked-server-switch-box" style="display: none;">
+          <div class="locked-server-presets">
+            <button type="button" class="btn-sm btn-secondary" id="btnLockedPresetCloud">Cloud (Render)</button>
+            <button type="button" class="btn-sm btn-secondary" id="btnLockedPresetLocal">Local (8765)</button>
+          </div>
+          <div class="locked-server-custom-row">
+            <input type="text" id="lockedServerUrlInput" placeholder="https://au1password.onrender.com" autocomplete="off" spellcheck="false">
+            <button type="button" class="btn-sm btn-primary" id="btnLockedSaveServerUrl">Save</button>
+          </div>
         </div>
       </form>
 

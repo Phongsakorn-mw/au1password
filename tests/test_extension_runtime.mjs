@@ -91,6 +91,16 @@ function createBackgroundHarness({
 
   let tabsQueryHandler = (_queryInfo, cb) => cb([{ id: 101, url: "https://example.com/login" }]);
   let tabsSendMessageHandler = (_tabId, _msg, cb) => cb({ filled: true });
+  let tabsGetHandler = (tabId, cb) => cb({ id: tabId, url: "https://example.com/login", windowId: 1 });
+  let tabUpdatedListener = null;
+  let tabRemovedListener = null;
+  let windowRemovedListener = null;
+  let openPopupHandler = async () => {};
+  let windowsUpdateCalls = [];
+  let windowsCreateCalls = [];
+  let windowsRemoveCalls = [];
+  let windowsMap = new Map();
+  let nextWindowId = 900;
 
   const sessionArea = makeStorageArea(sessionStore);
   sessionArea.setAccessLevel = async (opts) => {
@@ -101,6 +111,9 @@ function createBackgroundHarness({
     runtime: {
       id: "test-extension-id",
       lastError: null,
+      getURL(rel) {
+        return `chrome-extension://test-extension-id/${String(rel || "").replace(/^\/+/, "")}`;
+      },
       onMessage: {
         addListener(fn) {
           messageListener = fn;
@@ -115,6 +128,9 @@ function createBackgroundHarness({
     action: {
       setBadgeText(details) {
         badgeUpdates.push(details);
+      },
+      openPopup(opts) {
+        return openPopupHandler(opts);
       }
     },
     alarms: {
@@ -139,8 +155,50 @@ function createBackgroundHarness({
       query(info, cb) {
         tabsQueryHandler(info, cb);
       },
+      get(tabId, cb) {
+        if (typeof cb === "function") {
+          tabsGetHandler(tabId, cb);
+          return;
+        }
+        return new Promise((resolve) => tabsGetHandler(tabId, resolve));
+      },
       sendMessage(tabId, msg, cb) {
         tabsSendMessageHandler(tabId, msg, cb);
+      },
+      onUpdated: {
+        addListener(fn) {
+          tabUpdatedListener = fn;
+        }
+      },
+      onRemoved: {
+        addListener(fn) {
+          tabRemovedListener = fn;
+        }
+      }
+    },
+    windows: {
+      async update(winId, info) {
+        windowsUpdateCalls.push({ winId, info });
+        return { id: winId, ...info };
+      },
+      async get(winId) {
+        if (!windowsMap.has(winId)) throw new Error("No window with id");
+        return windowsMap.get(winId);
+      },
+      async create(opts) {
+        const win = { id: nextWindowId++, ...opts };
+        windowsMap.set(win.id, win);
+        windowsCreateCalls.push(win);
+        return win;
+      },
+      async remove(winId) {
+        windowsMap.delete(winId);
+        windowsRemoveCalls.push(winId);
+      },
+      onRemoved: {
+        addListener(fn) {
+          windowRemovedListener = fn;
+        }
       }
     }
   };
@@ -230,6 +288,9 @@ function createBackgroundHarness({
     alarmsCleared,
     badgeUpdates,
     accessLevels,
+    windowsUpdateCalls,
+    windowsCreateCalls,
+    windowsRemoveCalls,
     triggerAlarm: async (name = "au1_auto_lock") => {
       assert.equal(typeof alarmListener, "function", "background.js must register chrome.alarms.onAlarm listener");
       alarmListener({ name });
@@ -240,14 +301,39 @@ function createBackgroundHarness({
       startupListener();
       await new Promise(r => setTimeout(r, 25));
     },
+    triggerTabUpdated: async (tabId, changeInfo, tab) => {
+      if (typeof tabUpdatedListener === "function") {
+        tabUpdatedListener(tabId, changeInfo, tab);
+        await new Promise(r => setTimeout(r, 25));
+      }
+    },
+    triggerTabRemoved: async (tabId) => {
+      if (typeof tabRemovedListener === "function") {
+        tabRemovedListener(tabId);
+        await new Promise(r => setTimeout(r, 25));
+      }
+    },
+    triggerWindowRemoved: async (winId) => {
+      windowsMap.delete(winId);
+      if (typeof windowRemovedListener === "function") {
+        windowRemovedListener(winId);
+        await new Promise(r => setTimeout(r, 25));
+      }
+    },
     setFetch(fn) {
       fetchHandler = fn;
     },
     setTabsQuery(fn) {
       tabsQueryHandler = fn;
     },
+    setTabsGet(fn) {
+      tabsGetHandler = fn;
+    },
     setTabsSendMessage(fn) {
       tabsSendMessageHandler = fn;
+    },
+    setOpenPopup(fn) {
+      openPopupHandler = fn;
     },
     sendMessage
   };
@@ -329,7 +415,11 @@ function makeMockElement(tag = "div", id = "") {
   return el;
 }
 
-function createPopupHarness({ localStorageInitial = {} } = {}) {
+function createPopupHarness({
+  localStorageInitial = {},
+  locationSearch = "",
+  tabsGetHandler = null
+} = {}) {
   const elements = new Map();
   const docListeners = {};
   const openedUrls = [];
@@ -377,7 +467,7 @@ function createPopupHarness({ localStorageInitial = {} } = {}) {
   };
 
   const windowMock = {
-    location: { search: "" },
+    location: { search: locationSearch },
     chrome: {
       runtime: {
         get lastError() {
@@ -399,7 +489,11 @@ function createPopupHarness({ localStorageInitial = {} } = {}) {
         }
       },
       tabs: {
-        query(_q, cb) { if (cb) cb([]); }
+        query(_q, cb) { if (cb) cb([]); },
+        get(tabId, cb) {
+          if (tabsGetHandler) return tabsGetHandler(tabId, cb);
+          if (cb) cb(null);
+        }
       }
     },
     open(url, target, features) {
@@ -465,26 +559,32 @@ function createAutofillHarness({ origin = "http://localhost:8765", href = "http:
   const byId = new Map();
   const appendedToBody = [];
   const sentMessages = [];
+  const docListeners = {};
+  const winListeners = {};
   let runtimeLastError = null;
   let sendMessageResponder = (_msg, cb) => cb({ success: true });
   let onMessageListener = null;
   let querySelectorAllImpl = () => [];
+  let querySelectorImpl = () => null;
   const clipboardWrites = [];
   const storageData = {};
   const storageListeners = [];
+
+  const indexBannerButtons = (el) => {
+    if (typeof el.innerHTML === "string" && el.innerHTML.includes("btnConfirmAu1Save")) {
+      byId.set("btnConfirmAu1Save", makeMockElement("button", "btnConfirmAu1Save"));
+      byId.set("btnDismissAu1Save", makeMockElement("button", "btnDismissAu1Save"));
+      byId.set("btnIgnoreAu1Save", makeMockElement("button", "btnIgnoreAu1Save"));
+      byId.set("au1SaveLockedRow", makeMockElement("div", "au1SaveLockedRow"));
+      byId.set("btnUnlockAu1Save", makeMockElement("button", "btnUnlockAu1Save"));
+    }
+  };
 
   const bodyEl = {
     appendChild(el) {
       appendedToBody.push(el);
       if (el.id) byId.set(el.id, el);
-      if (typeof el.innerHTML === "string" && el.innerHTML.includes("btnConfirmAu1Save")) {
-        const confirmBtn = makeMockElement("button", "btnConfirmAu1Save");
-        const dismissBtn = makeMockElement("button", "btnDismissAu1Save");
-        const ignoreBtn = makeMockElement("button", "btnIgnoreAu1Save");
-        byId.set("btnConfirmAu1Save", confirmBtn);
-        byId.set("btnDismissAu1Save", dismissBtn);
-        byId.set("btnIgnoreAu1Save", ignoreBtn);
-      }
+      indexBannerButtons(el);
       return el;
     }
   };
@@ -494,9 +594,12 @@ function createAutofillHarness({ origin = "http://localhost:8765", href = "http:
     body: bodyEl,
     createElement: (tag) => makeMockElement(tag),
     getElementById: (id) => byId.get(id) || null,
-    querySelector: () => null,
+    querySelector: (sel) => querySelectorImpl(sel),
     querySelectorAll: (sel) => querySelectorAllImpl(sel),
-    addEventListener() {}
+    addEventListener(type, fn) {
+      if (!docListeners[type]) docListeners[type] = [];
+      docListeners[type].push(fn);
+    }
   };
 
   const windowMock = {
@@ -508,7 +611,10 @@ function createAutofillHarness({ origin = "http://localhost:8765", href = "http:
       href
     },
     chrome: null,
-    addEventListener() {},
+    addEventListener(type, fn) {
+      if (!winListeners[type]) winListeners[type] = [];
+      winListeners[type].push(fn);
+    },
     getComputedStyle: () => ({ display: "block", visibility: "visible", pointerEvents: "auto", opacity: "1" })
   };
   windowMock.self = windowMock;
@@ -568,7 +674,7 @@ function createAutofillHarness({ origin = "http://localhost:8765", href = "http:
     Math,
     Event: class Event { constructor(type) { this.type = type; } },
     Set,
-    MutationObserver: class MutationObserver { observe() {} },
+    MutationObserver: class MutationObserver { observe() {} disconnect() {} },
     requestAnimationFrame: () => 1,
     setTimeout: () => 1,
     clearTimeout: () => {},
@@ -590,6 +696,13 @@ function createAutofillHarness({ origin = "http://localhost:8765", href = "http:
     chromeMock,
     storageData,
     getOnMessageListener: () => onMessageListener,
+    triggerDocumentEvent: (type, evt) => {
+      for (const fn of docListeners[type] || []) fn(evt);
+    },
+    triggerWindowEvent: (type, evt) => {
+      for (const fn of winListeners[type] || []) fn(evt);
+    },
+    setQuerySelector(fn) { querySelectorImpl = fn; },
     setQuerySelectorAll(fn) { querySelectorAllImpl = fn; },
     setRuntimeLastError(err) { runtimeLastError = err; },
     setSendMessageResponder(fn) { sendMessageResponder = fn; }
@@ -660,6 +773,26 @@ async function createMockZkServer({
           user_count: userCount,
           // Deliberately include a dummy session_token in single_user status to verify extension ignores it
           session_token: mode === "single_user" ? "ignored_status_token" : undefined
+        })
+      };
+    }
+
+    if (url.endsWith("/api/auth/zk/local-session")) {
+      if (mode !== "single_user") {
+        return { ok: false, status: 409, json: async () => ({ error: "Multi-user server" }) };
+      }
+      tokenCounter += 1;
+      currentToken = `zk_local_tok_${tokenCounter}`;
+      unlockedTokenSet.add(currentToken);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          token: currentToken,
+          session_token: currentToken,
+          mode: "single_user",
+          zk_only: true
         })
       };
     }
@@ -1679,7 +1812,7 @@ async function main() {
     pop.getEl("popupMasterPass").value = "LegacyPw!1";
     pop.sandbox.handlePopupUnlock({ preventDefault() {} });
     assert.equal(pop.getEl("legacyUpgradeBox").style.display, "block");
-    assert.equal(pop.getEl("linkLegacyUpgrade").href.replace(/\/+$/, ""), "https://au1password.onrender.com");
+    assert.equal(pop.getEl("linkLegacyUpgrade").href, "https://au1password.onrender.com/?action=migrate-legacy");
     assert.equal(pop.getEl("popupMasterPass").value, "");
 
     // 2. Two-step 2FA unlock keeps password only until verify2faAndDecrypt completes, then clears it
@@ -2748,6 +2881,593 @@ async function main() {
     pop.getEl("btnCopyPopupRegRecKey").click();
     await new Promise(r => setTimeout(r, 10));
     assert.equal(toastEl.textContent.includes("Recovery Key"), false, `Expected localized Recovery Key copy label in th, got: ${toastEl.textContent}`);
+  });
+
+  await test("background: unsupported_zk_server on 404/405 with zero plaintext fallback + single-user local-session token", async () => {
+    const bgSrc = fs.readFileSync(path.join(repoRoot, "extension/background.js"), "utf8");
+    assert.equal(/upgrade your account automatically/i.test(bgSrc), false, "Obsolete Web Vault auto-upgrade wording must be removed from background.js");
+
+    // 1. 404 / 405 on /api/auth/zk/prelogin & /api/auth/zk/register -> structured unsupported_zk_server, zero plaintext fallback
+    const legacyOnlyCalls = [];
+    const bg = createBackgroundHarness({ localStore: { serverUrl: "https://old-render.example" } });
+    bg.setFetch(async (url, opts = {}) => {
+      legacyOnlyCalls.push({ url, method: opts.method || "GET", headers: opts.headers || {}, body: String(opts.body || "") });
+      if (url.endsWith("/api/vault/status")) {
+        return { ok: true, status: 200, json: async () => ({ exists: true, user_count: 2, unlocked: false }) };
+      }
+      if (url.endsWith("/api/auth/zk/prelogin") || url.endsWith("/api/auth/zk/register")) {
+        return { ok: false, status: 404, json: async () => ({}) };
+      }
+      throw new Error(`Unexpected legacy/fallback call: ${url}`);
+    });
+
+    const ul404 = (await bg.sendMessage({ action: "unlock", username: "alice", password: "MasterPassword!99" })).resp;
+    assert.equal(ul404.success, false);
+    assert.equal(ul404.unsupported_zk_server, true);
+
+    const reg404 = (await bg.sendMessage({
+      action: "register",
+      username: "alice",
+      password: "MasterPassword!99",
+      confirmPassword: "MasterPassword!99"
+    })).resp;
+    assert.equal(reg404.success, false);
+    assert.equal(reg404.unsupported_zk_server, true);
+    assertNoMasterPasswordLeak(legacyOnlyCalls, "MasterPassword!99", "404 non-ZK fail-closed");
+    assert.equal(legacyOnlyCalls.some(c => c.url.includes("/api/vault/unlock") || c.url.includes("/api/auth/login")), false);
+
+    // 2. Single-user loopback acquires Bearer token via POST /api/auth/zk/local-session before GET/PUT /api/vault/blob
+    const suPw = "SingleUserMaster!2026";
+    const suMat = await Au1Crypto.createEmptyEncryptedVault(suPw, 100000);
+    let suEnvelope = suMat.envelope;
+    const suCalls = [];
+    const validLocalTokens = new Set();
+    const bgSu = createBackgroundHarness({ localStore: { serverUrl: "http://127.0.0.1:8765" } });
+    bgSu.setFetch(async (url, opts = {}) => {
+      const method = (opts.method || "GET").toUpperCase();
+      const headers = opts.headers || {};
+      const bodyStr = String(opts.body || "");
+      suCalls.push({ url, method, headers, body: bodyStr });
+      if (url.endsWith("/api/vault/status")) {
+        return { ok: true, status: 200, json: async () => ({ exists: true, user_count: 0, mode: "single_user", zk_supported: true, unlocked: false }) };
+      }
+      if (url.endsWith("/api/auth/zk/local-session")) {
+        assert.equal(bodyStr.includes(suPw), false, "local-session must never receive password");
+        const tok = "local_sess_tok_123";
+        validLocalTokens.add(tok);
+        return { ok: true, status: 200, json: async () => ({ success: true, token: tok, mode: "single_user", zk_only: true }) };
+      }
+      if (url.endsWith("/api/vault/blob")) {
+        const auth = headers.Authorization || "";
+        if (!auth.startsWith("Bearer ") || !validLocalTokens.has(auth.slice(7))) {
+          return { ok: false, status: 401, json: async () => ({ error: "Unauthorized: valid session token required" }) };
+        }
+        if (method === "GET") {
+          return { ok: true, status: 200, json: async () => ({ success: true, envelope: suEnvelope, etag: "su_e1", mode: "single_user" }) };
+        }
+        if (method === "PUT") {
+          suEnvelope = JSON.parse(bodyStr).envelope;
+          return { ok: true, status: 200, json: async () => ({ success: true, etag: "su_e2" }) };
+        }
+      }
+      throw new Error(`Unexpected single-user URL: ${url}`);
+    });
+
+    const suUnlock = (await bgSu.sendMessage({ action: "unlock", username: "", password: suPw })).resp;
+    assert.equal(suUnlock.success, true, `Single-user unlock failed: ${suUnlock.error}`);
+    assert.ok(suCalls.some(c => c.url.endsWith("/api/auth/zk/local-session")), "Must call /api/auth/zk/local-session");
+    const suSave = (await bgSu.sendMessage({
+      action: "saveItem",
+      item: { title: "Local Item", url: "https://app.test", username: "u", password: "p" }
+    })).resp;
+    assert.equal(suSave.success, true, "Single-user PUT /api/vault/blob must carry local-session Bearer token");
+    assertNoMasterPasswordLeak(suCalls, suPw, "Single-user local-session");
+  });
+
+  await test("background: getLoginsForHost {locked:true}, transient pendingLoginSaves TTL/origin/wipe/metadata-only, and openUnlockPopup fallback", async () => {
+    const masterPw = "PostLoginMaster!2026";
+    const srv = await createMockZkServer({
+      username: "alice",
+      password: masterPw,
+      iterations: 100000,
+      initialItems: [{ id: "existing_1", title: "App", url: "https://app.example", username: "existing_user", password: "SamePassword!1" }]
+    });
+    const bg = createBackgroundHarness();
+    bg.setFetch(srv.handler);
+
+    const tabSender = { id: bg.chromeMock.runtime.id, url: "https://app.example/login", tab: { id: 55, windowId: 7, url: "https://app.example/login" } };
+
+    // 1. Locked getLoginsForHost returns structured { locked: true }
+    const lockedLogins = (await bg.sendMessage({ action: "getLoginsForHost", host: "app.example" }, tabSender)).resp;
+    assert.equal(lockedLogins.success, false);
+    assert.equal(lockedLogins.locked, true);
+
+    // Spoofed getLoginsForHost does NOT set locked: true
+    const spoofLogins = (await bg.sendMessage({ action: "getLoginsForHost", host: "evil.example" }, tabSender)).resp;
+    assert.equal(spoofLogins.success, false);
+    assert.equal(Boolean(spoofLogins.locked), false);
+
+    // 2. Capture login candidate while locked -> stored ONLY in session, never local; metadata-only getPendingLoginSave
+    const capLocked = (await bg.sendMessage({
+      action: "captureLoginCandidate",
+      creds: { host: "app.example", username: "newuser@app.example", password: "CapturedSecret!88" }
+    }, tabSender)).resp;
+    assert.equal(capLocked.success, true);
+    assert.equal(capLocked.captured, true);
+    assert.equal(JSON.stringify(bg.localStore).includes("CapturedSecret!88"), false, "pendingLoginSaves must NEVER be stored in chrome.storage.local");
+    assert.ok(bg.sessionStore.pendingLoginSaves?.["55"], "pendingLoginSaves must live in chrome.storage.session");
+
+    // Metadata-only check while locked: must NOT send password back to content script!
+    const metaLocked = (await bg.sendMessage({ action: "getPendingLoginSave", outcome: "succeeded" }, {
+      id: bg.chromeMock.runtime.id,
+      url: "https://app.example/dashboard",
+      tab: { id: 55, windowId: 7, url: "https://app.example/dashboard" }
+    })).resp;
+    assert.equal(metaLocked.success, true);
+    assert.equal(metaLocked.eligible, true);
+    assert.equal(metaLocked.locked, true);
+    assert.equal(metaLocked.username, "newuser@app.example");
+    assert.equal(metaLocked.password, undefined, "getPendingLoginSave must NEVER return plaintext password");
+    assert.equal(JSON.stringify(metaLocked).includes("CapturedSecret!88"), false);
+
+    // Cross-origin tab URL must NEVER receive pending save for app.example
+    const crossOriginMeta = (await bg.sendMessage({ action: "getPendingLoginSave", outcome: "succeeded" }, {
+      id: bg.chromeMock.runtime.id,
+      url: "https://evil.example/dashboard",
+      tab: { id: 55, windowId: 7, url: "https://evil.example/dashboard" }
+    })).resp;
+    assert.equal(crossOriginMeta.eligible, false);
+
+    // commitPendingLoginSave while locked returns { locked: true } and preserves pending entry
+    const commitLocked = (await bg.sendMessage({ action: "commitPendingLoginSave" }, {
+      id: bg.chromeMock.runtime.id,
+      url: "https://app.example/dashboard",
+      tab: { id: 55, windowId: 7, url: "https://app.example/dashboard" }
+    })).resp;
+    assert.equal(commitLocked.success, false);
+    assert.equal(commitLocked.locked, true);
+    assert.ok(bg.sessionStore.pendingLoginSaves?.["55"]);
+
+    // 3. openUnlockPopup -> action.openPopup rejects -> fallback single windows.create with ?from=dropdown&tabId=55
+    const sentTabMessages = [];
+    bg.setTabsSendMessage((tabId, msg, cb) => {
+      sentTabMessages.push({ tabId, msg });
+      if (cb) cb({ ok: true });
+    });
+    bg.setTabsGet((tabId, cb) => cb({ id: tabId, url: "https://app.example/dashboard", windowId: 7 }));
+    bg.setOpenPopup(async () => { throw new Error("No active gesture"); });
+
+    const openPopRes = (await bg.sendMessage({ action: "openUnlockPopup", host: "app.example" }, {
+      id: bg.chromeMock.runtime.id,
+      url: "https://app.example/dashboard",
+      tab: { id: 55, windowId: 7, url: "https://app.example/dashboard" }
+    })).resp;
+    assert.equal(openPopRes.success, true);
+    assert.equal(bg.windowsCreateCalls.length, 1);
+    assert.ok(bg.windowsCreateCalls[0].url.includes("popup/popup.html?from=dropdown&tabId=55"));
+    assert.equal(bg.windowsCreateCalls[0].type, "popup");
+    const createdPopupWinId = bg.windowsCreateCalls[0].id;
+
+    // isExtensionInternalSender accepts ?from=dropdown&tabId=55 while rejecting web/external senders
+    const extSenderPopup = {
+      id: bg.chromeMock.runtime.id,
+      url: `chrome-extension://${bg.chromeMock.runtime.id}/popup/popup.html?from=dropdown&tabId=55`
+    };
+    const ulRes = (await bg.sendMessage({ action: "unlock", username: "alice", password: masterPw }, extSenderPopup)).resp;
+    assert.equal(ulRes.success, true);
+    await new Promise(r => setTimeout(r, 10));
+    assert.ok(sentTabMessages.some(m => m.tabId === 55 && m.msg.action === "vaultUnlocked" && m.msg.items === undefined), "Unlock must notify originating tab with secret-free vaultUnlocked");
+    assert.ok(bg.windowsRemoveCalls.includes(createdPopupWinId), "Unlock from fallback popup window must close auxiliary window");
+
+    // 4. Commit pending save now that vault is unlocked -> saves to encrypted vault & wipes pendingLoginSaves[55]
+    const commitOk = (await bg.sendMessage({ action: "commitPendingLoginSave" }, {
+      id: bg.chromeMock.runtime.id,
+      url: "https://app.example/dashboard",
+      tab: { id: 55, windowId: 7, url: "https://app.example/dashboard" }
+    })).resp;
+    assert.equal(commitOk.success, true);
+    assert.equal(bg.sessionStore.pendingLoginSaves?.["55"], undefined, "pendingLoginSaves entry must be wiped after commit");
+    const itemsNow = (await bg.sendMessage({ action: "getItems" }, extSenderPopup)).resp.items;
+    assert.ok(itemsNow.some(it => it.username === "newuser@app.example" && it.password === "CapturedSecret!88"));
+
+    // 5. autofill with verified targetTabId works from popup window context
+    const savedId = itemsNow.find(it => it.username === "newuser@app.example").id;
+    const afTargetRes = (await bg.sendMessage({ action: "autofill", itemId: savedId, targetTabId: 55 }, extSenderPopup)).resp;
+    assert.equal(afTargetRes.success, true);
+    assert.ok(sentTabMessages.some(m => m.tabId === 55 && m.msg.action === "fillCredentials" && m.msg.username === "newuser@app.example"));
+
+    // 6. Expiry, tabs.onRemoved, tabs.onUpdated, dismiss neverForSite, and clearSessionSecrets wipe
+    await bg.sendMessage({
+      action: "captureLoginCandidate",
+      creds: { host: "app.example", username: "expire@app.example", password: "ExpireSecret!1" }
+    }, tabSender);
+    // Force expiry
+    bg.sessionStore.pendingLoginSaves["55"].expiresAt = Date.now() - 1000;
+    const expiredMeta = (await bg.sendMessage({ action: "getPendingLoginSave", outcome: "succeeded" }, tabSender)).resp;
+    assert.equal(expiredMeta.eligible, false, "Expired candidate must be rejected");
+    assert.equal(bg.sessionStore.pendingLoginSaves?.["55"], undefined, "Expired entry must be wiped");
+
+    // tabs.onUpdated triggers checkPendingLoginSave only for matching origin
+    await bg.sendMessage({
+      action: "captureLoginCandidate",
+      creds: { host: "app.example", username: "nav@app.example", password: "NavSecret!1" }
+    }, tabSender);
+    sentTabMessages.length = 0;
+    await bg.triggerTabUpdated(55, { status: "complete" }, { id: 55, url: "https://foreign.example/x" });
+    assert.equal(sentTabMessages.length, 0, "Foreign origin navigation must not receive checkPendingLoginSave");
+    await bg.triggerTabUpdated(55, { status: "complete" }, { id: 55, url: "https://app.example/home" });
+    assert.ok(sentTabMessages.some(m => m.tabId === 55 && m.msg.action === "checkPendingLoginSave"));
+
+    // tabs.onRemoved wipes entry
+    await bg.triggerTabRemoved(55);
+    assert.equal(bg.sessionStore.pendingLoginSaves?.["55"], undefined, "tabs.onRemoved must wipe tab pending save");
+
+    // Never for site stores origin boolean only in localStore and blocks subsequent captures
+    await bg.sendMessage({
+      action: "captureLoginCandidate",
+      creds: { host: "app.example", username: "never@app.example", password: "NeverSecret!1" }
+    }, tabSender);
+    const neverRes = (await bg.sendMessage({ action: "dismissPendingLoginSave", neverForSite: true }, tabSender)).resp;
+    assert.equal(neverRes.success, true);
+    assert.deepEqual(JSON.parse(JSON.stringify(bg.localStore.neverSaveOrigins)), { "https://app.example": true });
+    assert.equal(JSON.stringify(bg.localStore).includes("NeverSecret!1"), false);
+    const ignoredCap = (await bg.sendMessage({
+      action: "captureLoginCandidate",
+      creds: { host: "app.example", username: "never@app.example", password: "NeverSecret!1" }
+    }, tabSender)).resp;
+    assert.equal(ignoredCap.captured, false);
+
+    // clearSessionSecrets on lock wipes pendingLoginSaves
+    const tab2Sender = { id: bg.chromeMock.runtime.id, url: "https://other.example/login", tab: { id: 56, windowId: 7, url: "https://other.example/login" } };
+    await bg.sendMessage({
+      action: "captureLoginCandidate",
+      creds: { host: "other.example", username: "u2", password: "OtherSecret!2" }
+    }, tab2Sender);
+    assert.ok(bg.sessionStore.pendingLoginSaves?.["56"]);
+    await bg.sendMessage({ action: "lock" }, extSenderPopup);
+    assert.equal(bg.sessionStore.pendingLoginSaves, undefined, "lock/clearSessionSecrets must wipe pendingLoginSaves");
+  });
+
+  await test("popup: locked server switcher, single-user exists=false guidance, hideUnlockNotices clear, unsupported_zk_server, legacy link, and tabId target", async () => {
+    const popupHtml = fs.readFileSync(path.join(repoRoot, "extension/popup/popup.html"), "utf8");
+    const popupJs = fs.readFileSync(path.join(repoRoot, "extension/popup/popup.js"), "utf8");
+    assert.equal(/upgrade your account automatically|sign in once on the web vault/i.test(popupHtml + popupJs), false, "Obsolete Web Vault auto-upgrade wording must be removed");
+    assert.equal(/\bonclick\s*=/i.test(popupHtml + popupJs), false, "No inline onclick attributes allowed");
+    assert.ok(popupHtml.includes('id="lockedServerSwitchBox"'), "popup.html must include #lockedServerSwitchBox inside #lockedView");
+    assert.ok(popupHtml.includes('id="btnLockedPresetCloud"'));
+    assert.ok(popupHtml.includes('id="btnLockedPresetLocal"'));
+    assert.ok(popupHtml.includes('id="lockedServerUrlInput"'));
+    assert.ok(popupHtml.includes('id="btnLockedSaveServerUrl"'));
+    assert.ok(popupHtml.includes("?action=migrate-legacy"), "popup.html must point legacy link to /?action=migrate-legacy");
+
+    // 1. ?from=dropdown&tabId=42 resolves tab via chrome.tabs.get and forwards targetTabId on autofill
+    const sentMsgs = [];
+    const popTab = createPopupHarness({
+      locationSearch: "?from=dropdown&tabId=42",
+      tabsGetHandler: (tabId, cb) => {
+        assert.equal(tabId, 42);
+        cb({ id: 42, url: "https://shop.example/signin", windowId: 7 });
+      }
+    });
+    popTab.setSendMessageResponder((msg, cb) => {
+      sentMsgs.push(msg);
+      if (msg.action === "getServerUrl") return cb({ success: true, serverUrl: "https://au1password.onrender.com" });
+      if (msg.action === "getAutoLockMins") return cb({ success: true, autoLockMins: 15 });
+      if (msg.action === "getStatus") return cb({ success: true, data: { unlocked: true, mode: "multi_user", user_count: 1 } });
+      if (msg.action === "getItems") return cb({ success: true, items: [] });
+      if (msg.action === "getSyncStatus") return cb({ success: true, data: {} });
+      if (msg.action === "getRecoveryState") return cb({ success: true, state: null, twofa_enabled: false });
+      if (msg.action === "autofill") return cb({ success: true, data: { filled: true } });
+      return cb({ success: false });
+    });
+    popTab.sandbox.loadVaultData();
+    assert.equal(popTab.getEl("activeSiteHost").textContent, "shop.example");
+    popTab.sandbox.autofillCredentials("item_1");
+    const afMsg = sentMsgs.find(m => m.action === "autofill");
+    assert.ok(afMsg, "Expected autofill message");
+    assert.equal(afMsg.targetTabId, 42);
+
+    // 2. Locked server switcher & uninitialized local server (user_count=0, exists=false) & unsupported_zk_server & 401 non-enumerating legacy hint
+    let currentServer = "https://au1password.onrender.com";
+    let statusPayload = { unlocked: false, exists: true, user_count: 2 }; // Old server omitting mode
+    const pop = createPopupHarness({ localStorageInitial: { lastUsername: "remembered_alice" } });
+    pop.setSendMessageResponder((msg, cb) => {
+      if (msg.action === "getServerUrl") return cb({ success: true, serverUrl: currentServer });
+      if (msg.action === "getAutoLockMins") return cb({ success: true, autoLockMins: 15 });
+      if (msg.action === "getStatus") return cb({ success: true, data: statusPayload, serverUrl: currentServer });
+      if (msg.action === "setServerUrl") {
+        currentServer = msg.serverUrl;
+        if (currentServer === "http://127.0.0.1:8765") {
+          statusPayload = { unlocked: false, exists: true, user_count: 0, mode: "single_user", zk_supported: true };
+        } else {
+          statusPayload = { unlocked: false, exists: true, user_count: 2, mode: "multi_user", zk_supported: true };
+        }
+        return cb({ success: true, serverUrl: currentServer });
+      }
+      if (msg.action === "unlock") {
+        if (currentServer === "https://au1password.onrender.com" && msg.username === "legacy_test") {
+          return cb({ success: false, unsupported_zk_server: true, serverUrl: currentServer });
+        }
+        return cb({ success: false, error: "Invalid username or authentication proof" });
+      }
+      return cb({ success: false });
+    });
+
+    // hideUnlockNotices clears textContent too
+    pop.sandbox.showUnlockError("Stale 2FA text");
+    assert.equal(pop.getEl("popupUnlockError").textContent, "Stale 2FA text");
+    pop.sandbox.hideUnlockNotices();
+    assert.equal(pop.getEl("popupUnlockError").textContent, "");
+    assert.equal(pop.getEl("popupUnlockError").style.display, "none");
+
+    // unsupported_zk_server error reveals #lockedServerSwitchBox
+    pop.sandbox.loadVaultData();
+    pop.getEl("popupUsername").value = "legacy_test";
+    pop.getEl("popupMasterPass").value = "Pass!12345678";
+    pop.sandbox.handlePopupUnlock({ preventDefault() {} });
+    assert.ok(pop.getEl("popupUnlockError").textContent.length > 0);
+    assert.equal(pop.getEl("lockedServerSwitchBox").style.display, "block", "unsupported_zk_server should expose inline locked server switcher");
+
+    // Switch to Local 8765 while locked -> single-user hides username box
+    pop.getEl("btnLockedPresetLocal").click();
+    assert.equal(currentServer, "http://127.0.0.1:8765");
+    assert.equal(pop.getEl("currentServerLabel").textContent, "http://127.0.0.1:8765");
+    assert.equal(pop.getEl("usernameInputWrapper").style.display, "none");
+    assert.equal(pop.getEl("rememberedAccountBox").style.display, "none");
+
+    // Custom URL save in locked server switcher
+    pop.getEl("lockedServerUrlInput").value = "https://vault.custom.example";
+    pop.getEl("btnLockedSaveServerUrl").click();
+    assert.equal(currentServer, "https://vault.custom.example");
+    assert.equal(pop.getEl("linkLegacyUpgrade").href, "https://vault.custom.example/?action=migrate-legacy");
+
+    // Multi-user 401 failure shows non-enumerating Migrate Legacy Vault link
+    pop.getEl("popupUsername").value = "alice";
+    pop.getEl("popupMasterPass").value = "WrongPass!123";
+    pop.sandbox.handlePopupUnlock({ preventDefault() {} });
+    assert.equal(pop.getEl("legacyUpgradeBox").style.display, "block");
+    assert.equal(pop.getEl("linkLegacyUpgrade").href, "https://vault.custom.example/?action=migrate-legacy");
+
+    // Uninitialized local server (user_count=0, exists=false) does NOT enter single-user unlock mode and guides to Create Account
+    statusPayload = { unlocked: false, exists: false, user_count: 0, mode: "single_user", zk_supported: true };
+    pop.sandbox.loadVaultData();
+    assert.equal(pop.getEl("usernameInputWrapper").style.display, "block");
+    assert.match(pop.getEl("unlockSubtitle").textContent, /create account/i);
+
+    // Explicit lock followed by switching from single-user to multi-user MUST still refresh server status & restore username box
+    statusPayload = { unlocked: false, exists: true, user_count: 0, mode: "single_user", zk_supported: true };
+    pop.sandbox.loadVaultData();
+    assert.equal(pop.getEl("usernameInputWrapper").style.display, "none");
+    pop.sandbox.handleLockVault();
+    pop.getEl("btnLockedPresetCloud").click();
+    assert.equal(currentServer, "https://au1password.onrender.com");
+    assert.equal(pop.getEl("rememberedAccountBox").style.display, "flex");
+    pop.getEl("btnSwitchAccount").click();
+    assert.equal(pop.getEl("usernameInputWrapper").style.display, "block");
+  });
+
+  await test("autofill: interactive locked dropdown CTA (isTrusted), vaultUnlocked live refresh, container capture & metadata-only save banner", async () => {
+    const hostileHost = 'app"><img src=x>.example';
+    const af = createAutofillHarness({
+      origin: "https://app.example",
+      href: "https://app.example/login",
+      hostname: hostileHost
+    });
+
+    const targetInput = makeMockElement("input");
+    targetInput.type = "email";
+    const targetBadge = makeMockElement("div");
+
+    // 1. Locked dropdown in EN -> shows interactive Sign in / Unlock Au1Password button + escaped host
+    let loginsResponder = (_msg, cb) => cb({ success: false, locked: true, error: "Vault is locked" });
+    af.setSendMessageResponder((msg, cb) => {
+      if (msg.action === "getLoginsForHost") return loginsResponder(msg, cb);
+      return cb({ success: true });
+    });
+
+    af.exports.toggleDropdown(targetInput, targetBadge);
+    const ddLockedEn = af.appendedToBody.filter(el => el.className === "au1-autofill-dropdown").pop();
+    assert.ok(ddLockedEn, "Expected locked dropdown");
+    const lockedTextEn = ddLockedEn.children.map(c => c.innerHTML || c.textContent).join("\n");
+    assert.ok(lockedTextEn.includes("Au1Password is Locked"));
+    assert.equal(lockedTextEn.includes("<img src=x>"), false, "Host in locked CTA must be HTML-escaped");
+    assert.ok(lockedTextEn.includes("&lt;img src=x&gt;.example"));
+
+    const findUnlockBtn = (root) => {
+      for (const ch of root.children || []) {
+        if (ch.className === "au1-dd-unlock-btn") return ch;
+        const nested = findUnlockBtn(ch);
+        if (nested) return nested;
+      }
+      return null;
+    };
+    const unlockBtnEn = findUnlockBtn(ddLockedEn);
+    assert.ok(unlockBtnEn, "Locked dropdown must render .au1-dd-unlock-btn");
+
+    // Untrusted click must NOT send openUnlockPopup
+    const msgsBeforeClick = af.sentMessages.length;
+    unlockBtnEn.click({ isTrusted: false });
+    assert.equal(af.sentMessages.length, msgsBeforeClick, "Untrusted click on unlock button must be ignored");
+
+    // Trusted click sends openUnlockPopup
+    unlockBtnEn.click({ isTrusted: true });
+    const openMsg = af.sentMessages.find(m => m.action === "openUnlockPopup");
+    assert.ok(openMsg, "Trusted click must send openUnlockPopup");
+    assert.equal(openMsg.host, hostileHost);
+
+    // 2. Receiving vaultUnlocked refreshes the open dropdown automatically
+    loginsResponder = (_msg, cb) => cb({
+      success: true,
+      locked: false,
+      matched: [{ id: "acc_1", title: "App Login", username: "alice@app.example" }]
+    });
+    const listener = af.getOnMessageListener();
+    listener({ action: "vaultUnlocked" }, {}, () => {});
+    const ddRefreshed = af.appendedToBody.filter(el => el.className === "au1-autofill-dropdown").pop();
+    assert.notEqual(ddRefreshed, ddLockedEn, "vaultUnlocked must re-render fresh dropdown");
+    const refreshedHtml = ddRefreshed.children.map(c => c.innerHTML || "").join("\n");
+    assert.ok(refreshedHtml.includes("App Login"), "Refreshed dropdown must display saved login immediately");
+
+    // 3. Thai locked dropdown parity
+    af.chromeMock.storage.local.set({ extLang: "th" });
+    loginsResponder = (_msg, cb) => cb({ success: false, locked: true, error: "Vault is locked" });
+    af.exports.toggleDropdown(targetInput, targetBadge); // close open
+    af.exports.toggleDropdown(targetInput, targetBadge); // open fresh in TH
+    const ddLockedTh = af.appendedToBody.filter(el => el.className === "au1-autofill-dropdown").pop();
+    const unlockBtnTh = findUnlockBtn(ddLockedTh);
+    assert.ok(unlockBtnTh.textContent.includes("เข้าสู่ระบบ / ปลดล็อก Au1Password"));
+
+    // 4. Container-aware capture: Continue button captures, Show Password toggle ignored, untrusted ignored
+    af.chromeMock.storage.local.set({ extLang: "en" });
+    af.sentMessages.length = 0;
+    const spaPass = makeMockElement("input");
+    spaPass.type = "password";
+    spaPass.value = "SpaPass!99";
+    const spaUser = makeMockElement("input");
+    spaUser.type = "email";
+    spaUser.value = "spa@app.example";
+    const spaContainer = makeMockElement("div");
+    spaContainer.querySelectorAll = (sel) => {
+      if (sel.includes('type="password"') && !sel.includes(':not([type="password"])')) return [spaPass];
+      if (sel.includes(':not([type="password"])')) return [spaUser];
+      return [];
+    };
+
+    const togglePwBtn = makeMockElement("button");
+    togglePwBtn.type = "button";
+    togglePwBtn.setAttribute("aria-label", "Show password");
+    togglePwBtn.closest = (sel) => {
+      if (sel.includes("button")) return togglePwBtn;
+      if (sel.includes("login-card") || sel === "form") return spaContainer;
+      return null;
+    };
+    af.triggerDocumentEvent("click", { isTrusted: true, target: togglePwBtn });
+    assert.equal(af.sentMessages.some(m => m.action === "captureLoginCandidate"), false, "Show-password toggle must not capture candidate");
+
+    const continueBtn = makeMockElement("button");
+    continueBtn.type = "button";
+    continueBtn.innerText = "Continue";
+    continueBtn.closest = (sel) => {
+      if (sel.includes("button")) return continueBtn;
+      if (sel.includes("login-card") || sel === "form") return spaContainer;
+      return null;
+    };
+    af.triggerDocumentEvent("click", { isTrusted: false, target: continueBtn });
+    assert.equal(af.sentMessages.some(m => m.action === "captureLoginCandidate"), false, "Untrusted Continue click must not capture");
+
+    af.triggerDocumentEvent("click", { isTrusted: true, target: continueBtn });
+    const capMsg = af.sentMessages.find(m => m.action === "captureLoginCandidate");
+    assert.ok(capMsg, "Trusted Continue click in credential container must send captureLoginCandidate");
+    assert.equal(capMsg.creds.username, "spa@app.example");
+    assert.equal(capMsg.creds.password, "SpaPass!99");
+
+    // Revealed password toggle (type="text" + data-au1-pw="true") must still capture password & preserve username
+    af.sentMessages.length = 0;
+    spaPass.setAttribute("data-au1-pw", "true");
+    spaPass.type = "text";
+    spaPass.value = "RevealedSpa!88";
+    af.triggerDocumentEvent("click", { isTrusted: true, target: continueBtn });
+    const capRevealed = af.sentMessages.find(m => m.action === "captureLoginCandidate");
+    assert.ok(capRevealed, "Revealed password field with data-au1-pw must still capture on Continue");
+    assert.equal(capRevealed.creds.username, "spa@app.example");
+    assert.equal(capRevealed.creds.password, "RevealedSpa!88");
+
+    // 5. Metadata-only #au1-save-banner with locked-vault recovery, isTrusted guards & dismiss/never
+    af.sentMessages.length = 0;
+    let commitLocked = true;
+    af.setSendMessageResponder((msg, cb) => {
+      if (msg.action === "commitPendingLoginSave") {
+        if (commitLocked) return cb({ success: false, locked: true, error: "Vault is locked" });
+        return cb({ success: true });
+      }
+      return cb({ success: true });
+    });
+    af.exports.showSmartSaveBanner({
+      eligible: true,
+      actionType: "new",
+      host: "app.example",
+      username: "spa@app.example",
+      title: "App",
+      locked: false
+    });
+    const confirmBtn = af.byId.get("btnConfirmAu1Save");
+    const ignoreBtn = af.byId.get("btnIgnoreAu1Save");
+    const dismissBtn = af.byId.get("btnDismissAu1Save");
+
+    confirmBtn.click({ isTrusted: false });
+    assert.equal(af.sentMessages.length, 0, "Untrusted Save click ignored");
+
+    confirmBtn.click({ isTrusted: true });
+    assert.equal(af.sentMessages[0].action, "commitPendingLoginSave");
+    const lockedRow = af.byId.get("au1SaveLockedRow");
+    assert.equal(lockedRow.style.display, "flex", "Locked commit failure must reveal inline unlock recovery");
+    const inlineUnlockBtn = af.byId.get("btnUnlockAu1Save");
+    inlineUnlockBtn.click({ isTrusted: true });
+    assert.ok(af.sentMessages.some(m => m.action === "openUnlockPopup"));
+
+    ignoreBtn.click({ isTrusted: false });
+    assert.equal(af.sentMessages.some(m => m.action === "dismissPendingLoginSave"), false);
+    ignoreBtn.click({ isTrusted: true });
+    assert.ok(af.sentMessages.some(m => m.action === "dismissPendingLoginSave" && m.neverForSite === true));
+
+    af.exports.showSmartSaveBanner({
+      eligible: true,
+      actionType: "update",
+      host: "app.example",
+      username: "spa@app.example",
+      title: "App",
+      locked: false
+    });
+    dismissBtn.click({ isTrusted: true });
+    assert.ok(af.sentMessages.some(m => m.action === "dismissPendingLoginSave" && m.neverForSite === false));
+
+    // 6. checkPendingLoginSave suppresses on visible error and waits during 2FA OTP
+    af.sentMessages.length = 0;
+    const errBox = makeMockElement("div");
+    errBox.innerText = "Invalid password";
+    const visPass = makeMockElement("input");
+    visPass.type = "password";
+    af.setQuerySelectorAll((sel) => {
+      if (sel.includes('type="password"') && !sel.includes(':not([type="password"])')) return [visPass];
+      if (sel.includes('[role="alert"]')) return [errBox];
+      return [];
+    });
+    listener({ action: "checkPendingLoginSave" }, {}, () => {});
+    const failOutcomeMsg = af.sentMessages.find(m => m.action === "getPendingLoginSave");
+    assert.equal(failOutcomeMsg?.outcome, "failed", "Visible password + visible error must report outcome=failed");
+
+    af.sentMessages.length = 0;
+    const visOtp = makeMockElement("input");
+    visOtp.autocomplete = "one-time-code";
+    af.setQuerySelectorAll((sel) => {
+      if (sel.includes("one-time-code")) return [visOtp];
+      return [];
+    });
+    listener({ action: "checkPendingLoginSave" }, {}, () => {});
+    const otpOutcomeMsg = af.sentMessages.find(m => m.action === "getPendingLoginSave");
+    assert.equal(otpOutcomeMsg?.outcome, "pending_2fa", "Missing password + visible OTP must report outcome=pending_2fa");
+
+    // 7. openUnlockPopup calls chrome.action.openPopup first when available (without windows.create)
+    const bgOpen = createBackgroundHarness();
+    let openPopupCalledWith = null;
+    bgOpen.setOpenPopup(async (opts) => { openPopupCalledWith = opts; });
+    const primaryOpenRes = (await bgOpen.sendMessage({ action: "openUnlockPopup", host: "app.example" }, {
+      id: bgOpen.chromeMock.runtime.id,
+      url: "https://app.example/login",
+      tab: { id: 88, windowId: 12, url: "https://app.example/login" }
+    })).resp;
+    assert.equal(primaryOpenRes.success, true);
+    assert.equal(primaryOpenRes.launchedVia, "action_popup");
+    assert.deepEqual(JSON.parse(JSON.stringify(openPopupCalledWith)), { windowId: 12 });
+    assert.equal(bgOpen.windowsCreateCalls.length, 0);
+
+    // Rejects spoofed host / missing tab on openUnlockPopup
+    const spoofOpenRes = (await bgOpen.sendMessage({ action: "openUnlockPopup", host: "evil.example" }, {
+      id: bgOpen.chromeMock.runtime.id,
+      url: "https://app.example/login",
+      tab: { id: 88, windowId: 12, url: "https://app.example/login" }
+    })).resp;
+    assert.equal(spoofOpenRes.success, false);
   });
 
   console.log(`\nExtension Runtime QA Summary: ${passed} passed, ${failed} failed`);

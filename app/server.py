@@ -511,7 +511,11 @@ def prune_expired_sessions():
         expired_oauth = [k for k, v in oauth_states.items() if v.get("expires_at", 0) < now]
         for k in expired_oauth:
             oauth_states.pop(k, None)
-        expired_sess = [k for k, v in active_sessions.items() if now - v.get("token_created_at", now) > 86400]
+        expired_sess = [
+            k for k, v in active_sessions.items()
+            if (now - v.get("token_created_at", now) > 86400)
+            or (v.get("expires_at") is not None and now > v["expires_at"])
+        ]
         for k in expired_sess:
             active_sessions.pop(k, None)
         expired_recovery = [k for k, v in recovery_sessions.items() if v.get("expires_at", 0) < now]
@@ -1929,25 +1933,20 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
 
     def _validate_session_token(self) -> bool:
         """Enforce cryptographic Bearer Session Token for sensitive vault operations."""
-        token = self._extract_token()
-        if not token:
-            return False
-        with state_lock:
-            if token in active_sessions and active_sessions[token].get("unlocked"):
-                return True
-
-            if not current_session["unlocked"] or not current_session.get("session_token"):
-                return False
-
-            return secrets.compare_digest(token, current_session["session_token"])
+        return bool(self._get_active_session().get("unlocked"))
 
     def _get_active_session(self) -> dict:
         token = self._extract_token()
         if not token:
             return {}
+        now = time.time()
         with state_lock:
             if token in active_sessions:
-                return active_sessions[token]
+                sess = active_sessions[token]
+                if sess.get("expires_at") is not None and now > sess["expires_at"]:
+                    active_sessions.pop(token, None)
+                    return {}
+                return sess
             if (
                 current_session.get("unlocked")
                 and current_session.get("session_token")
@@ -2090,6 +2089,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         user_count = self._get_user_count()
         if user_count > 0 or has_valid_token:
             if not has_valid_token or not sess.get("unlocked"):
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return False, "", {}
+            if sess.get("zk_only") and not sess.get("username") and user_count > 0:
                 self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
                 return False, "", {}
             mode = "multi_user" if sess.get("username") else "single_user"
@@ -4309,6 +4311,8 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             status = {
                 "exists": exists or (user_count > 0),
                 "user_count": user_count,
+                "mode": "single_user" if user_count == 0 else "multi_user",
+                "zk_supported": True,
                 "file_path": str(vault_path),
                 "unlocked": bool(sess.get("unlocked")),
                 "username": sess.get("username"),
@@ -5212,6 +5216,53 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 "items": [],
                 "folders": empty_vault["folders"],
                 "message": "User registered and vault created successfully"
+            }, 200, origin)
+
+        elif url.path == "/api/auth/zk/local-session":
+            if not self._is_loopback_host():
+                self._send_json({"error": "Unauthorized: loopback host required"}, 401, origin)
+                return
+            origin_hdr = self.headers.get("Origin") or ""
+            if not origin_hdr:
+                self._send_json({"error": "Unauthorized: extension Origin required"}, 401, origin)
+                return
+            if not origin_hdr.startswith("chrome-extension://"):
+                self._send_json({"error": "Forbidden: chrome-extension Origin required"}, 403, origin)
+                return
+            if isinstance(body, dict) and "password" in body:
+                self._send_json({"error": "Password must not be sent to local-session"}, 400, origin)
+                return
+            if self._get_user_count() > 0:
+                self._send_json({"error": "Single-user local session is disabled in multi-user mode"}, 409, origin)
+                return
+
+            prune_expired_sessions()
+            now = time.time()
+            ttl_seconds = 3600
+            session_token = secrets.token_hex(32)
+            sess = {
+                "username": None,
+                "account_id": None,
+                "unlocked": True,
+                "zk_only": True,
+                "derived_key": None,
+                "salt": None,
+                "vault": None,
+                "session_token": session_token,
+                "token_created_at": now,
+                "expires_at": now + ttl_seconds,
+                "master_password": None,
+            }
+            with state_lock:
+                active_sessions[session_token] = sess
+
+            self._send_json({
+                "success": True,
+                "token": session_token,
+                "session_token": session_token,
+                "mode": "single_user",
+                "zk_only": True,
+                "expires_in": ttl_seconds,
             }, 200, origin)
 
         elif url.path == "/api/auth/zk/prelogin":

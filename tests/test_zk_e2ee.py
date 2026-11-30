@@ -151,6 +151,45 @@ def run_tests():
 
         # 1. Single-user loopback GET before init -> 404; untrusted Origin -> 403; no Origin & no token -> 401; non-loopback host -> 401
         try:
+            # 1a. /api/vault/status reports mode=single_user, zk_supported=True, exists=False before init
+            st_stat0, stat0 = _http_json(f"{su_base}/api/vault/status", "GET")
+            assert st_stat0 == 200
+            assert stat0.get("mode") == "single_user", f"Expected mode=single_user, got {stat0}"
+            assert stat0.get("zk_supported") is True, f"Expected zk_supported=True, got {stat0}"
+            assert stat0.get("user_count") == 0 and stat0.get("exists") is False, f"Unexpected pre-init status: {stat0}"
+
+            # 1b. POST /api/auth/zk/local-session security boundaries
+            st_ls_evil, _ = _http_json(f"{su_base}/api/auth/zk/local-session", "POST", {}, {"Origin": "https://evil.com"})
+            assert st_ls_evil == 403, f"Expected 403 for https://evil.com on local-session, got {st_ls_evil}"
+
+            st_ls_web, _ = _http_json(f"{su_base}/api/auth/zk/local-session", "POST", {}, {"Origin": "http://127.0.0.1:8765"})
+            assert st_ls_web == 403, f"Expected 403 for localhost web origin on local-session, got {st_ls_web}"
+
+            st_ls_empty, _ = _http_json(f"{su_base}/api/auth/zk/local-session", "POST", {})
+            assert st_ls_empty == 401, f"Expected 401 for empty Origin on local-session, got {st_ls_empty}"
+
+            st_ls_non_lb, _ = _http_json(
+                f"{su_base}/api/auth/zk/local-session",
+                "POST",
+                {},
+                {"Host": f"lan.example.com:{su_port}", **ext_origin},
+            )
+            assert st_ls_non_lb == 401, f"Expected 401 for non-loopback Host on local-session, got {st_ls_non_lb}"
+
+            st_ls_pw, _ = _http_json(
+                f"{su_base}/api/auth/zk/local-session",
+                "POST",
+                {"password": "must-never-send-password"},
+                ext_origin,
+            )
+            assert st_ls_pw == 400, f"Expected 400 when password field passed to local-session, got {st_ls_pw}"
+
+            st_ls_ok, ls_res = _http_json(f"{su_base}/api/auth/zk/local-session", "POST", {}, ext_origin)
+            assert st_ls_ok == 200 and ls_res.get("token") and ls_res.get("zk_only") is True and ls_res.get("mode") == "single_user", (
+                f"Expected valid single-user local-session token, got {st_ls_ok} {ls_res}"
+            )
+            su_bearer = {"Authorization": f"Bearer {ls_res['token']}"}
+
             st_404, _ = _http_json(f"{su_base}/api/vault/blob", "GET", None, ext_origin)
             assert st_404 == 404, f"Expected 404 before init, got {st_404}"
 
@@ -168,16 +207,36 @@ def run_tests():
             )
             assert st_non_lb == 401, f"Expected 401 on non-loopback Host without Bearer, got {st_non_lb}"
 
-            # PUT encrypted blob on single-user loopback
+            # PUT encrypted blob using local-session Bearer token (like MV3 SW)
             su_mat = _make_zk_material("LocalVaultPass!1", items=[{"id": "su1", "title": "Loopback Item", "password": "p1"}])
             st_put, put_res = _http_json(
                 f"{su_base}/api/vault/blob",
                 "PUT",
                 {"envelope": su_mat["envelope"]},
-                ext_origin,
+                {**ext_origin, **su_bearer},
             )
             assert st_put == 200 and put_res.get("etag") and put_res.get("mode") == "single_user", f"Single-user PUT failed: {st_put} {put_res}"
             etag1 = put_res["etag"]
+
+            # GET /api/vault/blob WITHOUT Origin header (real Chrome MV3 SW GET omits Origin!) succeeds with local-session Bearer token
+            st_get_bearer, get_res_bearer = _http_json(f"{su_base}/api/vault/blob", "GET", None, su_bearer)
+            assert st_get_bearer == 200 and get_res_bearer.get("etag") == etag1 and get_res_bearer.get("mode") == "single_user", (
+                f"Expected 200 for local-session Bearer GET without Origin, got {st_get_bearer} {get_res_bearer}"
+            )
+            dec_su_bearer, _, _ = decrypt_vault(get_res_bearer["envelope"], key=su_mat["k_vault"])
+            assert dec_su_bearer["items"][0]["title"] == "Loopback Item"
+
+            # Unauthenticated GET /api/vault/blob without Origin and without Bearer STILL returns 401
+            st_no_auth_after, _ = _http_json(f"{su_base}/api/vault/blob", "GET")
+            assert st_no_auth_after == 401, f"Expected 401 without Origin/Bearer after init, got {st_no_auth_after}"
+
+            # local-session zk_only token must remain blocked from plaintext /api/vault/items (403)
+            st_su_items, _ = _http_json(f"{su_base}/api/vault/items", "GET", None, su_bearer)
+            assert st_su_items == 403, f"Expected 403 on /api/vault/items for local-session zk_only token, got {st_su_items}"
+
+            # Status after init reports exists=True, mode=single_user, zk_supported=True
+            st_stat1, stat1 = _http_json(f"{su_base}/api/vault/status", "GET")
+            assert st_stat1 == 200 and stat1.get("exists") is True and stat1.get("mode") == "single_user" and stat1.get("zk_supported") is True
 
             st_get, get_res = _http_json(f"{su_base}/api/vault/blob", "GET", None, ext_origin)
             assert st_get == 200 and get_res.get("etag") == etag1 and get_res.get("mode") == "single_user"
@@ -342,6 +401,19 @@ def run_tests():
             # Unauthenticated GET/PUT in multi-user mode (even with chrome-extension origin) -> 401
             st_ua1, _ = _http_json(f"{mu_base}/api/vault/blob", "GET", None, {"Origin": "chrome-extension://abcdefghijklmnop"})
             assert st_ua1 == 401, f"Multi-user mode leaked blob to unauthenticated chrome-extension origin: {st_ua1}"
+
+            # Multi-user status reports mode=multi_user, zk_supported=True, and local-session rejects user_count > 0
+            st_mu_stat, mu_stat = _http_json(f"{mu_base}/api/vault/status", "GET")
+            assert st_mu_stat == 200 and mu_stat.get("mode") == "multi_user" and mu_stat.get("zk_supported") is True, (
+                f"Expected mode=multi_user and zk_supported=True, got {mu_stat}"
+            )
+            st_mu_ls, _ = _http_json(
+                f"{mu_base}/api/auth/zk/local-session",
+                "POST",
+                {},
+                {"Origin": "chrome-extension://abcdefghijklmnop"},
+            )
+            assert st_mu_ls in (403, 409), f"Expected 403 or 409 for local-session when user_count > 0, got {st_mu_ls}"
 
             # Bob gets Bob's blob only, Alice's item never appears
             st_gb, res_gb = _http_json(f"{mu_base}/api/vault/blob", "GET", None, bob_hdr)

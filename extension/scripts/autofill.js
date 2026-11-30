@@ -27,7 +27,10 @@
   }
 
   const BADGE_ATTR = "data-au1-injected";
+  const PW_ATTR = "data-au1-pw";
+  const PASSWORD_INPUT_SELECTOR = `input[type="password"], input[${PW_ATTR}="true"]`;
   let activeDropdown = null;
+  let lastDropdownTrigger = null;
   let afLang = "en";
 
   const AU1_AF_I18N = {
@@ -43,6 +46,9 @@
       err_ext_conn: "Extension Connection Error",
       vault_locked_offline: "Vault Locked or Offline",
       unlock_dropdown_hint: "Open Au1Password extension icon to unlock with Master Password.",
+      locked_cta_title: "Au1Password is Locked",
+      locked_cta_sub: "Sign in to unlock saved logins for {host}",
+      locked_cta_btn: "Sign in / Unlock Au1Password",
       no_logins_for_host: "No logins for {host}",
       add_item_domain_hint: "Add an item in Au1Password with URL containing this domain.",
       dropdown_logins_header: "Au1Password Logins ({count})",
@@ -57,6 +63,9 @@
       save_btn: "Save",
       never_btn: "Never",
       no_username: "No username",
+      save_locked_hint: "Vault is locked — unlock to save",
+      unlock_btn_short: "Unlock",
+      save_expired: "Save prompt expired. Please log in again.",
       save_failed_prefix: "Save failed: {err}",
       save_failed_default: "Failed to save password",
       pw_saved: "Password Saved to Au1Password!"
@@ -73,6 +82,9 @@
       err_ext_conn: "การเชื่อมต่อส่วนขยายขัดข้อง",
       vault_locked_offline: "คลังถูกล็อกหรือออฟไลน์",
       unlock_dropdown_hint: "เปิดไอคอนส่วนขยาย Au1Password เพื่อปลดล็อกด้วยรหัสผ่านหลัก",
+      locked_cta_title: "Au1Password ถูกล็อกอยู่",
+      locked_cta_sub: "เข้าสู่ระบบเพื่อใช้รหัสผ่านสำหรับ {host}",
+      locked_cta_btn: "เข้าสู่ระบบ / ปลดล็อก Au1Password",
       no_logins_for_host: "ไม่พบข้อมูลเข้าสู่ระบบสำหรับ {host}",
       add_item_domain_hint: "เพิ่มรายการใน Au1Password ที่มี URL ของเว็บไซต์นี้",
       dropdown_logins_header: "บัญชี Au1Password ({count})",
@@ -87,6 +99,9 @@
       save_btn: "บันทึก",
       never_btn: "ไม่ใช่ตอนนี้",
       no_username: "ไม่มีชื่อผู้ใช้",
+      save_locked_hint: "คลังถูกล็อกอยู่ — ปลดล็อกเพื่อบันทึก",
+      unlock_btn_short: "ปลดล็อก",
+      save_expired: "คำขอบันทึกหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง",
       save_failed_prefix: "บันทึกไม่สำเร็จ: {err}",
       save_failed_default: "ไม่สามารถบันทึกรหัสผ่านได้",
       pw_saved: "บันทึกรหัสผ่านใน Au1Password แล้ว!"
@@ -289,10 +304,20 @@
   window.addEventListener("scroll", scheduleBadgeReposition, { passive: true });
   window.addEventListener("resize", scheduleBadgeReposition, { passive: true });
 
+  function markPasswordInput(input) {
+    if (!input || input.tagName !== "INPUT") return false;
+    if ((input.type || "").toLowerCase() === "password") {
+      input.setAttribute?.(PW_ATTR, "true");
+      return true;
+    }
+    return Boolean(input.hasAttribute?.(PW_ATTR));
+  }
+
   // Inject floating shield badge aligned to input right edge
   function injectBadge(input) {
     if (input.hasAttribute(BADGE_ATTR)) return;
     input.setAttribute(BADGE_ATTR, "true");
+    markPasswordInput(input);
 
     const badge = document.createElement("div");
     badge.className = "au1-field-badge";
@@ -374,6 +399,14 @@
   window.addEventListener("scroll", () => closeDropdown(), { passive: true });
 
   // Show dropdown with matched credentials
+  function refreshOpenDropdown() {
+    if (activeDropdown && lastDropdownTrigger && lastDropdownTrigger.input?.isConnected) {
+      const { input, badge } = lastDropdownTrigger;
+      closeDropdown();
+      toggleDropdown(input, badge);
+    }
+  }
+
   function toggleDropdown(input, badge) {
     if (activeDropdown) {
       closeDropdown();
@@ -381,6 +414,7 @@
     }
 
     if (!window.chrome?.runtime?.id) return;
+    lastDropdownTrigger = { input, badge };
     const host = window.location.hostname;
     chrome.runtime.sendMessage({ action: "getLoginsForHost", host }, (res) => {
       const runtimeErr = chrome.runtime.lastError;
@@ -410,7 +444,49 @@
       dd.addEventListener("click", (e) => e.stopPropagation());
 
       if (runtimeErr || !res || !res.success) {
-        const errTitle = runtimeErr ? afT("err_ext_conn") : afT("vault_locked_offline");
+        const isRuntimeErr = Boolean(runtimeErr);
+        const isLocked = !isRuntimeErr && Boolean(res?.locked === true || /vault is locked|session expired/i.test(res?.error || ""));
+        if (isLocked) {
+          const lockedBox = document.createElement("div");
+          lockedBox.style.padding = "12px";
+          lockedBox.style.textAlign = "center";
+          lockedBox.style.color = "#94a3b8";
+          lockedBox.innerHTML = `
+            <div style="font-weight: 600; color: #f43f5e; margin-bottom: 4px;">${escapeHtml(afT("locked_cta_title"))}</div>
+            <div style="font-size: 11px; margin-bottom: 8px;">${escapeHtml(afT("locked_cta_sub", { host }))}</div>
+          `;
+          const unlockBtn = document.createElement("button");
+          unlockBtn.type = "button";
+          unlockBtn.className = "au1-dd-unlock-btn";
+          unlockBtn.textContent = afT("locked_cta_btn");
+          Object.assign(unlockBtn.style, {
+            width: "100%",
+            padding: "7px 10px",
+            background: "#3b82f6",
+            border: "none",
+            color: "#ffffff",
+            borderRadius: "6px",
+            fontSize: "12px",
+            fontWeight: "700",
+            cursor: "pointer"
+          });
+          unlockBtn.addEventListener("click", (e) => {
+            if (!e || !e.isTrusted) return;
+            e.preventDefault();
+            e.stopPropagation();
+            chrome.runtime.sendMessage({ action: "openUnlockPopup", host: window.location.hostname }, (openRes) => {
+              if (chrome.runtime.lastError || !openRes?.success) {
+                showInlineToast(chrome.runtime.lastError?.message || openRes?.error || afT("unlock_dropdown_hint"), true);
+              }
+            });
+          });
+          lockedBox.appendChild(unlockBtn);
+          dd.appendChild(lockedBox);
+          appendGeneratorControls(dd, input);
+          document.body.appendChild(dd);
+          return;
+        }
+        const errTitle = isRuntimeErr ? afT("err_ext_conn") : afT("vault_locked_offline");
         const errDetail = runtimeErr?.message
           ? runtimeErr.message
           : (res?.error ? res.error : afT("unlock_dropdown_hint"));
@@ -698,6 +774,18 @@
       sendResponse({ success: true, lang: afLang });
       return;
     }
+    if (msg.action === "vaultUnlocked") {
+      refreshOpenDropdown();
+      const lockedRow = document.getElementById("au1SaveLockedRow");
+      if (lockedRow) lockedRow.style.display = "none";
+      sendResponse({ success: true });
+      return;
+    }
+    if (msg.action === "checkPendingLoginSave") {
+      checkAndShowPendingSave();
+      sendResponse({ success: true });
+      return;
+    }
     if (msg.action === "fillCredentials") {
       if (msg.lang === "th" || msg.lang === "en") setAutofillLanguage(msg.lang);
       const requestedHost = typeof msg.host === "string" ? msg.host.toLowerCase() : "";
@@ -897,8 +985,18 @@
   }
 
   // ==============================================================================
-  // SMART SAVE / UPDATE FLOATING BANNER (Form Submit Interceptor)
+  // SMART SAVE / UPDATE FLOATING BANNER & POST-LOGIN DETECTOR
   // ==============================================================================
+  let lastCredentialState = { container: null, username: "", password: "", updatedAt: 0 };
+  let lastCaptureSignature = "";
+  let lastCaptureAt = 0;
+  let activeSpaObserver = null;
+  let activeSpaPoll = null;
+  let activeSpaTimeout = null;
+  let activeSpaMutationTimer = null;
+  let activeSpaRouteListener = null;
+  let activeSpaToken = 0;
+
   function showSmartSaveBanner(suggestion) {
     const existing = document.getElementById("au1-save-banner");
     if (existing) existing.remove();
@@ -924,6 +1022,7 @@
     const isUpdate = suggestion.actionType === "update";
     const titleText = afT(isUpdate ? "update_pw_title" : "save_pw_title");
     const actionBtnText = afT(isUpdate ? "update_btn" : "save_btn");
+    const isLegacyDirectSave = typeof suggestion.password === "string" && suggestion.password.length > 0;
 
     banner.innerHTML = `
       <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 8px;">
@@ -936,19 +1035,26 @@
           </svg>
           <span style="font-size: 13px; font-weight: 700; color: #f4f4f5;">${escapeHtml(titleText)}</span>
         </div>
-        <button id="btnDismissAu1Save" style="background: transparent; border: none; color: #64748b; font-size: 16px; cursor: pointer; padding: 0 4px;">&times;</button>
+        <button id="btnDismissAu1Save" type="button" style="background: transparent; border: none; color: #64748b; font-size: 16px; cursor: pointer; padding: 0 4px;">&times;</button>
       </div>
 
-      <div style="font-size: 12px; color: #94a3b8; margin-bottom: 12px; line-height: 1.4;">
+      <div style="font-size: 12px; color: #94a3b8; margin-bottom: 10px; line-height: 1.4;">
         <div style="color: #cbd5e1; font-weight: 600;">${escapeHtml(suggestion.username || afT("no_username"))}</div>
         <div style="font-size: 11px; color: #64748b;">${escapeHtml(suggestion.host)}</div>
       </div>
 
+      <div id="au1SaveLockedRow" style="display: ${suggestion.locked ? "flex" : "none"}; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; margin-bottom: 10px; border-radius: 6px; background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.35); color: #fde68a; font-size: 11px;">
+        <span>${escapeHtml(afT("save_locked_hint"))}</span>
+        <button id="btnUnlockAu1Save" type="button" style="padding: 3px 8px; background: #3b82f6; border: none; color: #ffffff; border-radius: 4px; font-size: 11px; font-weight: 700; cursor: pointer; white-space: nowrap;">
+          ${escapeHtml(afT("unlock_btn_short"))}
+        </button>
+      </div>
+
       <div style="display: flex; gap: 8px;">
-        <button id="btnConfirmAu1Save" style="flex: 1; padding: 7px 12px; background: #3b82f6; border: none; color: #ffffff; border-radius: 6px; font-size: 12px; font-weight: 700; cursor: pointer;">
+        <button id="btnConfirmAu1Save" type="button" style="flex: 1; padding: 7px 12px; background: #3b82f6; border: none; color: #ffffff; border-radius: 6px; font-size: 12px; font-weight: 700; cursor: pointer;">
           ${escapeHtml(actionBtnText)}
         </button>
-        <button id="btnIgnoreAu1Save" style="padding: 7px 12px; background: #131622; border: 1px solid #1e2638; color: #94a3b8; border-radius: 6px; font-size: 12px; cursor: pointer;">
+        <button id="btnIgnoreAu1Save" type="button" style="padding: 7px 12px; background: #131622; border: 1px solid #1e2638; color: #94a3b8; border-radius: 6px; font-size: 12px; cursor: pointer;">
           ${escapeHtml(afT("never_btn"))}
         </button>
       </div>
@@ -956,11 +1062,71 @@
 
     document.body.appendChild(banner);
 
-    document.getElementById("btnDismissAu1Save").onclick = () => banner.remove();
-    document.getElementById("btnIgnoreAu1Save").onclick = () => banner.remove();
+    const lockedRowEl = document.getElementById("au1SaveLockedRow");
+    const unlockBtnEl = document.getElementById("btnUnlockAu1Save");
 
-    document.getElementById("btnConfirmAu1Save").addEventListener("click", (e) => {
+    document.getElementById("btnDismissAu1Save")?.addEventListener("click", (e) => {
+      if (e && e.isTrusted === false) return;
+      if (!isLegacyDirectSave && window.chrome?.runtime?.id) {
+        chrome.runtime.sendMessage({ action: "dismissPendingLoginSave", neverForSite: false }, () => {});
+      }
+      banner.remove();
+    });
+
+    document.getElementById("btnIgnoreAu1Save")?.addEventListener("click", (e) => {
       if (!e || !e.isTrusted) return;
+      if (!isLegacyDirectSave && window.chrome?.runtime?.id) {
+        chrome.runtime.sendMessage({ action: "dismissPendingLoginSave", neverForSite: true }, () => {});
+      }
+      banner.remove();
+    });
+
+    unlockBtnEl?.addEventListener("click", (e) => {
+      if (!e || !e.isTrusted) return;
+      e.preventDefault();
+      e.stopPropagation();
+      chrome.runtime.sendMessage({ action: "openUnlockPopup", host: window.location.hostname }, () => {});
+    });
+
+    const showSavedBannerConfirmation = () => {
+      const savedText = afT("pw_saved");
+      banner.innerHTML = `
+        <div style="display: flex; align-items: center; gap: 8px; color: #3b82f6; font-weight: 700; font-size: 12.5px; padding: 4px 0;">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#3b82f6" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
+          <span>${escapeHtml(savedText)}</span>
+        </div>
+      `;
+      showInlineToast(savedText);
+      setTimeout(() => banner.remove(), 2200);
+    };
+
+    document.getElementById("btnConfirmAu1Save")?.addEventListener("click", (e) => {
+      if (!e || !e.isTrusted) return;
+      if (!isLegacyDirectSave) {
+        chrome.runtime.sendMessage({ action: "commitPendingLoginSave" }, (resp) => {
+          if (chrome.runtime.lastError) {
+            showInlineToast(afT("save_failed_prefix", { err: chrome.runtime.lastError.message }), true);
+            return;
+          }
+          if (resp && resp.locked) {
+            if (lockedRowEl) lockedRowEl.style.display = "flex";
+            showInlineToast(afT("save_locked_hint"), true);
+            return;
+          }
+          if (resp && resp.expired) {
+            showInlineToast(afT("save_expired"), true);
+            banner.remove();
+            return;
+          }
+          if (!resp || !resp.success) {
+            showInlineToast(afT("save_failed_prefix", { err: resp?.error || afT("save_failed_default") }), true);
+            return;
+          }
+          showSavedBannerConfirmation();
+        });
+        return;
+      }
+
       const pageUrl = (window.location.origin && window.location.origin !== "null")
         ? window.location.origin
         : window.location.href;
@@ -982,22 +1148,18 @@
           showInlineToast(afT("save_failed_prefix", { err: errMsg }), true);
           return;
         }
-        const savedText = afT("pw_saved");
-        banner.innerHTML = `
-          <div style="display: flex; align-items: center; gap: 8px; color: #3b82f6; font-weight: 700; font-size: 12.5px; padding: 4px 0;">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#3b82f6" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-            <span>${escapeHtml(savedText)}</span>
-          </div>
-        `;
-        showInlineToast(savedText);
-        setTimeout(() => banner.remove(), 2200);
+        showSavedBannerConfirmation();
       });
     });
   }
 
   // Detect username field with intelligent priority
   function detectUsernameInput(form) {
-    const inputs = Array.from(form.querySelectorAll('input:not([type="hidden"]):not([type="password"])'));
+    const inputs = Array.from(form.querySelectorAll('input:not([type="hidden"]):not([type="password"])'))
+      .filter(i => {
+        const t = (i.type || "").toLowerCase();
+        return t !== "password" && t !== "hidden" && !i.hasAttribute?.(PW_ATTR);
+      });
     if (inputs.length === 0) return null;
 
     // 1. High confidence: explicit autocomplete or type email
@@ -1022,10 +1184,198 @@
     return inputs.find(i => !isSearchOrNonLoginInput(i) && isElementVisiblyRendered(i)) || inputs[0];
   }
 
+  function findCredentialContainer(el) {
+    if (!el || !el.closest) return document;
+    const explicit = el.closest("form") || el.closest(".login-card, .login-box, .signin-box, .auth-container, .auth-card, [role='form']");
+    if (explicit) return explicit;
+    let cur = el.parentElement;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      if (cur.querySelector && cur.querySelector(PASSWORD_INPUT_SELECTOR)) {
+        const hasUsernameField = Array.from(
+          cur.querySelectorAll('input:not([type="hidden"]):not([type="password"])')
+        ).some(i => !isSearchOrNonLoginInput(i) && !i.hasAttribute?.(PW_ATTR));
+        const hasSubmitControl = Array.from(
+          cur.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"], a[role="button"]')
+        ).some(b => !isExcludedFormControl(b));
+        if (hasUsernameField || hasSubmitControl) {
+          return cur;
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return el.closest("div, section, main") || document;
+  }
+
+  function isExcludedFormControl(btn) {
+    if (!btn) return true;
+    if (btn.closest && (btn.closest(".au1-autofill-dropdown") || btn.closest("#au1-save-banner"))) return true;
+    if (btn.classList?.contains("au1-field-badge")) return true;
+    const signal = [
+      btn.getAttribute?.("aria-label") || "",
+      btn.getAttribute?.("title") || "",
+      btn.innerText || btn.textContent || btn.value || ""
+    ].join(" ");
+    return /(show|hide|reveal|mask|eye|toggle|forgot|reset|cancel|back|clear|close|แสดง|ซ่อน|ลืมรหัส|ยกเลิก|ย้อนกลับ)/i.test(signal);
+  }
+
+  function hasVisiblePasswordField() {
+    const els = Array.from(document.querySelectorAll(PASSWORD_INPUT_SELECTOR));
+    return els.some(isElementVisiblyRendered);
+  }
+
+  function hasVisibleOtpField() {
+    const els = Array.from(document.querySelectorAll(
+      'input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="2fa" i], input[name*="totp" i], input[id*="otp" i], input[id*="2fa" i], input[id*="totp" i]'
+    ));
+    return els.some(isElementVisiblyRendered);
+  }
+
+  function hasVisibleAuthError() {
+    const els = Array.from(document.querySelectorAll(
+      '[role="alert"], .error, .error-message, .alert-danger, .alert-error, .invalid-feedback, .text-danger, .text-error, [data-error], [aria-invalid="true"]'
+    ));
+    return els.some((el) => {
+      if (!el || (el.closest && el.closest("#au1-save-banner, .au1-autofill-dropdown"))) return false;
+      if (!isElementVisiblyRendered(el)) return false;
+      if (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT") {
+        return el.getAttribute?.("aria-invalid") === "true";
+      }
+      return ((el.innerText || el.textContent || "").trim().length > 0);
+    });
+  }
+
+  function evaluateLoginOutcome({ isPostNavigation = false, sourceUrl = "", capturedPassInput = null } = {}) {
+    const visiblePw = hasVisiblePasswordField();
+    const visibleOtp = hasVisibleOtpField();
+    const visibleErr = hasVisibleAuthError();
+
+    if (visiblePw && visibleErr) return "failed";
+    if (isPostNavigation && visiblePw) return "failed";
+    if (!visiblePw && visibleOtp) return "pending_2fa";
+    if (!visiblePw && !visibleOtp && !visibleErr) {
+      if (isPostNavigation) return "succeeded";
+      const urlChanged = Boolean(sourceUrl && window.location.href !== sourceUrl);
+      const passGone = !capturedPassInput || !capturedPassInput.isConnected || !isElementVisiblyRendered(capturedPassInput);
+      if (urlChanged || passGone) return "succeeded";
+    }
+    return "still_pending";
+  }
+
+  function stopSpaSettleObserver() {
+    activeSpaToken += 1;
+    if (activeSpaMutationTimer) {
+      clearTimeout(activeSpaMutationTimer);
+      activeSpaMutationTimer = null;
+    }
+    if (activeSpaObserver) {
+      try { activeSpaObserver.disconnect(); } catch (_) {}
+      activeSpaObserver = null;
+    }
+    if (activeSpaPoll) {
+      clearInterval(activeSpaPoll);
+      activeSpaPoll = null;
+    }
+    if (activeSpaTimeout) {
+      clearTimeout(activeSpaTimeout);
+      activeSpaTimeout = null;
+    }
+    if (activeSpaRouteListener) {
+      window.removeEventListener("popstate", activeSpaRouteListener);
+      window.removeEventListener("hashchange", activeSpaRouteListener);
+      activeSpaRouteListener = null;
+    }
+  }
+
+  function checkAndShowPendingSave(explicitOutcome = null) {
+    if (!window.chrome?.runtime?.id) return;
+    const outcome = explicitOutcome || evaluateLoginOutcome({ isPostNavigation: true });
+    chrome.runtime.sendMessage({ action: "getPendingLoginSave", outcome }, (res) => {
+      if (chrome.runtime.lastError) return;
+      if (res && res.success && res.eligible) {
+        showSmartSaveBanner(res);
+      }
+    });
+  }
+
+  function startSpaSettleObserver(context) {
+    stopSpaSettleObserver();
+    const myToken = activeSpaToken;
+    const evaluateNow = () => {
+      if (myToken !== activeSpaToken) return;
+      const outcome = evaluateLoginOutcome({
+        isPostNavigation: false,
+        sourceUrl: context.sourceUrl,
+        capturedPassInput: context.capturedPassInput
+      });
+      if (outcome === "failed") {
+        // If an auth error was already visible from an earlier attempt, wait briefly for in-flight fetch/DOM swap before cancelling
+        if (context.hadErrAtSubmit && Date.now() - context.startedAt < 450) {
+          return;
+        }
+        stopSpaSettleObserver();
+        chrome.runtime.sendMessage({ action: "dismissPendingLoginSave", neverForSite: false }, () => {});
+        return;
+      }
+      if (outcome === "succeeded") {
+        stopSpaSettleObserver();
+        checkAndShowPendingSave("succeeded");
+      }
+    };
+
+    const scheduleEvaluate = (delayMs) => {
+      if (myToken !== activeSpaToken) return;
+      if (activeSpaMutationTimer) clearTimeout(activeSpaMutationTimer);
+      activeSpaMutationTimer = setTimeout(() => {
+        activeSpaMutationTimer = null;
+        evaluateNow();
+      }, delayMs);
+    };
+
+    if (typeof MutationObserver === "function" && document.body) {
+      activeSpaObserver = new MutationObserver(() => {
+        scheduleEvaluate(80);
+      });
+      try {
+        activeSpaObserver.observe(document.body, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ["style", "class", "hidden", "aria-invalid"]
+        });
+      } catch (_) {}
+    }
+
+    activeSpaRouteListener = () => scheduleEvaluate(80);
+    window.addEventListener("popstate", activeSpaRouteListener);
+    window.addEventListener("hashchange", activeSpaRouteListener);
+    activeSpaPoll = setInterval(evaluateNow, 250);
+    activeSpaTimeout = setTimeout(stopSpaSettleObserver, 6500);
+    scheduleEvaluate(20);
+  }
+
+  function captureCandidateCreds(creds, passInput = null) {
+    if (!creds || !creds.password || !window.chrome?.runtime?.id) return;
+    const now = Date.now();
+    const sig = `${creds.host}|${creds.username}|${creds.password}`;
+    if (sig === lastCaptureSignature && now - lastCaptureAt < 400) return;
+    lastCaptureSignature = sig;
+    lastCaptureAt = now;
+
+    const sourceUrl = window.location.href;
+    const hadErrAtSubmit = hasVisibleAuthError();
+    chrome.runtime.sendMessage({ action: "captureLoginCandidate", creds }, (res) => {
+      if (chrome.runtime.lastError) return;
+      if (res && res.success && res.captured) {
+        startSpaSettleObserver({ sourceUrl, capturedPassInput: passInput, hadErrAtSubmit, startedAt: now });
+      }
+    });
+  }
+
   // Intercept form submissions
   function handleFormSubmit(form) {
     if (!form || !form.querySelector) return;
-    const passInput = form.querySelector('input[type="password"]');
+    const passInputs = Array.from(form.querySelectorAll(PASSWORD_INPUT_SELECTOR));
+    const passInput = passInputs.find(p => p.value && isElementVisiblyRendered(p)) || passInputs.find(p => p.value);
     if (!passInput || !passInput.value) return;
 
     const userInput = detectUsernameInput(form);
@@ -1037,38 +1387,66 @@
       username,
       password
     };
-
-    if (!window.chrome?.runtime?.id) return;
-    chrome.runtime.sendMessage({ action: "inspectLoginSubmit", creds }, (res) => {
-      if (chrome.runtime.lastError) return;
-      if (res && res.success && res.suggestion) {
-        showSmartSaveBanner(res.suggestion);
-      }
-    });
+    captureCandidateCreds(creds, passInput);
   }
+
+  // Track active credential form edits for best-effort pagehide fallback
+  document.addEventListener("input", (e) => {
+    const t = e.target;
+    if (markPasswordInput(t)) {
+      const container = findCredentialContainer(t);
+      const userInput = detectUsernameInput(container);
+      lastCredentialState = {
+        container,
+        username: userInput ? userInput.value.trim() : "",
+        password: t.value || "",
+        updatedAt: Date.now()
+      };
+    }
+  }, true);
 
   document.addEventListener("submit", (e) => {
     handleFormSubmit(e.target);
   }, true);
 
-  // Capture button clicks for Single Page Apps (React/Vue/Next)
+  // Capture non-toggle submit/continue button clicks in credential containers
   document.addEventListener("click", (e) => {
-    const btn = e.target.closest("button, input[type='button'], input[type='submit'], [role='button']");
-    if (!btn) return;
-    const btnText = (btn.innerText || btn.value || btn.getAttribute("aria-label") || "").toLowerCase();
-    const isSubmit = btn.type === "submit" || /(log ?in|sign ?in|submit|บันทึก|เข้าสู่ระบบ|ยืนยัน)/i.test(btnText);
-    if (isSubmit) {
-      const form = btn.closest("form") || btn.closest(".login-card, .login-box, .signin-box, .auth-container, [role='form']") || document;
-      setTimeout(() => handleFormSubmit(form), 100);
-    }
+    if (!e || !e.isTrusted) return;
+    const btn = e.target?.closest?.("button, input[type='button'], input[type='submit'], [role='button'], a[role='button']");
+    if (!btn || isExcludedFormControl(btn)) return;
+    const container = findCredentialContainer(btn);
+    handleFormSubmit(container);
   }, true);
 
-  // Capture Enter key on password inputs
+  // Capture Enter key on any input inside a credential container
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && e.target && e.target.type === "password") {
-      const form = e.target.closest("form") || e.target.closest(".login-card, .login-box, .signin-box, .auth-container, [role='form']") || document;
-      setTimeout(() => handleFormSubmit(form), 100);
-    }
+    if (!e || !e.isTrusted || e.key !== "Enter") return;
+    const target = e.target;
+    if (!target || target.tagName !== "INPUT") return;
+    const container = findCredentialContainer(target);
+    handleFormSubmit(container);
   }, true);
+
+  // Best-effort fallback if a page navigates directly via JS before submit/click fired
+  window.addEventListener("pagehide", () => {
+    if (lastCredentialState.password && Date.now() - lastCredentialState.updatedAt < 30_000) {
+      if (Date.now() - lastCaptureAt > 1500) {
+        captureCandidateCreds({
+          host: window.location.hostname,
+          username: lastCredentialState.username,
+          password: lastCredentialState.password
+        }, null);
+      }
+    }
+    lastCredentialState.password = "";
+  });
+
+  if (document.readyState === "complete") {
+    setTimeout(() => checkAndShowPendingSave(), 150);
+  } else {
+    window.addEventListener("load", () => {
+      setTimeout(() => checkAndShowPendingSave(), 150);
+    });
+  }
 
 })();

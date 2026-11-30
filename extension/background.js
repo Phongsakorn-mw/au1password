@@ -9,6 +9,8 @@ const DEFAULT_AUTO_LOCK_MINS = 15;
 const ALLOWED_AUTO_LOCK_MINS = new Set([0, 5, 15, 30, 60]);
 const USERNAME_PATTERN = /^[a-zA-Z0-9_.-]{3,32}$/;
 const MAX_CONFLICT_RETRIES = 2;
+const PENDING_SAVE_TTL_MS = 60_000;
+const PENDING_UNLOCK_TTL_MS = 5 * 60_000;
 const POPUP_ONLY_ACTIONS = new Set([
   "lock",
   "register",
@@ -45,7 +47,9 @@ const SESSION_SECRET_KEYS = [
   "lastUsername",
   "vaultAccountId",
   "lockState",
-  "lastLockReason"
+  "lastLockReason",
+  "pendingLoginSaves",
+  "pendingUnlockTab"
 ];
 
 // Ephemeral RAM state (wiped on MV3 SW suspension; re-hydrated from chrome.storage.session)
@@ -59,6 +63,7 @@ let inMemoryUsername = "";
 let inMemoryAccountId = null;
 let unlockInFlight = false;
 let inMemoryRecoveryContext = null;
+let unlockPopupWindowId = null;
 
 function zeroBytesArray(arr) {
   if (arr && typeof arr.fill === "function") {
@@ -243,6 +248,7 @@ async function clearSessionSecrets(reason = "locked") {
   inMemoryAutoLockDeadline = null;
   inMemoryUsername = "";
   inMemoryAccountId = null;
+  unlockPopupWindowId = null;
   wipeInMemoryRecoveryContext();
 
   clearAutoLockAlarm();
@@ -450,6 +456,27 @@ if (chrome.alarms?.onAlarm?.addListener) {
   });
 }
 
+if (chrome.tabs?.onRemoved?.addListener) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    wipePendingLoginSaveForTab(tabId).catch(() => {});
+  });
+}
+
+if (chrome.tabs?.onUpdated?.addListener) {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (!changeInfo || changeInfo.status !== "complete") return;
+    handleTabNavigationComplete(tabId, tab).catch(() => {});
+  });
+}
+
+if (chrome.windows?.onRemoved?.addListener) {
+  chrome.windows.onRemoved.addListener((winId) => {
+    if (unlockPopupWindowId === winId) {
+      unlockPopupWindowId = null;
+    }
+  });
+}
+
 // URL & Domain Validation Helpers
 function isLoopbackHost(hostname) {
   const hostLower = String(hostname || "").toLowerCase();
@@ -523,6 +550,314 @@ function itemMatchesHost(item, targetHost) {
   if (domainMatches(item.url, targetHost)) return true;
   if (Array.isArray(item.urls) && item.urls.some(url => domainMatches(url, targetHost))) return true;
   return Boolean(typeof item.rpId === "string" && item.rpId.toLowerCase() === targetHost);
+}
+
+function unsupportedZkResponse(serverUrl) {
+  return {
+    success: false,
+    unsupported_zk_server: true,
+    serverUrl,
+    error: "This server does not support Zero-Knowledge E2EE endpoints (/api/auth/zk/*). Upgrade the backend or switch servers."
+  };
+}
+
+function getTabById(tabId) {
+  return new Promise((resolve) => {
+    if (!chrome.tabs?.get) return resolve(null);
+    let settled = false;
+    const done = (tab) => {
+      if (settled) return;
+      settled = true;
+      resolve(tab || null);
+    };
+    try {
+      const ret = chrome.tabs.get(tabId, (tab) => {
+        if (chrome.runtime?.lastError) return done(null);
+        done(tab);
+      });
+      if (ret && typeof ret.then === "function") {
+        ret.then(done, () => done(null));
+      }
+    } catch (_) {
+      done(null);
+    }
+  });
+}
+
+function getActiveTabInCurrentWindow() {
+  return new Promise((resolve, reject) => {
+    if (!chrome.tabs?.query) return reject(new Error("Tab query API unavailable"));
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      if (chrome.runtime?.lastError) {
+        return reject(new Error(chrome.runtime.lastError.message || "Failed to query active tab"));
+      }
+      resolve(tabs?.[0] || null);
+    });
+  });
+}
+
+function resolveVerifiedTabContext(sender, requestedHost = "") {
+  if (sender?.id && chrome.runtime?.id && sender.id !== chrome.runtime.id) {
+    return { ok: false, error: "External extension sender rejected" };
+  }
+  const tabId = sender?.tab?.id;
+  if (tabId === undefined || tabId === null || typeof tabId !== "number" || !Number.isInteger(tabId) || tabId < 0) {
+    return { ok: false, error: "Missing sender tab id" };
+  }
+  const resolved = resolveVerifiedSenderHost(sender, requestedHost);
+  if (!resolved.ok) return resolved;
+  if (resolved.isExtensionInternal) {
+    return { ok: false, error: "Tab page sender required" };
+  }
+  let tabUrl;
+  try {
+    tabUrl = new URL(sender.tab.url);
+  } catch (_) {
+    return { ok: false, error: "Invalid tab URL" };
+  }
+  if (tabUrl.protocol !== "http:" && tabUrl.protocol !== "https:") {
+    return { ok: false, error: "Unsupported tab protocol" };
+  }
+  return {
+    ok: true,
+    tabId,
+    windowId: sender.tab.windowId,
+    origin: tabUrl.origin,
+    host: resolved.host,
+    tabUrl: tabUrl.href
+  };
+}
+
+async function readPendingLoginSaves() {
+  const data = await sessionGet("pendingLoginSaves");
+  const rawMap = data?.pendingLoginSaves && typeof data.pendingLoginSaves === "object"
+    ? data.pendingLoginSaves
+    : {};
+  const now = Date.now();
+  const cleanMap = {};
+  let pruned = false;
+  for (const [k, entry] of Object.entries(rawMap)) {
+    if (
+      entry &&
+      typeof entry === "object" &&
+      typeof entry.origin === "string" &&
+      typeof entry.password === "string" &&
+      Number(entry.expiresAt) > now
+    ) {
+      cleanMap[k] = entry;
+    } else {
+      pruned = true;
+    }
+  }
+  if (pruned) {
+    await writePendingLoginSaves(cleanMap);
+  }
+  return cleanMap;
+}
+
+async function writePendingLoginSaves(map) {
+  if (!map || Object.keys(map).length === 0) {
+    await sessionRemove(["pendingLoginSaves"]);
+  } else {
+    await sessionSet({ pendingLoginSaves: map });
+  }
+}
+
+async function wipePendingLoginSaveForTab(tabId) {
+  const key = String(tabId);
+  const map = await readPendingLoginSaves();
+  if (Object.prototype.hasOwnProperty.call(map, key)) {
+    delete map[key];
+    await writePendingLoginSaves(map);
+  }
+}
+
+async function handleTabNavigationComplete(tabId, tab) {
+  const map = await readPendingLoginSaves();
+  const entry = map[String(tabId)];
+  if (!entry) return;
+  let currentOrigin = "";
+  try {
+    currentOrigin = tab?.url ? new URL(tab.url).origin : "";
+  } catch (_) {
+    currentOrigin = "";
+  }
+  if (!currentOrigin || currentOrigin !== entry.origin) return;
+  if (typeof chrome.tabs?.sendMessage === "function") {
+    try {
+      chrome.tabs.sendMessage(tabId, { action: "checkPendingLoginSave" }, () => {
+        void chrome.runtime?.lastError;
+      });
+    } catch (_) {}
+  }
+}
+
+async function isNeverSaveOrigin(origin) {
+  if (!origin || !chrome.storage?.local) return false;
+  try {
+    const data = await chrome.storage.local.get("neverSaveOrigins");
+    return Boolean(data?.neverSaveOrigins && data.neverSaveOrigins[origin] === true);
+  } catch (_) {
+    return false;
+  }
+}
+
+async function markNeverSaveOrigin(origin) {
+  if (!origin || !chrome.storage?.local) return;
+  const data = await chrome.storage.local.get("neverSaveOrigins");
+  const existing = data?.neverSaveOrigins && typeof data.neverSaveOrigins === "object"
+    ? { ...data.neverSaveOrigins }
+    : {};
+  existing[origin] = true;
+  await chrome.storage.local.set({ neverSaveOrigins: existing });
+}
+
+async function buildSafePendingMetadata(entry) {
+  const fallbackTitle = entry.host ? entry.host.charAt(0).toUpperCase() + entry.host.slice(1) : "Account";
+  try {
+    const session = await ensureUnlockedSession({ refreshTimer: false });
+    const suggestion = buildLoginSuggestion(
+      session.vault?.items,
+      { username: entry.username, password: entry.password },
+      entry.host
+    );
+    if (!suggestion) {
+      return { alreadySaved: true, locked: false };
+    }
+    return {
+      alreadySaved: false,
+      locked: false,
+      eligible: true,
+      actionType: suggestion.actionType,
+      host: entry.host,
+      username: entry.username,
+      title: suggestion.title
+    };
+  } catch (_) {
+    return {
+      alreadySaved: false,
+      locked: true,
+      eligible: true,
+      actionType: "new",
+      host: entry.host,
+      username: entry.username,
+      title: fallbackTitle
+    };
+  }
+}
+
+async function openUnlockPopupForTab(tabCtx) {
+  if (tabCtx.windowId === undefined || tabCtx.windowId === null) {
+    throw new Error("Missing sender tab windowId");
+  }
+  const now = Date.now();
+  const prevPending = (await sessionGet("pendingUnlockTab"))?.pendingUnlockTab;
+  const existingWinId = unlockPopupWindowId || prevPending?.popupWindowId || null;
+
+  const pendingUnlock = {
+    tabId: tabCtx.tabId,
+    windowId: tabCtx.windowId,
+    origin: tabCtx.origin,
+    host: tabCtx.host,
+    createdAt: now,
+    expiresAt: now + PENDING_UNLOCK_TTL_MS,
+    popupWindowId: null
+  };
+  await sessionSet({ pendingUnlockTab: pendingUnlock });
+
+  if (typeof chrome.windows?.update === "function") {
+    try { await chrome.windows.update(tabCtx.windowId, { focused: true }); } catch (_) {}
+  }
+
+  if (typeof chrome.action?.openPopup === "function") {
+    try {
+      await chrome.action.openPopup({ windowId: tabCtx.windowId });
+      return { success: true, launchedVia: "action_popup" };
+    } catch (_) {
+      // Fallback to single tracked popup window below
+    }
+  }
+
+  if (existingWinId && typeof chrome.windows?.get === "function") {
+    try {
+      await chrome.windows.get(existingWinId);
+      if (prevPending?.tabId === tabCtx.tabId && typeof chrome.windows?.update === "function") {
+        await chrome.windows.update(existingWinId, { focused: true });
+        unlockPopupWindowId = existingWinId;
+        pendingUnlock.popupWindowId = existingWinId;
+        await sessionSet({ pendingUnlockTab: pendingUnlock });
+        return { success: true, launchedVia: "popup_window" };
+      }
+      if (typeof chrome.windows?.remove === "function") {
+        await chrome.windows.remove(existingWinId).catch(() => {});
+      }
+    } catch (_) {
+      // Existing popup window no longer open
+    }
+  }
+
+  if (typeof chrome.windows?.create !== "function") {
+    throw new Error("Extension popup launcher is unavailable");
+  }
+
+  const relPath = `popup/popup.html?from=dropdown&tabId=${encodeURIComponent(tabCtx.tabId)}`;
+  const popupUrl = typeof chrome.runtime?.getURL === "function"
+    ? chrome.runtime.getURL(relPath)
+    : `chrome-extension://${chrome.runtime.id}/${relPath}`;
+
+  const win = await chrome.windows.create({
+    url: popupUrl,
+    type: "popup",
+    width: 400,
+    height: 640,
+    focused: true
+  });
+  if (!win?.id) {
+    throw new Error("Failed to open unlock popup window");
+  }
+  unlockPopupWindowId = win.id;
+  pendingUnlock.popupWindowId = win.id;
+  await sessionSet({ pendingUnlockTab: pendingUnlock });
+  return { success: true, launchedVia: "popup_window" };
+}
+
+async function notifyPendingUnlockTab() {
+  try {
+    const data = await sessionGet(["pendingUnlockTab"]);
+    const pending = data?.pendingUnlockTab;
+    if (!pending) return;
+    await sessionRemove(["pendingUnlockTab"]);
+    const popupWinId = pending.popupWindowId || unlockPopupWindowId;
+    unlockPopupWindowId = null;
+
+    if (pending.expiresAt && Date.now() <= pending.expiresAt && pending.tabId) {
+      let sameOrigin = true;
+      if (typeof chrome.tabs?.get === "function") {
+        const tab = await getTabById(pending.tabId);
+        let tabOrigin = "";
+        try {
+          tabOrigin = tab?.url ? new URL(tab.url).origin : "";
+        } catch (_) {
+          tabOrigin = "";
+        }
+        sameOrigin = Boolean(tabOrigin && tabOrigin === pending.origin);
+      }
+      if (sameOrigin && typeof chrome.tabs?.sendMessage === "function") {
+        try {
+          chrome.tabs.sendMessage(pending.tabId, { action: "vaultUnlocked" }, () => {
+            void chrome.runtime?.lastError;
+          });
+        } catch (_) {}
+      }
+    }
+
+    if (popupWinId && typeof chrome.windows?.remove === "function") {
+      try { await chrome.windows.remove(popupWinId); } catch (_) {}
+    }
+    if (popupWinId && pending.windowId && typeof chrome.windows?.update === "function") {
+      try { await chrome.windows.update(pending.windowId, { focused: true }); } catch (_) {}
+    }
+  } catch (_) {}
 }
 
 function resolveVerifiedSenderHost(sender, requestedHost = "") {
@@ -841,6 +1176,9 @@ async function handleZkRegister(serverUrl, request) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ username })
       });
+      if (chRes.status === 404 || chRes.status === 405) {
+        return unsupportedZkResponse(serverUrl);
+      }
       const chData = await readJsonSafe(chRes);
       if (!chRes.ok || !chData.account_id || !chData.challenge_id) {
         throw new Error(chData.error || "Failed to initiate recovery registration challenge");
@@ -862,6 +1200,9 @@ async function handleZkRegister(serverUrl, request) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(regPayload)
     });
+    if (res.status === 404 || res.status === 405) {
+      return unsupportedZkResponse(serverUrl);
+    }
     const data = await readJsonSafe(res);
     if (!res.ok || data.error) {
       throw new Error(data.error || "Account registration failed");
@@ -917,14 +1258,33 @@ async function handleZkUnlock(serverUrl, request) {
     const statusRes = await fetchWithTimeout(`${serverUrl}/api/vault/status`, {
       headers: await getAuthHeaders()
     });
+    if (statusRes.status === 404 || statusRes.status === 405) {
+      return unsupportedZkResponse(serverUrl);
+    }
     const statusData = await readJsonSafe(statusRes);
     if (!statusRes.ok) {
       throw new Error(statusData.error || "Local vault server unavailable");
     }
     if (statusData.user_count === 0 || statusData.mode === "single_user") {
+      if (statusData.exists === false) {
+        throw new Error("No local vault initialized yet. Create an account or initialize the local vault first.");
+      }
+      const lsRes = await fetchWithTimeout(`${serverUrl}/api/auth/zk/local-session`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}"
+      });
+      if (lsRes.status === 404 || lsRes.status === 405) {
+        return unsupportedZkResponse(serverUrl);
+      }
+      const lsData = await readJsonSafe(lsRes);
+      const localToken = lsData.token || lsData.session_token;
+      if (!lsRes.ok || !localToken) {
+        throw new Error(lsData.error || "Failed to establish local single-user session");
+      }
       return await fetchBlobAndDecrypt({
         serverUrl,
-        token: null,
+        token: localToken,
         password,
         username: ""
       });
@@ -938,6 +1298,9 @@ async function handleZkUnlock(serverUrl, request) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ username: rawUsername })
   });
+  if (preRes.status === 404 || preRes.status === 405) {
+    return unsupportedZkResponse(serverUrl);
+  }
   const preData = await readJsonSafe(preRes);
   if (!preRes.ok || preData.error) {
     throw new Error(preData.error || "Pre-login failed");
@@ -948,7 +1311,7 @@ async function handleZkUnlock(serverUrl, request) {
       success: false,
       legacy_upgrade_required: true,
       mode: "legacy_upgrade_required",
-      error: "This account hasn't enabled Zero-Knowledge extension auth yet. Sign in once on the Web Vault to upgrade your account automatically, then unlock here.",
+      error: "This account hasn't enabled Zero-Knowledge extension auth yet. Use Migrate Legacy Vault on the Web Vault to migrate offline, then unlock here.",
       serverUrl
     };
   }
@@ -967,6 +1330,9 @@ async function handleZkUnlock(serverUrl, request) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(loginBody)
   });
+  if (loginRes.status === 404 || loginRes.status === 405) {
+    return unsupportedZkResponse(serverUrl);
+  }
   const loginData = await readJsonSafe(loginRes);
   if (!loginRes.ok || loginData.error) {
     throw new Error(loginData.error || "Incorrect master password or username");
@@ -1833,6 +2199,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           data: {
             exists: serverData.exists,
             mode: serverData.mode,
+            zk_supported: serverData.zk_supported,
             user_count: serverData.user_count,
             unlocked: false,
             lastLockReason: sessionMeta.lastLockReason || null
@@ -1842,27 +2209,30 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         return;
       }
 
-      if (request.action === "register") {
-        const result = await withUnlockLock(() => handleZkRegister(serverUrl, request));
+      const sendUnlockResult = async (result) => {
         sendResponse(result);
+        if (result?.success && result?.unlocked) {
+          await notifyPendingUnlockTab();
+        }
+      };
+
+      if (request.action === "register") {
+        await sendUnlockResult(await withUnlockLock(() => handleZkRegister(serverUrl, request)));
         return;
       }
 
       if (request.action === "unlock") {
-        const result = await withUnlockLock(() => handleZkUnlock(serverUrl, request));
-        sendResponse(result);
+        await sendUnlockResult(await withUnlockLock(() => handleZkUnlock(serverUrl, request)));
         return;
       }
 
       if (request.action === "verify2faAndDecrypt") {
-        const result = await withUnlockLock(() => handleVerify2faAndDecrypt(serverUrl, request));
-        sendResponse(result);
+        await sendUnlockResult(await withUnlockLock(() => handleVerify2faAndDecrypt(serverUrl, request)));
         return;
       }
 
       if (request.action === "useBackupCodeAndDecrypt") {
-        const result = await withUnlockLock(() => handleUseBackupCodeAndDecrypt(serverUrl, request));
-        sendResponse(result);
+        await sendUnlockResult(await withUnlockLock(() => handleUseBackupCodeAndDecrypt(serverUrl, request)));
         return;
       }
 
@@ -1907,7 +2277,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       }
 
       if (request.action === "completeRecoveryRestore") {
-        sendResponse(await withUnlockLock(() => handleCompleteRecoveryRestore(serverUrl, request)));
+        await sendUnlockResult(await withUnlockLock(() => handleCompleteRecoveryRestore(serverUrl, request)));
         return;
       }
 
@@ -1976,10 +2346,191 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           sendResponse({ success: false, error: resolved.error, matched: [] });
           return;
         }
-        const session = await ensureUnlockedSession();
-        const items = Array.isArray(session.vault?.items) ? session.vault.items : [];
-        const matched = matchLoginsForHost(items, resolved.host);
-        sendResponse({ success: true, matched, total: items.length });
+        try {
+          const session = await ensureUnlockedSession();
+          const items = Array.isArray(session.vault?.items) ? session.vault.items : [];
+          const matched = matchLoginsForHost(items, resolved.host);
+          sendResponse({ success: true, locked: false, matched, total: items.length });
+        } catch (err) {
+          sendResponse({ success: false, locked: true, error: err?.message || "Vault is locked", matched: [] });
+        }
+        return;
+      }
+
+      if (request.action === "openUnlockPopup") {
+        const tabCtx = resolveVerifiedTabContext(sender, request.host);
+        if (!tabCtx.ok) {
+          sendResponse({ success: false, error: tabCtx.error });
+          return;
+        }
+        sendResponse(await openUnlockPopupForTab(tabCtx));
+        return;
+      }
+
+      if (request.action === "captureLoginCandidate") {
+        const creds = request.creds;
+        if (!creds || typeof creds.password !== "string" || !creds.password) {
+          sendResponse({ success: true, captured: false });
+          return;
+        }
+        const tabCtx = resolveVerifiedTabContext(sender, creds.host);
+        if (!tabCtx.ok) {
+          sendResponse({ success: false, error: tabCtx.error });
+          return;
+        }
+        const key = String(tabCtx.tabId);
+        if (await isNeverSaveOrigin(tabCtx.origin)) {
+          await wipePendingLoginSaveForTab(tabCtx.tabId);
+          sendResponse({ success: true, captured: false, ignored: true });
+          return;
+        }
+        const username = String(creds.username || "").slice(0, 512);
+        try {
+          const session = await ensureUnlockedSession({ refreshTimer: false });
+          const existingSuggestion = buildLoginSuggestion(
+            session.vault?.items,
+            { username, password: creds.password },
+            tabCtx.host
+          );
+          if (!existingSuggestion) {
+            await wipePendingLoginSaveForTab(tabCtx.tabId);
+            sendResponse({ success: true, captured: false, reason: "already_saved" });
+            return;
+          }
+        } catch (_) {
+          // Vault is locked; still keep transient candidate in session storage until post-login confirmation.
+        }
+        const now = Date.now();
+        const map = await readPendingLoginSaves();
+        map[key] = {
+          tabId: tabCtx.tabId,
+          origin: tabCtx.origin,
+          host: tabCtx.host,
+          username,
+          password: String(creds.password),
+          sourceUrl: tabCtx.tabUrl,
+          sourceHadPasswordField: true,
+          createdAt: now,
+          expiresAt: now + PENDING_SAVE_TTL_MS
+        };
+        await writePendingLoginSaves(map);
+        sendResponse({ success: true, captured: true, expiresAt: map[key].expiresAt });
+        return;
+      }
+
+      if (request.action === "getPendingLoginSave") {
+        const tabCtx = resolveVerifiedTabContext(sender);
+        if (!tabCtx.ok) {
+          sendResponse({ success: true, eligible: false });
+          return;
+        }
+        const key = String(tabCtx.tabId);
+        const map = await readPendingLoginSaves();
+        const entry = map[key];
+        if (!entry || entry.origin !== tabCtx.origin || Date.now() > Number(entry.expiresAt || 0)) {
+          sendResponse({ success: true, eligible: false });
+          return;
+        }
+        if (await isNeverSaveOrigin(tabCtx.origin)) {
+          delete map[key];
+          await writePendingLoginSaves(map);
+          sendResponse({ success: true, eligible: false });
+          return;
+        }
+        const outcome = typeof request.outcome === "string" ? request.outcome : "succeeded";
+        if (outcome === "failed" || outcome === "still_on_form") {
+          delete map[key];
+          await writePendingLoginSaves(map);
+          sendResponse({ success: true, eligible: false });
+          return;
+        }
+        if (outcome === "pending_2fa") {
+          sendResponse({ success: true, eligible: false, pending_2fa: true });
+          return;
+        }
+        const meta = await buildSafePendingMetadata(entry);
+        if (meta.alreadySaved) {
+          delete map[key];
+          await writePendingLoginSaves(map);
+          sendResponse({ success: true, eligible: false, reason: "already_saved" });
+          return;
+        }
+        sendResponse({
+          success: true,
+          eligible: true,
+          actionType: meta.actionType,
+          host: meta.host,
+          username: meta.username,
+          title: meta.title,
+          locked: meta.locked
+        });
+        return;
+      }
+
+      if (request.action === "commitPendingLoginSave") {
+        const tabCtx = resolveVerifiedTabContext(sender);
+        if (!tabCtx.ok) {
+          sendResponse({ success: false, error: tabCtx.error });
+          return;
+        }
+        const key = String(tabCtx.tabId);
+        const map = await readPendingLoginSaves();
+        const entry = map[key];
+        if (!entry || entry.origin !== tabCtx.origin || Date.now() > Number(entry.expiresAt || 0)) {
+          sendResponse({ success: false, expired: true, error: "Save prompt expired" });
+          return;
+        }
+        let session;
+        try {
+          session = await ensureUnlockedSession();
+        } catch (err) {
+          sendResponse({ success: false, locked: true, error: err?.message || "Vault is locked" });
+          return;
+        }
+        const suggestion = buildLoginSuggestion(
+          session.vault?.items,
+          { username: entry.username, password: entry.password },
+          entry.host
+        );
+        if (!suggestion) {
+          delete map[key];
+          await writePendingLoginSaves(map);
+          sendResponse({ success: true, already_saved: true });
+          return;
+        }
+        const itemToSave = {
+          id: suggestion.id || generateItemId(),
+          title: suggestion.title,
+          url: entry.origin,
+          username: entry.username,
+          password: entry.password,
+          type: "login",
+          category: "General",
+          folder: "Personal",
+          updated_at: Math.floor(Date.now() / 1000)
+        };
+        const saved = await commitVaultMutation(serverUrl, (vault) => applyItemSave(vault, itemToSave).vault);
+        delete map[key];
+        await writePendingLoginSaves(map);
+        sendResponse({
+          success: true,
+          actionType: suggestion.actionType,
+          data: { ...saved.data, saved: true, count: saved.vault.items.length }
+        });
+        return;
+      }
+
+      if (request.action === "dismissPendingLoginSave") {
+        const tabCtx = resolveVerifiedTabContext(sender);
+        if (!tabCtx.ok) {
+          sendResponse({ success: false, error: tabCtx.error });
+          return;
+        }
+        if (request.neverForSite === true) {
+          await markNeverSaveOrigin(tabCtx.origin);
+        }
+        await wipePendingLoginSaveForTab(tabCtx.tabId);
+        sendResponse({ success: true });
         return;
       }
 
@@ -2028,64 +2579,60 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           return;
         }
 
-        chrome.tabs.query({ active: true, currentWindow: true }, async (tabs) => {
+        const hasTargetTabId = Number.isInteger(request.targetTabId) && request.targetTabId > 0;
+        const activeTab = hasTargetTabId
+          ? await getTabById(request.targetTabId)
+          : await getActiveTabInCurrentWindow();
+        if (!activeTab?.id) {
+          sendResponse({
+            success: false,
+            error: hasTargetTabId ? "Target tab not found for autofill" : "No active tab found for autofill"
+          });
+          return;
+        }
+
+        let activeHost = "";
+        try {
+          const activeUrl = new URL(activeTab.url);
+          if (activeUrl.protocol === "http:" || activeUrl.protocol === "https:") {
+            activeHost = activeUrl.hostname.toLowerCase();
+          }
+        } catch (e) {
+          activeHost = "";
+        }
+        if (!activeHost) {
+          sendResponse({ success: false, error: "Unable to verify the active website for autofill" });
+          return;
+        }
+
+        const latestSession = await ensureUnlockedSession();
+        const latestItem = (Array.isArray(latestSession.vault?.items) ? latestSession.vault.items : [])
+          .find(candidate => candidate && candidate.id === itemId && !candidate.trashed && !candidate.archived);
+        if (!latestItem) {
+          sendResponse({ success: false, error: "Vault item is unavailable for autofill" });
+          return;
+        }
+        if (!itemMatchesHost(latestItem, activeHost)) {
+          sendResponse({ success: false, error: "This item is not approved for the active website" });
+          return;
+        }
+
+        chrome.tabs.sendMessage(activeTab.id, {
+          action: "fillCredentials",
+          host: activeHost,
+          username: latestItem.username || latestItem.user || "",
+          password: latestItem.password || "",
+          totp: latestItem.totp || ""
+        }, (tabResponse) => {
           if (chrome.runtime.lastError) {
-            sendResponse({ success: false, error: chrome.runtime.lastError.message || "Failed to query active tab" });
+            sendResponse({ success: false, error: chrome.runtime.lastError.message || "Content script unavailable on active tab" });
             return;
           }
-          const activeTab = tabs?.[0];
-          if (!activeTab?.id) {
-            sendResponse({ success: false, error: "No active tab found for autofill" });
+          if (!tabResponse || tabResponse.filled === false || tabResponse.success === false) {
+            sendResponse({ success: false, error: tabResponse?.error || "Autofill failed in target tab" });
             return;
           }
-
-          let activeHost = "";
-          try {
-            const activeUrl = new URL(activeTab.url);
-            if (activeUrl.protocol === "http:" || activeUrl.protocol === "https:") {
-              activeHost = activeUrl.hostname.toLowerCase();
-            }
-          } catch (e) {
-            activeHost = "";
-          }
-          if (!activeHost) {
-            sendResponse({ success: false, error: "Unable to verify the active website for autofill" });
-            return;
-          }
-
-          try {
-            const latestSession = await ensureUnlockedSession();
-            const latestItem = (Array.isArray(latestSession.vault?.items) ? latestSession.vault.items : [])
-              .find(candidate => candidate && candidate.id === itemId && !candidate.trashed && !candidate.archived);
-            if (!latestItem) {
-              sendResponse({ success: false, error: "Vault item is unavailable for autofill" });
-              return;
-            }
-            if (!itemMatchesHost(latestItem, activeHost)) {
-              sendResponse({ success: false, error: "This item is not approved for the active website" });
-              return;
-            }
-
-            chrome.tabs.sendMessage(activeTab.id, {
-              action: "fillCredentials",
-              host: activeHost,
-              username: latestItem.username || latestItem.user || "",
-              password: latestItem.password || "",
-              totp: latestItem.totp || ""
-            }, (tabResponse) => {
-              if (chrome.runtime.lastError) {
-                sendResponse({ success: false, error: chrome.runtime.lastError.message || "Content script unavailable on active tab" });
-                return;
-              }
-              if (!tabResponse || tabResponse.filled === false || tabResponse.success === false) {
-                sendResponse({ success: false, error: tabResponse?.error || "Autofill failed in target tab" });
-                return;
-              }
-              sendResponse({ success: true, data: tabResponse });
-            });
-          } catch (err) {
-            sendResponse({ success: false, error: err.message || "Autofill failed" });
-          }
+          sendResponse({ success: true, data: tabResponse });
         });
         return;
       }

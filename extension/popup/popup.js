@@ -5,6 +5,7 @@ let popupVaultLocked = true;
 let currentHost = "";
 let currentFullUrl = "";
 let rootHost = "";
+let targetAutofillTabId = null;
 let activeCategory = "all";
 let isPasswordVisible = false;
 let isTotpSecretVisible = false;
@@ -198,8 +199,16 @@ const EXT_I18N = {
     err_enter_username: "Please enter your username",
     err_create_failed: "Account creation failed",
     prompt_2fa_unlock: "2FA enabled: enter your 6-digit Authenticator code and press Unlock.",
-    err_legacy_upgrade: "This account hasn't enabled Zero-Knowledge extension auth yet. Sign in once on the Web Vault to upgrade your account automatically, then unlock here.",
+    err_legacy_upgrade: "This account hasn't enabled Zero-Knowledge extension auth yet. Use Migrate Legacy Vault on the Web Vault to migrate offline, then unlock here.",
+    migrate_legacy_link: "Migrate Legacy Vault",
     err_bad_creds: "Incorrect username or master password",
+    err_bad_creds_legacy_hint: "Incorrect username or master password. Migrating from an older non-ZK account? Use Migrate Legacy Vault below.",
+    err_unsupported_zk_server: "This server ({url}) does not support Zero-Knowledge E2EE auth yet. Update the server or switch servers below.",
+    local_uninitialized_hint: "No local vault initialized yet. Click Create Account to create one, or switch servers.",
+    locked_server_prefix: "Server:",
+    locked_server_change: "Change",
+    locked_server_hide: "Hide",
+    switch_server_btn: "Switch Server",
     drawer_type: "Category / Type",
     type_login: "Login & Password",
     type_passkey: "Passkey (FIDO2 / WebAuthn)",
@@ -410,8 +419,16 @@ const EXT_I18N = {
     err_enter_username: "กรุณากรอกชื่อผู้ใช้",
     err_create_failed: "สร้างบัญชีไม่สำเร็จ",
     prompt_2fa_unlock: "เปิดใช้ 2FA อยู่: กรอกรหัส Authenticator 6 หลักแล้วกดปลดล็อก",
-    err_legacy_upgrade: "บัญชีนี้ยังไม่ได้เปิดใช้การยืนยันตัวตนแบบ Zero-Knowledge กรุณาเข้าสู่ระบบผ่านหน้าเว็บหนึ่งครั้งเพื่ออัปเกรดอัตโนมัติ",
+    err_legacy_upgrade: "บัญชีนี้ยังไม่ได้เปิดใช้การยืนยันตัวตนแบบ Zero-Knowledge กรุณาใช้เมนู ย้ายข้อมูลคลังรุ่นเก่าแบบออฟไลน์ บนหน้าเว็บแอป",
+    migrate_legacy_link: "ย้ายข้อมูลคลังรุ่นเก่าแบบออฟไลน์",
     err_bad_creds: "ชื่อผู้ใช้หรือรหัสผ่านหลักไม่ถูกต้อง",
+    err_bad_creds_legacy_hint: "ชื่อผู้ใช้หรือรหัสผ่านหลักไม่ถูกต้อง หากย้ายจากบัญชีรุ่นเก่าที่ไม่ใช่ Zero-Knowledge ให้ใช้เมนู ย้ายข้อมูลคลังรุ่นเก่าแบบออฟไลน์ ด้านล่าง",
+    err_unsupported_zk_server: "เซิร์ฟเวอร์นี้ ({url}) ยังไม่รองรับระบบ Zero-Knowledge E2EE กรุณาอัปเดตเซิร์ฟเวอร์หรือสลับเซิร์ฟเวอร์ด้านล่าง",
+    local_uninitialized_hint: "ยังไม่มีคลังข้อมูลในเครื่อง กดสร้างบัญชีเพื่อเริ่มต้นใช้งาน หรือสลับเซิร์ฟเวอร์",
+    locked_server_prefix: "เซิร์ฟเวอร์:",
+    locked_server_change: "เปลี่ยน",
+    locked_server_hide: "ซ่อน",
+    switch_server_btn: "สลับเซิร์ฟเวอร์",
     drawer_type: "หมวดหมู่ / ประเภท",
     type_login: "เข้าสู่ระบบ & รหัสผ่าน",
     type_passkey: "พาสคีย์ (FIDO2 / WebAuthn)",
@@ -540,6 +557,16 @@ function applyPopupI18n() {
   setTxt("btnSaveServerUrl", "settings_save");
   setTxt("btnPresetCloud", "preset_cloud");
   setTxt("btnPresetLocal", "preset_local");
+  setTxt("btnLockedPresetCloud", "preset_cloud");
+  setTxt("btnLockedPresetLocal", "preset_local");
+  setTxt("btnLockedSaveServerUrl", "settings_save");
+  setTxt("lockedServerPrefix", "locked_server_prefix");
+  setTxt("btnBootSwitchServer", "switch_server_btn");
+  setTxt("linkLegacyUpgrade", "migrate_legacy_link");
+  setTxt("linkLockedMigrateLegacy", "migrate_legacy_link");
+  const switchBox = document.getElementById("lockedServerSwitchBox");
+  const isSwitchOpen = Boolean(switchBox && switchBox.style.display === "block");
+  setTxt("btnToggleLockedServerSwitch", isSwitchOpen ? "locked_server_hide" : "locked_server_change");
   setTxt("settingsAutoLockTitle", "settings_autolock_title");
   setTxt("settingsAutoLockLabel", "settings_autolock_label");
   const autoLockSel = document.getElementById("settingAutoLockMins");
@@ -608,6 +635,7 @@ function applyPopupI18n() {
   const subTitle = document.getElementById("unlockSubtitle");
   if (subTitle) {
     if (authMode === "register") subTitle.textContent = extT("unlock_sub_register");
+    else if (isLocalVaultUninitialized) subTitle.textContent = extT("local_uninitialized_hint");
     else if (isSingleUserServer) subTitle.textContent = extT("unlock_sub_single");
     else {
       const hasRemembered = Boolean(document.getElementById("displayUsername")?.textContent?.trim());
@@ -867,7 +895,11 @@ function copyToClipboard(val, label) {
 // Autofill helper
 function autofillCredentials(itemId) {
   if (window.chrome?.runtime?.sendMessage) {
-    chrome.runtime.sendMessage({ action: "autofill", itemId, lang: currentPopupLang }, (res) => {
+    const msg = { action: "autofill", itemId, lang: currentPopupLang };
+    if (Number.isInteger(targetAutofillTabId) && targetAutofillTabId > 0) {
+      msg.targetTabId = targetAutofillTabId;
+    }
+    chrome.runtime.sendMessage(msg, (res) => {
       const runtimeErr = chrome.runtime.lastError;
       if (runtimeErr || !res?.success) {
         showToast(res?.error || runtimeErr?.message || extT("autofill_failed"), true);
@@ -1694,6 +1726,8 @@ let authMode = "unlock";
 let pending2faTempToken = null;
 let pending2faUsername = "";
 let isSingleUserServer = false;
+let isLocalVaultUninitialized = false;
+let currentConfiguredServerUrl = "https://au1password.onrender.com";
 
 function isSafeHttpUrl(urlStr) {
   try {
@@ -1702,6 +1736,25 @@ function isSafeHttpUrl(urlStr) {
   } catch (e) {
     return false;
   }
+}
+
+function buildMigrateLegacyUrl(serverUrl) {
+  const raw = String(serverUrl || "").trim();
+  if (!isSafeHttpUrl(raw)) return "";
+  try {
+    const clean = raw.replace(/\/+$/, "");
+    const target = `${clean}/?action=migrate-legacy`;
+    return isSafeHttpUrl(target) ? new URL(target).href : "";
+  } catch (e) {
+    return "";
+  }
+}
+
+function setLockedServerSwitchOpen(open) {
+  const box = document.getElementById("lockedServerSwitchBox");
+  const toggleBtn = document.getElementById("btnToggleLockedServerSwitch");
+  if (box) box.style.display = open ? "block" : "none";
+  if (toggleBtn) toggleBtn.textContent = extT(open ? "locked_server_hide" : "locked_server_change");
 }
 
 function resetPopupRegRecoveryUi() {
@@ -1744,10 +1797,12 @@ function setPopupBootBanner(mode, msg = "") {
   const banner = document.getElementById("popupServerBootBanner");
   const txt = document.getElementById("popupServerBootText");
   const retryBtn = document.getElementById("btnRetryPopupStatus");
+  const switchBtn = document.getElementById("btnBootSwitchServer");
   if (!banner) return;
   if (mode === "hidden") {
     banner.style.display = "none";
     if (retryBtn) retryBtn.style.display = "none";
+    if (switchBtn) switchBtn.style.display = "none";
     return;
   }
   banner.style.display = "flex";
@@ -1756,15 +1811,17 @@ function setPopupBootBanner(mode, msg = "") {
     banner.style.borderColor = "rgba(244,63,94,0.35)";
     if (txt) txt.textContent = msg;
     if (retryBtn) { retryBtn.textContent = extT("retry"); retryBtn.style.display = "inline-flex"; }
+    if (switchBtn) { switchBtn.textContent = extT("switch_server_btn"); switchBtn.style.display = "inline-flex"; }
   } else {
     banner.style.background = "rgba(59,130,246,0.12)";
     banner.style.borderColor = "rgba(59,130,246,0.3)";
     if (txt) txt.textContent = msg || extT("server_connecting");
     if (retryBtn) retryBtn.style.display = "none";
+    if (switchBtn) switchBtn.style.display = "none";
   }
 }
 
-function showUnlockError(message, { legacyServerUrl = null } = {}) {
+function showUnlockError(message, { legacyServerUrl = null, showServerSwitch = false } = {}) {
   const errEl = document.getElementById("popupUnlockError");
   const legacyBox = document.getElementById("legacyUpgradeBox");
   const legacyLink = document.getElementById("linkLegacyUpgrade");
@@ -1774,12 +1831,19 @@ function showUnlockError(message, { legacyServerUrl = null } = {}) {
     errEl.style.display = "block";
   }
   if (legacyBox) {
-    if (legacyServerUrl && isSafeHttpUrl(legacyServerUrl)) {
-      if (legacyLink) legacyLink.href = new URL(legacyServerUrl).href;
+    const migrateHref = buildMigrateLegacyUrl(legacyServerUrl);
+    if (migrateHref) {
+      if (legacyLink) {
+        legacyLink.href = migrateHref;
+        legacyLink.textContent = extT("migrate_legacy_link");
+      }
       legacyBox.style.display = "block";
     } else {
       legacyBox.style.display = "none";
     }
+  }
+  if (showServerSwitch) {
+    setLockedServerSwitchOpen(true);
   }
 }
 
@@ -1787,7 +1851,10 @@ function hideUnlockNotices() {
   const errEl = document.getElementById("popupUnlockError");
   const legacyBox = document.getElementById("legacyUpgradeBox");
   const bannerEl = document.getElementById("popupLockReasonBanner");
-  if (errEl) errEl.style.display = "none";
+  if (errEl) {
+    errEl.textContent = "";
+    errEl.style.display = "none";
+  }
   if (legacyBox) legacyBox.style.display = "none";
   if (bannerEl) bannerEl.style.display = "none";
 }
@@ -1803,6 +1870,7 @@ function setAuthMode(mode) {
   const policyBox = document.getElementById("popupSignupPolicyBox");
   const regRecBox = document.getElementById("popupRegRecoveryBox");
   const forgotRow = document.getElementById("popupForgotRow");
+  const migrateRow = document.getElementById("popupMigrateLegacyRow");
   const btnUnlock = document.getElementById("btnPopupUnlock");
   const btnToggle = document.getElementById("btnToggleAuthMode");
   const acctBox = document.getElementById("rememberedAccountBox");
@@ -1816,12 +1884,15 @@ function setAuthMode(mode) {
     if (policyBox) policyBox.style.display = "block";
     if (regRecBox) regRecBox.style.display = "block";
     if (forgotRow) forgotRow.style.display = "none";
+    if (migrateRow) migrateRow.style.display = "none";
     if (btnUnlock) btnUnlock.textContent = extT("create_btn");
     if (btnToggle) btnToggle.textContent = extT("back_to_unlock");
     if (acctBox) acctBox.style.display = "none";
     if (inputWrap) inputWrap.style.display = "block";
-    if (userInp) userInp.value = "";
-    setTimeout(() => { if (userInp) userInp.focus(); }, 40);
+    if (userInp) {
+      userInp.value = "";
+      userInp.focus();
+    }
     return;
   }
 
@@ -1830,6 +1901,7 @@ function setAuthMode(mode) {
   if (policyBox) policyBox.style.display = "none";
   if (regRecBox) regRecBox.style.display = "none";
   if (forgotRow) forgotRow.style.display = "block";
+  if (migrateRow) migrateRow.style.display = "block";
   if (btnUnlock) btnUnlock.textContent = extT("unlock_btn");
   if (btnToggle) btnToggle.textContent = extT("create_btn");
 
@@ -1837,9 +1909,13 @@ function setAuthMode(mode) {
     if (acctBox) acctBox.style.display = "none";
     if (inputWrap) inputWrap.style.display = "none";
     if (subTitle) subTitle.textContent = extT("unlock_sub_single");
+  } else if (isLocalVaultUninitialized) {
+    if (acctBox) acctBox.style.display = "none";
+    if (inputWrap) inputWrap.style.display = "block";
+    if (subTitle) subTitle.textContent = extT("local_uninitialized_hint");
   } else if (window.chrome?.storage?.local) {
     chrome.storage.local.get("lastUsername", (data) => {
-      if (typeof window.updateAccountUI === "function") {
+      if (authMode === "unlock" && !isSingleUserServer && !isLocalVaultUninitialized && typeof window.updateAccountUI === "function") {
         window.updateAccountUI(data?.lastUsername || "");
       }
     });
@@ -1933,21 +2009,18 @@ function setExtensionLockedState(locked) {
 
     clearSensitiveAuthInputs();
 
-    if (authMode === "unlock" && !isSingleUserServer && window.chrome?.storage?.local) {
+    if (authMode === "unlock" && !isSingleUserServer && !isLocalVaultUninitialized && window.chrome?.storage?.local) {
       chrome.storage.local.get("lastUsername", (data) => {
-        if (typeof window.updateAccountUI === "function") {
+        if (authMode === "unlock" && !isSingleUserServer && !isLocalVaultUninitialized && typeof window.updateAccountUI === "function") {
           window.updateAccountUI(data?.lastUsername || "");
         }
       });
     }
 
-    setTimeout(() => {
-      const pass = document.getElementById("popupMasterPass");
-      if (pass) {
-        pass.value = "";
-        pass.focus();
-      }
-    }, 50);
+    const pass = document.getElementById("popupMasterPass");
+    if (pass && popupVaultLocked && authMode === "unlock") {
+      pass.focus();
+    }
   } else {
     document.body.classList.remove("vault-locked");
     if (badge) {
@@ -2186,6 +2259,13 @@ function handlePopupUnlock(e) {
         if (confirmInput) confirmInput.value = "";
 
         const runtimeErr = chrome.runtime.lastError;
+        if (!runtimeErr && res && res.unsupported_zk_server) {
+          showUnlockError(
+            extT("err_unsupported_zk_server", { url: res.serverUrl || currentConfiguredServerUrl }),
+            { showServerSwitch: true }
+          );
+          return;
+        }
         if (!runtimeErr && res && res.success) {
           resetPopupRegRecoveryUi();
           authMode = "unlock";
@@ -2260,10 +2340,18 @@ function handlePopupUnlock(e) {
 
       if (passInput) passInput.value = "";
 
+      if (!runtimeErr && res && res.unsupported_zk_server) {
+        showUnlockError(
+          extT("err_unsupported_zk_server", { url: res.serverUrl || currentConfiguredServerUrl }),
+          { showServerSwitch: true }
+        );
+        return;
+      }
+
       if (!runtimeErr && res && (res.legacy_upgrade_required || res.mode === "legacy_upgrade_required")) {
         showUnlockError(
           res.error || extT("err_legacy_upgrade"),
-          { legacyServerUrl: res.serverUrl }
+          { legacyServerUrl: res.serverUrl || currentConfiguredServerUrl }
         );
         return;
       }
@@ -2271,7 +2359,12 @@ function handlePopupUnlock(e) {
       if (!runtimeErr && res && res.success) {
         completeAuthUnlockSuccess(res.data?.username || username);
       } else {
-        showUnlockError(runtimeErr?.message || res?.error || extT("err_bad_creds"));
+        const rawErr = runtimeErr?.message || res?.error || extT("err_bad_creds");
+        const isMultiUserCredErr = !runtimeErr && !isSingleUserServer && !/too many failed|unavailable|timed out|required/i.test(rawErr);
+        showUnlockError(
+          isMultiUserCredErr ? extT("err_bad_creds_legacy_hint") : rawErr,
+          isMultiUserCredErr ? { legacyServerUrl: currentConfiguredServerUrl } : {}
+        );
       }
     });
   } else {
@@ -2373,7 +2466,7 @@ function loadVaultData() {
   const urlParams = new URLSearchParams(window.location.search);
   const isPreview = urlParams.get("preview") === "1" || !window.chrome?.runtime?.sendMessage;
 
-  if (window._isExplicitlyLocked) {
+  if (isPreview && window._isExplicitlyLocked) {
     setExtensionLockedState(true);
     return;
   }
@@ -2472,8 +2565,12 @@ function loadVaultData() {
 
     setPopupBootBanner("hidden");
     const st = res.data;
-    if (st && st.unlocked) {
-      isSingleUserServer = Boolean(st.mode === "single_user" && st.user_count === 0);
+    const hasSingleUserShape = Boolean(st && st.user_count === 0 && (st.mode === "single_user" || !st.mode));
+    const computedSingleUser = Boolean(hasSingleUserShape && (st.exists === true || (st.exists === undefined && st.mode === "single_user")));
+    isLocalVaultUninitialized = Boolean(hasSingleUserShape && st.exists === false);
+
+    if (st && st.unlocked && !window._isExplicitlyLocked) {
+      isSingleUserServer = computedSingleUser;
       setExtensionLockedState(false);
       const itemRequestVersion = vaultStateVersion;
 
@@ -2491,7 +2588,7 @@ function loadVaultData() {
         }
       });
     } else {
-      isSingleUserServer = Boolean(st && st.mode === "single_user" && st.user_count === 0);
+      isSingleUserServer = computedSingleUser;
       setExtensionLockedState(true);
 
       const bannerEl = document.getElementById("popupLockReasonBanner");
@@ -2514,6 +2611,19 @@ function loadVaultData() {
         if (acctBox) acctBox.style.display = "none";
         if (inputWrap) inputWrap.style.display = "none";
         if (subTitle) subTitle.textContent = extT("unlock_sub_single");
+      } else if (isLocalVaultUninitialized && authMode === "unlock") {
+        const acctBox = document.getElementById("rememberedAccountBox");
+        const inputWrap = document.getElementById("usernameInputWrapper");
+        const subTitle = document.getElementById("unlockSubtitle");
+        if (acctBox) acctBox.style.display = "none";
+        if (inputWrap) inputWrap.style.display = "block";
+        if (subTitle) subTitle.textContent = extT("local_uninitialized_hint");
+      }
+      if (st?.zk_supported === false) {
+        showUnlockError(
+          extT("err_unsupported_zk_server", { url: res?.serverUrl || currentConfiguredServerUrl }),
+          { showServerSwitch: true }
+        );
       }
     }
   });
@@ -2819,16 +2929,24 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   function updateServerUrlUI(sUrl) {
+    if (isSafeHttpUrl(sUrl)) {
+      currentConfiguredServerUrl = String(sUrl).trim().replace(/\/+$/, "");
+    }
     const lbl = document.getElementById("currentServerLabel");
     if (lbl) lbl.textContent = sUrl;
     const inp = document.getElementById("settingServerUrl");
     if (inp) inp.value = sUrl;
+    const lockedInp = document.getElementById("lockedServerUrlInput");
+    if (lockedInp) lockedInp.value = sUrl;
     const linkApp = document.getElementById("linkOpenApp");
     if (linkApp && isSafeHttpUrl(sUrl)) linkApp.href = sUrl;
     const linkSettings = document.getElementById("linkOpenAppSettings");
     if (linkSettings && isSafeHttpUrl(sUrl)) linkSettings.href = sUrl;
+    const migrateHref = buildMigrateLegacyUrl(sUrl);
     const linkLegacy = document.getElementById("linkLegacyUpgrade");
-    if (linkLegacy && isSafeHttpUrl(sUrl)) linkLegacy.href = sUrl;
+    if (linkLegacy && migrateHref) linkLegacy.href = migrateHref;
+    const linkLockedLegacy = document.getElementById("linkLockedMigrateLegacy");
+    if (linkLockedLegacy && migrateHref) linkLockedLegacy.href = migrateHref;
   }
 
   window.updateAccountUI = function(savedUsername) {
@@ -2839,28 +2957,32 @@ document.addEventListener("DOMContentLoaded", () => {
     const subTitle = document.getElementById("unlockSubtitle");
     const passInp = document.getElementById("popupMasterPass");
 
+    const canAutoFocusUnlock = () => {
+      if (!popupVaultLocked || authMode !== "unlock") return false;
+      const ae = document.activeElement;
+      return !ae || ae === document.body || ae === document.getElementById("btnSwitchAccount");
+    };
+
     if (savedUsername && savedUsername.trim()) {
       if (acctBox) acctBox.style.display = "flex";
       if (inputWrap) inputWrap.style.display = "none";
       if (nameSpan) nameSpan.textContent = savedUsername.trim();
       if (uInp) uInp.value = savedUsername.trim();
       if (subTitle) subTitle.textContent = extT("unlock_sub_remembered");
-      setTimeout(() => { if (passInp) passInp.focus(); }, 60);
+      if (passInp && canAutoFocusUnlock()) passInp.focus();
     } else {
       if (acctBox) acctBox.style.display = "none";
       if (inputWrap) inputWrap.style.display = "block";
-      if (subTitle) subTitle.textContent = extT("unlock_sub_multi");
-      setTimeout(() => { if (uInp) uInp.focus(); }, 60);
+      if (subTitle) subTitle.textContent = extT(isLocalVaultUninitialized ? "local_uninitialized_hint" : "unlock_sub_multi");
+      if (uInp && canAutoFocusUnlock()) uInp.focus();
     }
   };
 
-  // Restore remembered username
+  // Restore remembered username (guarded against single-user mode)
   if (window.chrome?.storage?.local) {
     chrome.storage.local.get("lastUsername", (data) => {
-      if (data && data.lastUsername) {
-        window.updateAccountUI(data.lastUsername);
-      } else {
-        window.updateAccountUI("");
+      if (authMode === "unlock" && !isSingleUserServer && !isLocalVaultUninitialized) {
+        window.updateAccountUI(data?.lastUsername || "");
       }
     });
   } else {
@@ -2930,8 +3052,11 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  // Server setting controls
+  // Server setting controls (shared between Settings tab & Locked-view Server Switcher)
   function applyServerUrlSetting(val, successMsg) {
+    window._isExplicitlyLocked = false;
+    hideUnlockNotices();
+    clearSensitiveAuthInputs();
     if (window.chrome?.runtime?.sendMessage) {
       setExtensionLockedState(true);
       chrome.runtime.sendMessage({ action: "setServerUrl", serverUrl: val }, (res) => {
@@ -2942,43 +3067,58 @@ document.addEventListener("DOMContentLoaded", () => {
           return;
         }
         updateServerUrlUI(res.serverUrl);
+        setLockedServerSwitchOpen(false);
         showToast(successMsg || extT("server_updated_toast", { url: res.serverUrl }));
         loadVaultData();
       });
     } else {
       updateServerUrlUI(val);
+      setLockedServerSwitchOpen(false);
       showToast(successMsg || extT("server_updated_toast", { url: val }));
     }
   }
 
-  const btnSaveServerUrl = document.getElementById("btnSaveServerUrl");
-  if (btnSaveServerUrl) {
-    btnSaveServerUrl.addEventListener("click", () => {
-      const val = (document.getElementById("settingServerUrl")?.value || "").trim();
+  function bindServerSwitchControls({ inputId, saveBtnId, cloudBtnId, localBtnId }) {
+    document.getElementById(saveBtnId)?.addEventListener("click", () => {
+      const val = (document.getElementById(inputId)?.value || "").trim();
       if (!val) return;
       applyServerUrlSetting(val);
     });
-  }
-
-  const btnPresetCloud = document.getElementById("btnPresetCloud");
-  if (btnPresetCloud) {
-    btnPresetCloud.addEventListener("click", () => {
+    document.getElementById(cloudBtnId)?.addEventListener("click", () => {
       const val = "https://au1password.onrender.com";
-      const inp = document.getElementById("settingServerUrl");
+      const inp = document.getElementById(inputId);
       if (inp) inp.value = val;
       applyServerUrlSetting(val, extT("switched_cloud_toast"));
     });
-  }
-
-  const btnPresetLocal = document.getElementById("btnPresetLocal");
-  if (btnPresetLocal) {
-    btnPresetLocal.addEventListener("click", () => {
+    document.getElementById(localBtnId)?.addEventListener("click", () => {
       const val = "http://127.0.0.1:8765";
-      const inp = document.getElementById("settingServerUrl");
+      const inp = document.getElementById(inputId);
       if (inp) inp.value = val;
       applyServerUrlSetting(val, extT("switched_local_toast"));
     });
   }
+
+  bindServerSwitchControls({
+    inputId: "settingServerUrl",
+    saveBtnId: "btnSaveServerUrl",
+    cloudBtnId: "btnPresetCloud",
+    localBtnId: "btnPresetLocal"
+  });
+  bindServerSwitchControls({
+    inputId: "lockedServerUrlInput",
+    saveBtnId: "btnLockedSaveServerUrl",
+    cloudBtnId: "btnLockedPresetCloud",
+    localBtnId: "btnLockedPresetLocal"
+  });
+
+  document.getElementById("btnToggleLockedServerSwitch")?.addEventListener("click", () => {
+    const box = document.getElementById("lockedServerSwitchBox");
+    setLockedServerSwitchOpen(!(box && box.style.display === "block"));
+  });
+  document.getElementById("btnBootSwitchServer")?.addEventListener("click", () => {
+    setLockedServerSwitchOpen(true);
+    document.getElementById("lockedServerUrlInput")?.focus();
+  });
 
   // Tab switching buttons
   document.querySelectorAll(".tab-btn").forEach(btn => {
@@ -2995,23 +3135,39 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  // Query active tab URL & Host
-  if (window.chrome?.tabs?.query) {
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      if (tabs && tabs[0]?.url) {
-        try {
-          currentFullUrl = tabs[0].url;
-          const u = new URL(tabs[0].url);
-          currentHost = u.hostname.toLowerCase();
-          const parts = currentHost.split(".");
-          rootHost = parts.length >= 2 ? parts.slice(-2).join(".") : currentHost;
-          document.getElementById("activeSiteHost").textContent = currentHost;
-        } catch (e) {
-          document.getElementById("activeSiteHost").textContent = "Local / System Page";
-        }
+  function applyActiveTabUrl(rawUrl) {
+    if (!rawUrl) {
+      document.getElementById("activeSiteHost").textContent = "Desktop";
+      return;
+    }
+    try {
+      currentFullUrl = rawUrl;
+      const u = new URL(rawUrl);
+      currentHost = u.hostname.toLowerCase();
+      const parts = currentHost.split(".");
+      rootHost = parts.length >= 2 ? parts.slice(-2).join(".") : currentHost;
+      document.getElementById("activeSiteHost").textContent = currentHost;
+    } catch (e) {
+      document.getElementById("activeSiteHost").textContent = "Local / System Page";
+    }
+  }
+
+  // Query active tab URL & Host (supports ?from=dropdown&tabId= when opened in auxiliary popup window)
+  const fromDropdown = urlParams.get("from") === "dropdown";
+  const tabIdParam = Number(urlParams.get("tabId"));
+  if (fromDropdown && Number.isInteger(tabIdParam) && tabIdParam > 0 && window.chrome?.tabs?.get) {
+    targetAutofillTabId = tabIdParam;
+    chrome.tabs.get(tabIdParam, (tab) => {
+      if (!chrome.runtime?.lastError && tab?.url) {
+        applyActiveTabUrl(tab.url);
       } else {
-        document.getElementById("activeSiteHost").textContent = "Desktop";
+        document.getElementById("activeSiteHost").textContent = "Local / System Page";
       }
+      loadVaultData();
+    });
+  } else if (window.chrome?.tabs?.query) {
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      applyActiveTabUrl(tabs?.[0]?.url || "");
       loadVaultData();
     });
   } else {
