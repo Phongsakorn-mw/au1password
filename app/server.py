@@ -28,8 +28,44 @@ import struct
 import urllib.parse
 import urllib.request
 import urllib.error
+from contextlib import contextmanager
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
+
+try:
+    from .recovery import (
+        BACKUP_STAGE_TTL_SECONDS,
+        CHALLENGE_TTL_SECONDS,
+        RECOVERY_RATE_LIMIT,
+        RECOVERY_RATE_WINDOW_SECONDS,
+        RecoveryProtocolError,
+        challenge_message,
+        decode_base64url,
+        encode_base64url,
+        validate_account_id,
+        validate_code_list,
+        validate_p256_public_key,
+        validate_recovery_wrapper,
+        validate_uuid,
+        verify_p256_signature,
+    )
+except ImportError:
+    from recovery import (
+        BACKUP_STAGE_TTL_SECONDS,
+        CHALLENGE_TTL_SECONDS,
+        RECOVERY_RATE_LIMIT,
+        RECOVERY_RATE_WINDOW_SECONDS,
+        RecoveryProtocolError,
+        challenge_message,
+        decode_base64url,
+        encode_base64url,
+        validate_account_id,
+        validate_code_list,
+        validate_p256_public_key,
+        validate_recovery_wrapper,
+        validate_uuid,
+        verify_p256_signature,
+    )
 
 # Paths
 data_dir_env = os.environ.get("AU1_DATA_DIR") or os.environ.get("OTTER_DATA_DIR")
@@ -125,6 +161,7 @@ active_sessions = {}
 temp_2fa_sessions = {}
 temp_2fa_setups = {}
 oauth_states = {}
+recovery_sessions = {}
 
 def verify_totp(secret: str, code: str, window: int = 1) -> bool:
     """Verify standard RFC 6238 TOTP 6-digit code with +/- window steps."""
@@ -260,11 +297,35 @@ def init_db(force=False):
                 for ddl in (
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_salt TEXT",
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_verifier TEXT",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS account_id TEXT",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS account_version INTEGER NOT NULL DEFAULT 1",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS migration_verified INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_generation INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_key_id TEXT",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_public_key TEXT",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_wrapper_json TEXT",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS backup_generation INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS backup_active_set_id TEXT",
                 ):
                     try:
                         conn.execute(ddl)
                     except Exception:
                         pass
+                for ddl in (
+                    "CREATE UNIQUE INDEX IF NOT EXISTS users_account_id_unique ON users (account_id)",
+                    "CREATE TABLE IF NOT EXISTS recovery_challenges (challenge_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, purpose TEXT NOT NULL, generation INTEGER NOT NULL, account_version INTEGER NOT NULL, account_etag TEXT, nonce_base64url TEXT NOT NULL, context_id TEXT, proof_id TEXT, subject TEXT, expires_at DOUBLE PRECISION NOT NULL, consumed_at DOUBLE PRECISION, created_at DOUBLE PRECISION NOT NULL)",
+                    "CREATE INDEX IF NOT EXISTS recovery_challenges_account_idx ON recovery_challenges (account_id, purpose, expires_at)",
+                    "CREATE TABLE IF NOT EXISTS backup_sets (set_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, generation INTEGER NOT NULL, status TEXT NOT NULL, fingerprint TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL, expires_at DOUBLE PRECISION NOT NULL)",
+                    "CREATE INDEX IF NOT EXISTS backup_sets_account_idx ON backup_sets (account_id, status, expires_at)",
+                    "CREATE TABLE IF NOT EXISTS backup_keys (code_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, set_id TEXT NOT NULL, public_key_base64url TEXT NOT NULL, status TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL, used_at DOUBLE PRECISION)",
+                    "CREATE INDEX IF NOT EXISTS backup_keys_set_idx ON backup_keys (account_id, set_id, status)",
+                    "CREATE TABLE IF NOT EXISTS recovery_rate_limits (account_id TEXT NOT NULL, ip_hash TEXT NOT NULL, window_started_at DOUBLE PRECISION NOT NULL, failure_count INTEGER NOT NULL, PRIMARY KEY (account_id, ip_hash))",
+                ):
+                    conn.execute(ddl)
+                try:
+                    conn.execute("ALTER TABLE recovery_challenges ADD COLUMN IF NOT EXISTS account_etag TEXT")
+                except Exception:
+                    pass
             else:
                 conn.execute("""
                     CREATE TABLE IF NOT EXISTS users (
@@ -293,11 +354,35 @@ def init_db(force=False):
                     "ALTER TABLE users ADD COLUMN totp_enabled INTEGER DEFAULT 0",
                     "ALTER TABLE users ADD COLUMN auth_salt TEXT",
                     "ALTER TABLE users ADD COLUMN auth_verifier TEXT",
+                    "ALTER TABLE users ADD COLUMN account_id TEXT",
+                    "ALTER TABLE users ADD COLUMN account_version INTEGER NOT NULL DEFAULT 1",
+                    "ALTER TABLE users ADD COLUMN migration_verified INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE users ADD COLUMN recovery_generation INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE users ADD COLUMN recovery_key_id TEXT",
+                    "ALTER TABLE users ADD COLUMN recovery_public_key TEXT",
+                    "ALTER TABLE users ADD COLUMN recovery_wrapper_json TEXT",
+                    "ALTER TABLE users ADD COLUMN backup_generation INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE users ADD COLUMN backup_active_set_id TEXT",
                 ):
                     try:
                         conn.execute(ddl)
                     except Exception:
                         pass
+                for ddl in (
+                    "CREATE UNIQUE INDEX IF NOT EXISTS users_account_id_unique ON users (account_id)",
+                    "CREATE TABLE IF NOT EXISTS recovery_challenges (challenge_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, purpose TEXT NOT NULL, generation INTEGER NOT NULL, account_version INTEGER NOT NULL, account_etag TEXT, nonce_base64url TEXT NOT NULL, context_id TEXT, proof_id TEXT, subject TEXT, expires_at REAL NOT NULL, consumed_at REAL, created_at REAL NOT NULL)",
+                    "CREATE INDEX IF NOT EXISTS recovery_challenges_account_idx ON recovery_challenges (account_id, purpose, expires_at)",
+                    "CREATE TABLE IF NOT EXISTS backup_sets (set_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, generation INTEGER NOT NULL, status TEXT NOT NULL, fingerprint TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL)",
+                    "CREATE INDEX IF NOT EXISTS backup_sets_account_idx ON backup_sets (account_id, status, expires_at)",
+                    "CREATE TABLE IF NOT EXISTS backup_keys (code_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, set_id TEXT NOT NULL, public_key_base64url TEXT NOT NULL, status TEXT NOT NULL, created_at REAL NOT NULL, used_at REAL)",
+                    "CREATE INDEX IF NOT EXISTS backup_keys_set_idx ON backup_keys (account_id, set_id, status)",
+                    "CREATE TABLE IF NOT EXISTS recovery_rate_limits (account_id TEXT NOT NULL, ip_hash TEXT NOT NULL, window_started_at REAL NOT NULL, failure_count INTEGER NOT NULL, PRIMARY KEY (account_id, ip_hash))",
+                ):
+                    conn.execute(ddl)
+                try:
+                    conn.execute("ALTER TABLE recovery_challenges ADD COLUMN account_etag TEXT")
+                except Exception:
+                    pass
         _db_initialized = True
 
 try:
@@ -425,6 +510,9 @@ def prune_expired_sessions():
         expired_sess = [k for k, v in active_sessions.items() if now - v.get("token_created_at", now) > 86400]
         for k in expired_sess:
             active_sessions.pop(k, None)
+        expired_recovery = [k for k, v in recovery_sessions.items() if v.get("expires_at", 0) < now]
+        for k in expired_recovery:
+            recovery_sessions.pop(k, None)
 
 def get_local_ip():
     try:
@@ -834,6 +922,115 @@ def _compute_envelope_etag(env_or_str) -> str:
     else:
         canonical = json.dumps(env_or_str, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
+
+def _compute_account_etag(account_id, account_version, envelope):
+    material = "\x00".join((
+        str(account_id),
+        str(account_version),
+        _compute_envelope_etag(envelope or ""),
+    )).encode("utf-8")
+    return hashlib.sha256(material).hexdigest()
+
+_GENERIC_RECOVERY_ERROR = "Unable to process recovery request"
+
+def _generic_recovery_failure(status=401):
+    return {"error": _GENERIC_RECOVERY_ERROR}, status
+
+@contextmanager
+def _db_transaction(conn):
+    prev_autocommit = None
+    if conn.is_pg:
+        prev_autocommit = conn.conn.autocommit
+        conn.conn.autocommit = False
+        conn.execute("BEGIN")
+    else:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        conn.conn.commit()
+    except Exception:
+        conn.conn.rollback()
+        raise
+    finally:
+        if conn.is_pg and prev_autocommit is not None:
+            conn.conn.autocommit = prev_autocommit
+
+def _valid_expected_version(value):
+    return not isinstance(value, bool) and isinstance(value, int) and value > 0
+
+def _validate_expected_state(body):
+    version = body.get("expected_version")
+    etag = body.get("expected_etag")
+    if not _valid_expected_version(version) or not isinstance(etag, str) or not etag:
+        raise RecoveryProtocolError("invalid request")
+    return version, etag
+
+def _account_row_by_id(conn, account_id):
+    return conn.execute(
+        "SELECT username, account_id, account_version, envelope, recovery_generation, recovery_key_id, recovery_public_key, recovery_wrapper_json, backup_generation, backup_active_set_id, auth_salt, auth_verifier, totp_secret, totp_enabled "
+        "FROM users WHERE account_id = ?",
+        (account_id,),
+    ).fetchone()
+
+def _lock_account_row_by_id(conn, account_id):
+    if conn.is_pg:
+        conn.execute("SELECT account_id FROM users WHERE account_id = ? FOR UPDATE", (account_id,)).fetchone()
+    return _account_row_by_id(conn, account_id)
+
+class _RecoveryStateConflict(Exception):
+    pass
+
+def _account_state_payload(row):
+    if not row:
+        return None
+    return {
+        "account_id": row[1],
+        "account_version": int(row[2] or 1),
+        "account_etag": _compute_account_etag(row[1], int(row[2] or 1), row[3]),
+        "recovery_generation": int(row[4] or 0),
+        "recovery_enrolled": bool(row[6] and row[7]),
+        "backup_generation": int(row[8] or 0),
+        "backup_active": bool(row[9]),
+    }
+
+def _recovery_ip_hash(client_ip):
+    return hashlib.sha256(str(client_ip or "unknown").encode("utf-8")).hexdigest()
+
+def _recovery_rate_limited(conn, account_id, ip_hash, now):
+    row = conn.execute(
+        "SELECT window_started_at, failure_count FROM recovery_rate_limits WHERE account_id = ? AND ip_hash = ?",
+        (account_id, ip_hash),
+    ).fetchone()
+    if not row:
+        return False
+    started, failures = float(row[0]), int(row[1])
+    return now - started < RECOVERY_RATE_WINDOW_SECONDS and failures >= RECOVERY_RATE_LIMIT
+
+def _record_recovery_failure(conn, account_id, ip_hash, now):
+    conn.execute(
+        "INSERT INTO recovery_rate_limits (account_id, ip_hash, window_started_at, failure_count) VALUES (?, ?, ?, 1) "
+        "ON CONFLICT (account_id, ip_hash) DO UPDATE SET "
+        "window_started_at = CASE WHEN excluded.window_started_at - recovery_rate_limits.window_started_at >= ? "
+        "THEN excluded.window_started_at ELSE recovery_rate_limits.window_started_at END, "
+        "failure_count = CASE WHEN excluded.window_started_at - recovery_rate_limits.window_started_at >= ? "
+        "THEN 1 ELSE recovery_rate_limits.failure_count + 1 END",
+        (account_id, ip_hash, now, RECOVERY_RATE_WINDOW_SECONDS, RECOVERY_RATE_WINDOW_SECONDS),
+    )
+    row = conn.execute(
+        "SELECT failure_count FROM recovery_rate_limits WHERE account_id = ? AND ip_hash = ?",
+        (account_id, ip_hash),
+    ).fetchone()
+    return int(row[0])
+
+def _clear_recovery_failures(conn, account_id, ip_hash):
+    conn.execute("DELETE FROM recovery_rate_limits WHERE account_id = ? AND ip_hash = ?", (account_id, ip_hash))
+
+def _require_protocol_fields(body, required, optional=()):
+    if not isinstance(body, dict):
+        raise RecoveryProtocolError("invalid request")
+    keys = set(body)
+    if not set(required).issubset(keys) or keys.difference(set(required) | set(optional)):
+        raise RecoveryProtocolError("invalid request")
 
 # ==============================================================================
 # REAL GOOGLE DRIVE V3 & OAUTH 2.0 INTEGRATION
@@ -2066,7 +2263,6 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         user_rl_key: str,
         origin,
         include_session_token_field: bool = True,
-        pending_backfill=None,
     ):
         if raw_totp_code is not None and not isinstance(raw_totp_code, str):
             self._send_json({"error": "totp_code must be a string"}, 400, origin)
@@ -2084,18 +2280,21 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                         "salt": sess_template.get("salt"),
                         "vault": sess_template.get("vault"),
                         "zk_only": bool(sess_template.get("zk_only")),
+                        "account_id": sess_template.get("account_id"),
                         "totp_secret": totp_secret,
-                        "pending_backfill": pending_backfill,
                         "failed_attempts": 0,
                         "expires_at": time.time() + 300,
                     }
-                self._send_json({
+                resp_2fa = {
                     "success": True,
                     "requires_2fa": True,
                     "temp_token": temp_token,
                     "username": username_db,
                     "message": "Two-factor authentication code required",
-                }, 200, origin)
+                }
+                if sess_template.get("zk_only") and sess_template.get("account_id"):
+                    resp_2fa["account_id"] = sess_template["account_id"]
+                self._send_json(resp_2fa, 200, origin)
                 return
 
             tfa_err_payload = None
@@ -2125,20 +2324,11 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self._send_json(tfa_err_payload, tfa_err_status, origin)
                 return
 
-        if pending_backfill:
-            auth_salt_b64, auth_verifier = pending_backfill
-            with _db_lock:
-                with get_db() as conn:
-                    conn.execute(
-                        "UPDATE users SET auth_salt = ?, auth_verifier = ?, updated_at = ? WHERE username = ? AND auth_verifier IS NULL",
-                        (auth_salt_b64, auth_verifier, time.time(), username_db),
-                    )
-                    conn.commit()
-
         session_token = secrets.token_hex(32)
         is_zk_only = bool(sess_template.get("zk_only"))
         sess = {
             "username": username_db,
+            "account_id": sess_template.get("account_id"),
             "unlocked": True,
             "zk_only": is_zk_only,
             "derived_key": None if is_zk_only else sess_template.get("derived_key"),
@@ -2160,6 +2350,8 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 "username": username_db,
                 "zk_only": True,
             }
+            if sess_template.get("account_id"):
+                resp_payload["account_id"] = sess_template["account_id"]
         else:
             vault_obj = sess_template.get("vault") or {}
             resp_payload = {
@@ -2190,7 +2382,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         init_db()
         with get_db() as conn:
             cursor = conn.execute(
-                "SELECT username, salt, envelope, totp_secret, totp_enabled, auth_verifier FROM users WHERE username = ?",
+                "SELECT username, salt, envelope, totp_secret, totp_enabled, account_id FROM users WHERE username = ?",
                 (username,)
             )
             row = cursor.fetchone()
@@ -2200,7 +2392,11 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "Invalid username or password"}, 401, origin)
             return
 
-        username_db, salt_db, envelope_str, totp_secret, totp_enabled, existing_verifier = row
+        username_db, salt_db, envelope_str, totp_secret, totp_enabled, account_id = row
+        if account_id:
+            record_failed_attempt(rl_key)
+            self._send_json({"error": "Invalid username or password"}, 401, origin)
+            return
         try:
             envelope = json.loads(envelope_str)
             decrypted, key, salt = decrypt_vault(envelope, password)
@@ -2208,13 +2404,6 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             record_failed_attempt(rl_key)
             self._send_json({"error": "Invalid username or password"}, 401, origin)
             return
-
-        pending_backfill = None
-        if not existing_verifier:
-            cfg = load_config()
-            env_iters = envelope.get("kdf", {}).get("iterations")
-            kdf_iters = env_iters if isinstance(env_iters, int) and env_iters >= 100_000 else cfg["security"]["kdf_iterations"]
-            pending_backfill = _derive_legacy_auth_material(password, kdf_iters)
 
         self._complete_2fa_and_issue_session(
             username_db=username_db,
@@ -2225,7 +2414,6 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             user_rl_key=rl_key,
             origin=origin,
             include_session_token_field=include_session_token_field,
-            pending_backfill=pending_backfill,
         )
 
     def _send_json(self, data, status=200, origin=None):
@@ -2234,6 +2422,1235 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         self._apply_security_headers(origin)
         self.end_headers()
         self.wfile.write(json.dumps(data).encode("utf-8"))
+
+    def _send_recovery_error(self, status=401, origin=None):
+        self._send_json({"error": _GENERIC_RECOVERY_ERROR}, status, origin)
+
+    def _get_recovery_zk_session(self, account_id, origin, allow_pending=False, require_fresh=False):
+        token = self._extract_token()
+        session = None
+        is_pending = False
+        with state_lock:
+            if token:
+                session = active_sessions.get(token)
+                if session is None and allow_pending:
+                    candidate = temp_2fa_sessions.get(token)
+                    if candidate and candidate.get("expires_at", 0) >= time.time():
+                        session = candidate
+                        is_pending = True
+        if not session or session.get("zk_only") is not True or session.get("account_id") != account_id:
+            self._send_recovery_error(401, origin)
+            return None, False
+        if not is_pending and not session.get("unlocked"):
+            self._send_recovery_error(401, origin)
+            return None, False
+        if require_fresh and not is_pending and time.time() - session.get("token_created_at", 0) > 300:
+            self._send_recovery_error(401, origin)
+            return None, False
+        return session, is_pending
+
+    def _handle_recovery_get(self, url, params, origin):
+        try:
+            raw_account_id = params.get("account_id", [""])[0]
+            account_id = validate_account_id(raw_account_id)
+            if url.path == "/api/recovery/state":
+                session, _ = self._get_recovery_zk_session(account_id, origin, allow_pending=True)
+                if not session:
+                    return
+                init_db()
+                with get_db() as conn:
+                    row = _account_row_by_id(conn, account_id)
+                    remaining_count = 0
+                    if row and row[9]:
+                        remaining_count = int(conn.execute(
+                            "SELECT count(*) FROM backup_keys WHERE account_id = ? AND set_id = ? AND status = 'active'",
+                            (account_id, row[9]),
+                        ).fetchone()[0])
+                payload = _account_state_payload(row)
+                if not payload or not row[11]:
+                    self._send_recovery_error(401, origin)
+                    return
+                self._send_json({"success": True, "backup_remaining_count": remaining_count, **payload}, 200, origin)
+                return
+
+            token = self._extract_token()
+            token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest() if token else ""
+            with state_lock:
+                recovery_session = recovery_sessions.get(token_digest)
+                if recovery_session and recovery_session.get("expires_at", 0) < time.time():
+                    recovery_sessions.pop(token_digest, None)
+                    recovery_session = None
+            raw_version = params.get("expected_version", [""])[0]
+            expected_etag = params.get("expected_etag", [""])[0]
+            if not recovery_session or recovery_session["account_id"] != account_id:
+                self._send_recovery_error(401, origin)
+                return
+            try:
+                expected_version = int(raw_version)
+            except (TypeError, ValueError):
+                self._send_recovery_error(400, origin)
+                return
+            init_db()
+            with get_db() as conn:
+                row = _account_row_by_id(conn, account_id)
+            state = _account_state_payload(row)
+            if (
+                not row
+                or not row[6]
+                or not row[7]
+                or state["account_version"] != expected_version
+                or not secrets.compare_digest(state["account_etag"], expected_etag)
+                or recovery_session["generation"] != state["recovery_generation"]
+                or recovery_session["account_version"] != expected_version
+            ):
+                self._send_recovery_error(401, origin)
+                return
+            self._send_json({
+                "success": True,
+                "account_id": account_id,
+                "account_version": state["account_version"],
+                "account_etag": state["account_etag"],
+                "recovery_generation": state["recovery_generation"],
+                "envelope": json.loads(row[3]) if row[3] else None,
+                "recovery_public_key_base64url": row[6],
+                "recovery_wrapper": json.loads(row[7]),
+            }, 200, origin)
+        except RecoveryProtocolError:
+            self._send_recovery_error(400, origin)
+        except Exception:
+            sys.stderr.write("[Recovery protocol] Read failed\n")
+            self._send_recovery_error(500, origin)
+
+    def _handle_recovery_post(self, path, body, origin):
+        try:
+            if path == "/api/auth/zk/registration-challenge":
+                self._create_registration_challenge(body, origin)
+            elif path == "/api/recovery/challenge":
+                self._create_recovery_challenge(body, origin)
+            elif path == "/api/recovery/verify":
+                self._verify_recovery_challenge(body, origin)
+            elif path == "/api/recovery/complete":
+                self._complete_recovery(body, origin)
+            elif path == "/api/recovery/rotate":
+                self._rotate_recovery_key(body, origin)
+            elif path == "/api/recovery/revoke":
+                self._revoke_recovery_key(body, origin)
+            elif path == "/api/backup-codes/stage":
+                self._stage_backup_codes(body, origin)
+            elif path == "/api/backup-codes/activate":
+                self._activate_backup_codes(body, origin)
+            elif path == "/api/backup-codes/cancel":
+                self._cancel_backup_codes(body, origin)
+            elif path == "/api/backup-codes/use":
+                self._use_backup_code(body, origin)
+        except _RecoveryStateConflict:
+            self._send_recovery_error(409, origin)
+        except RecoveryProtocolError:
+            self._send_recovery_error(400, origin)
+        except Exception:
+            sys.stderr.write("[Recovery protocol] Request failed\n")
+            self._send_recovery_error(500, origin)
+
+    def _handle_recovery_put(self, body, origin):
+        try:
+            self._enroll_recovery(body, origin)
+        except RecoveryProtocolError:
+            self._send_recovery_error(400, origin)
+        except Exception:
+            sys.stderr.write("[Recovery protocol] Enrollment failed\n")
+            self._send_recovery_error(500, origin)
+
+    def _insert_recovery_challenge(
+        self,
+        conn,
+        account_id,
+        purpose,
+        generation,
+        account_version,
+        account_etag,
+        context_id=None,
+        proof_id=None,
+        subject=None,
+        now=None,
+        ttl=CHALLENGE_TTL_SECONDS,
+    ):
+        now = time.time() if now is None else now
+        challenge_id = str(uuid.uuid4())
+        nonce = encode_base64url(secrets.token_bytes(32))
+        expires_at = now + ttl
+        conn.execute(
+            "INSERT INTO recovery_challenges (challenge_id, account_id, purpose, generation, account_version, account_etag, nonce_base64url, context_id, proof_id, subject, expires_at, consumed_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+            (challenge_id, account_id, purpose, generation, account_version, account_etag, nonce, context_id, proof_id, subject, expires_at, now),
+        )
+        return {
+            "challenge_id": challenge_id,
+            "nonce_base64url": nonce,
+            "expires_at": int(expires_at),
+        }
+
+    def _create_registration_challenge(self, body, origin):
+        _require_protocol_fields(body, {"username"})
+        username = body.get("username")
+        if not isinstance(username, str) or not USERNAME_RE.match(username.strip()):
+            self._send_recovery_error(400, origin)
+            return
+        username = username.strip()
+        client_ip = self.client_address[0] if self.client_address else "unknown"
+        if _check_prelogin_rate_limit(client_ip) > 0:
+            self._send_recovery_error(429, origin)
+            return
+        account_id = str(uuid.uuid4())
+        init_db()
+        with _db_lock:
+            with get_db() as conn:
+                with _db_transaction(conn):
+                    challenge = self._insert_recovery_challenge(
+                        conn,
+                        account_id,
+                        "registration",
+                        0,
+                        1,
+                        None,
+                        subject=username.lower(),
+                    )
+        self._send_json({
+            "success": True,
+            "purpose": "registration",
+            "account_id": account_id,
+            **challenge,
+        }, 200, origin)
+
+    def _create_recovery_challenge(self, body, origin):
+        if not isinstance(body, dict):
+            raise RecoveryProtocolError("invalid request")
+        purpose = body.get("purpose")
+        if purpose not in ("recovery", "recovery_rotate", "backup_use", "backup_activate"):
+            raise RecoveryProtocolError("invalid request")
+        now = time.time()
+        client_ip = self.client_address[0] if self.client_address else "unknown"
+        ip_hash = _recovery_ip_hash(client_ip)
+        if _check_prelogin_rate_limit(client_ip, limit=300, window_secs=60) > 0:
+            self._send_recovery_error(429, origin)
+            return
+        init_db()
+
+        if purpose == "recovery":
+            lookup_username = None
+            if "username" in body and "account_id" not in body:
+                _require_protocol_fields(body, {"username", "purpose"})
+                raw_username = body.get("username")
+                if not isinstance(raw_username, str) or not USERNAME_RE.match(raw_username.strip()):
+                    raise RecoveryProtocolError("invalid request")
+                lookup_username = raw_username.strip()
+                account_id = None
+                expected_version = 1
+                expected_etag = ""
+                generation = 1
+            else:
+                _require_protocol_fields(body, {"account_id", "purpose", "expected_version", "expected_etag", "expected_generation"})
+                account_id = validate_account_id(body.get("account_id"))
+                expected_version, expected_etag = _validate_expected_state(body)
+                generation = body.get("expected_generation")
+                if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
+                    raise RecoveryProtocolError("invalid request")
+
+            challenge = None
+            err_status = None
+            with _db_lock:
+                with get_db() as conn:
+                    if lookup_username is not None:
+                        row = conn.execute(
+                            "SELECT username, account_id, account_version, envelope, recovery_generation, recovery_key_id, recovery_public_key, recovery_wrapper_json "
+                            "FROM users WHERE username = ?",
+                            (lookup_username,),
+                        ).fetchone()
+                        if row and row[1] and row[5] and row[6] and row[7]:
+                            account_id = row[1]
+                            generation = int(row[4] or 0)
+                            expected_version = int(row[2] or 1)
+                            expected_etag = _compute_account_etag(account_id, expected_version, row[3])
+                        else:
+                            fake_digest = hmac.new(
+                                _get_zk_prelogin_key(),
+                                b"recovery-fake-id:" + lookup_username.lower().encode("utf-8"),
+                                hashlib.sha256,
+                            ).digest()[:16]
+                            account_id = str(uuid.UUID(bytes=fake_digest, version=4))
+                            generation = 1
+                            expected_version = 1
+                            expected_etag = hmac.new(
+                                _get_zk_prelogin_key(),
+                                b"recovery-fake-etag:" + lookup_username.lower().encode("utf-8"),
+                                hashlib.sha256,
+                            ).hexdigest()
+                    if _recovery_rate_limited(conn, account_id, ip_hash, now):
+                        err_status = 429
+                    else:
+                        with _db_transaction(conn):
+                            challenge = self._insert_recovery_challenge(
+                                conn,
+                                account_id,
+                                "recovery-proof",
+                                generation,
+                                expected_version,
+                                expected_etag,
+                                now=now,
+                            )
+            if err_status is not None:
+                self._send_recovery_error(err_status, origin)
+                return
+            message = challenge_message(
+                "recovery-proof", account_id, generation, challenge["challenge_id"], challenge["nonce_base64url"]
+            )
+            self._send_json({
+                "success": True,
+                "purpose": "recovery-proof",
+                "account_id": account_id,
+                "generation": generation,
+                "account_version": expected_version,
+                "account_etag": expected_etag,
+                **challenge,
+                "message_base64url": encode_base64url(message),
+            }, 200, origin)
+            return
+
+        account_id = validate_account_id(body.get("account_id"))
+        expected_version, expected_etag = _validate_expected_state(body)
+
+        if purpose == "recovery_rotate":
+            _require_protocol_fields(body, {
+                "account_id", "purpose", "expected_version", "expected_etag", "expected_generation"
+            })
+            generation = body.get("expected_generation")
+            if isinstance(generation, bool) or not isinstance(generation, int) or generation < 1:
+                raise RecoveryProtocolError("invalid request")
+            session, _ = self._get_recovery_zk_session(account_id, origin, require_fresh=True)
+            if not session:
+                return
+            challenge = None
+            err_status = None
+            with _db_lock:
+                with get_db() as conn:
+                    row = _account_row_by_id(conn, account_id)
+                    state = _account_state_payload(row)
+                    if (
+                        not row
+                        or not row[6]
+                        or not row[7]
+                        or int(row[4] or 0) != generation
+                        or state["account_version"] != expected_version
+                        or not secrets.compare_digest(state["account_etag"], expected_etag)
+                    ):
+                        err_status = 409
+                    elif _recovery_rate_limited(conn, account_id, ip_hash, now):
+                        err_status = 429
+                    else:
+                        with _db_transaction(conn):
+                            challenge = self._insert_recovery_challenge(
+                                conn,
+                                account_id,
+                                "recovery-rotation",
+                                generation,
+                                expected_version,
+                                expected_etag,
+                                now=now,
+                            )
+            if err_status is not None:
+                self._send_recovery_error(err_status, origin)
+                return
+            message = challenge_message(
+                "recovery-rotation", account_id, generation, challenge["challenge_id"], challenge["nonce_base64url"]
+            )
+            self._send_json({
+                "success": True,
+                "purpose": "recovery-rotation",
+                "account_id": account_id,
+                "generation": generation,
+                "account_version": expected_version,
+                "account_etag": expected_etag,
+                **challenge,
+                "message_base64url": encode_base64url(message),
+            }, 200, origin)
+            return
+
+        _require_protocol_fields(body, {"account_id", "purpose", "expected_version", "expected_etag", "code_id"}, {"set_id"})
+        context_id = body.get("set_id")
+        code_id = validate_uuid(body.get("code_id"))
+        if purpose == "backup_activate":
+            context_id = validate_uuid(context_id)
+        session, _ = self._get_recovery_zk_session(
+            account_id,
+            origin,
+            allow_pending=purpose == "backup_use",
+            require_fresh=purpose == "backup_activate",
+        )
+        if not session:
+            return
+
+        purpose_name = "backup-use" if purpose == "backup_use" else "backup-activate"
+        challenge = None
+        generation = None
+        err_status = None
+        with _db_lock:
+            with get_db() as conn:
+                row = _account_row_by_id(conn, account_id)
+                state = _account_state_payload(row)
+                if (
+                    not row
+                    or not row[11]
+                    or state["account_version"] != expected_version
+                    or not secrets.compare_digest(state["account_etag"], expected_etag)
+                ):
+                    err_status = 409
+                else:
+                    code_row = None
+                    if purpose == "backup_use":
+                        context_id = row[9]
+                        generation = int(row[8] or 0)
+                        if not context_id:
+                            err_status = 401
+                        else:
+                            code_row = conn.execute(
+                                "SELECT code_id FROM backup_keys WHERE account_id = ? AND set_id = ? AND code_id = ? AND status = 'active'",
+                                (account_id, context_id, code_id),
+                            ).fetchone()
+                    else:
+                        set_row = conn.execute(
+                            "SELECT generation, expires_at FROM backup_sets WHERE set_id = ? AND account_id = ? AND status = 'staged'",
+                            (context_id, account_id),
+                        ).fetchone()
+                        if not set_row or float(set_row[1]) <= now:
+                            err_status = 401
+                        else:
+                            generation = int(set_row[0])
+                            code_row = conn.execute(
+                                "SELECT code_id FROM backup_keys WHERE account_id = ? AND set_id = ? AND code_id = ? AND status = 'staged'",
+                                (account_id, context_id, code_id),
+                            ).fetchone()
+                    if err_status is None and not code_row:
+                        err_status = 401
+                    elif err_status is None and _recovery_rate_limited(conn, account_id, ip_hash, now):
+                        err_status = 429
+                    elif err_status is None:
+                        with _db_transaction(conn):
+                            challenge = self._insert_recovery_challenge(
+                                conn,
+                                account_id,
+                                purpose_name,
+                                generation,
+                                expected_version,
+                                expected_etag,
+                                context_id=context_id,
+                                proof_id=code_id,
+                                now=now,
+                            )
+        if err_status is not None:
+            self._send_recovery_error(err_status, origin)
+            return
+        message = challenge_message(
+            purpose_name,
+            account_id,
+            generation,
+            challenge["challenge_id"],
+            challenge["nonce_base64url"],
+            context_id,
+            code_id,
+        )
+        self._send_json({
+            "success": True,
+            "purpose": purpose_name,
+            "account_id": account_id,
+            "generation": generation,
+            "context_id": context_id,
+            "proof_id": code_id,
+            "account_version": expected_version,
+            "account_etag": expected_etag,
+            **challenge,
+            "message_base64url": encode_base64url(message),
+        }, 200, origin)
+
+    def _enroll_recovery(self, body, origin):
+        _require_protocol_fields(body, {
+            "account_id", "expected_version", "expected_etag", "recovery_public_key_base64url", "recovery_wrapper"
+        })
+        account_id = validate_account_id(body.get("account_id"))
+        expected_version, expected_etag = _validate_expected_state(body)
+        public_key = validate_p256_public_key(body.get("recovery_public_key_base64url"))
+        session, _ = self._get_recovery_zk_session(account_id, origin)
+        if not session:
+            return
+        init_db()
+        now = time.time()
+        payload = None
+        err_status = None
+        with _db_lock:
+            with get_db() as conn:
+                with _db_transaction(conn):
+                    row = _lock_account_row_by_id(conn, account_id)
+                    state = _account_state_payload(row)
+                    if (
+                        not row
+                        or not row[11]
+                        or state["account_version"] != expected_version
+                        or not secrets.compare_digest(state["account_etag"], expected_etag)
+                    ):
+                        err_status = 409
+                    elif row[5] or row[6] or row[7]:
+                        err_status = 409
+                    else:
+                        current_generation = int(row[4] or 0)
+                        next_generation = current_generation + 1
+                        wrapper = validate_recovery_wrapper(body.get("recovery_wrapper"), next_generation)
+                        cursor = conn.execute(
+                            "UPDATE users SET recovery_generation = ?, recovery_key_id = ?, recovery_public_key = ?, recovery_wrapper_json = ?, account_version = account_version + 1, updated_at = ? "
+                            "WHERE account_id = ? AND account_version = ? AND recovery_generation = ? AND recovery_key_id IS NULL",
+                            (
+                                next_generation,
+                                wrapper["key_id"],
+                                public_key,
+                                json.dumps(wrapper, sort_keys=True),
+                                now,
+                                account_id,
+                                expected_version,
+                                current_generation,
+                            ),
+                        )
+                        if cursor.rowcount != 1:
+                            err_status = 409
+                        else:
+                            payload = _account_state_payload(_account_row_by_id(conn, account_id))
+        if err_status is not None:
+            self._send_recovery_error(err_status, origin)
+            return
+        self._send_json({"success": True, **payload}, 200, origin)
+
+    def _verify_recovery_challenge(self, body, origin):
+        _require_protocol_fields(body, {"account_id", "challenge_id", "signature_base64url"})
+        account_id = validate_account_id(body.get("account_id"))
+        challenge_id = validate_uuid(body.get("challenge_id"))
+        decode_base64url(body.get("signature_base64url"), "signature", expected_length=64)
+        client_ip = self.client_address[0] if self.client_address else "unknown"
+        ip_hash = _recovery_ip_hash(client_ip)
+        if _check_prelogin_rate_limit(client_ip, limit=300, window_secs=60) > 0:
+            self._send_recovery_error(429, origin)
+            return
+        now = time.time()
+        init_db()
+        recovery_context = None
+        response_status = 401
+        with _db_lock:
+            with get_db() as conn:
+                with _db_transaction(conn):
+                    row = _lock_account_row_by_id(conn, account_id)
+                    state = _account_state_payload(row)
+                    if _recovery_rate_limited(conn, account_id, ip_hash, now):
+                        response_status = 429
+                    else:
+                        challenge = conn.execute(
+                            "SELECT purpose, generation, account_version, account_etag, nonce_base64url, context_id, proof_id, expires_at, consumed_at FROM recovery_challenges WHERE challenge_id = ? AND account_id = ?",
+                            (challenge_id, account_id),
+                        ).fetchone()
+                        challenge_valid = bool(
+                            challenge
+                            and challenge[0] == "recovery-proof"
+                            and challenge[8] is None
+                            and float(challenge[7]) > now
+                            and row
+                            and row[5]
+                            and row[6]
+                            and row[7]
+                            and int(challenge[1]) == state["recovery_generation"]
+                            and int(challenge[2]) == state["account_version"]
+                            and secrets.compare_digest(challenge[3] or "", state["account_etag"])
+                        )
+                        signature_valid = False
+                        if challenge_valid:
+                            message = challenge_message(
+                                "recovery-proof",
+                                account_id,
+                                int(challenge[1]),
+                                challenge_id,
+                                challenge[4],
+                            )
+                            signature_valid = verify_p256_signature(row[6], body["signature_base64url"], message)
+                        challenge_consumed = False
+                        if challenge:
+                            consume_cursor = conn.execute(
+                                "UPDATE recovery_challenges SET consumed_at = ? WHERE challenge_id = ? AND account_id = ? AND consumed_at IS NULL",
+                                (now, challenge_id, account_id),
+                            )
+                            challenge_consumed = consume_cursor.rowcount == 1
+                        if challenge_valid and signature_valid and challenge_consumed:
+                            _clear_recovery_failures(conn, account_id, ip_hash)
+                            recovery_context = {
+                                "account_id": account_id,
+                                "generation": int(challenge[1]),
+                                "account_version": int(challenge[2]),
+                                "account_etag": challenge[3],
+                            }
+                            response_status = 200
+                        else:
+                            failures = _record_recovery_failure(conn, account_id, ip_hash, now)
+                            response_status = 429 if failures >= RECOVERY_RATE_LIMIT else 401
+        if not recovery_context:
+            self._send_recovery_error(response_status, origin)
+            return
+        token = secrets.token_urlsafe(32)
+        token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        expiry = now + CHALLENGE_TTL_SECONDS
+        recovery_context["expires_at"] = expiry
+        with state_lock:
+            recovery_sessions[token_digest] = recovery_context
+        self._send_json({
+            "success": True,
+            "recovery_token": token,
+            "account_id": account_id,
+            "account_version": recovery_context["account_version"],
+            "account_etag": recovery_context["account_etag"],
+            "recovery_generation": recovery_context["generation"],
+            "expires_in": CHALLENGE_TTL_SECONDS,
+        }, 200, origin)
+
+    def _purge_account_sessions(self, account_id, username):
+        with state_lock:
+            for session_token, session in list(active_sessions.items()):
+                if session.get("account_id") == account_id or (username and session.get("username") == username):
+                    active_sessions.pop(session_token, None)
+            for temp_token, session in list(temp_2fa_sessions.items()):
+                if session.get("account_id") == account_id or (username and session.get("username") == username):
+                    temp_2fa_sessions.pop(temp_token, None)
+            if username:
+                temp_2fa_setups.pop(username, None)
+            for digest, session in list(recovery_sessions.items()):
+                if session.get("account_id") == account_id:
+                    recovery_sessions.pop(digest, None)
+
+    def _purge_recovery_sessions(self, account_id):
+        with state_lock:
+            for digest, session in list(recovery_sessions.items()):
+                if session.get("account_id") == account_id:
+                    recovery_sessions.pop(digest, None)
+
+    def _complete_recovery(self, body, origin):
+        _require_protocol_fields(body, {
+            "account_id", "expected_version", "expected_etag", "new_auth_salt_base64",
+            "new_auth_proof_base64", "new_kdf_iterations", "new_envelope",
+            "recovery_public_key_base64url", "recovery_wrapper",
+        })
+        account_id = validate_account_id(body.get("account_id"))
+        expected_version, expected_etag = _validate_expected_state(body)
+        new_auth_salt = _decode_b64_strict(body.get("new_auth_salt_base64"), "new_auth_salt_base64")
+        new_auth_proof = _decode_b64_strict(body.get("new_auth_proof_base64"), "new_auth_proof_base64")
+        if len(new_auth_salt) < 16 or len(new_auth_proof) != 32:
+            raise RecoveryProtocolError("invalid request")
+        new_kdf_iterations = body.get("new_kdf_iterations")
+        if isinstance(new_kdf_iterations, bool) or not isinstance(new_kdf_iterations, int) or not (100_000 <= new_kdf_iterations <= 5_000_000):
+            raise RecoveryProtocolError("invalid request")
+        new_envelope = validate_encrypted_envelope(body.get("new_envelope"))
+        if new_kdf_iterations != new_envelope["kdf"]["iterations"]:
+            raise RecoveryProtocolError("invalid request")
+        new_public_key = validate_p256_public_key(body.get("recovery_public_key_base64url"))
+        token = self._extract_token()
+        token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest() if token else ""
+        with state_lock:
+            recovery_session = recovery_sessions.get(token_digest)
+            if recovery_session and recovery_session.get("expires_at", 0) < time.time():
+                recovery_sessions.pop(token_digest, None)
+                recovery_session = None
+        if not recovery_session or recovery_session.get("account_id") != account_id:
+            self._send_recovery_error(401, origin)
+            return
+
+        init_db()
+        now = time.time()
+        auth_salt_b64 = base64.b64encode(new_auth_salt).decode("ascii")
+        new_auth_verifier = _build_auth_verifier(new_auth_proof)
+        result_state = None
+        username = None
+        err_status = None
+        with _db_lock:
+            with get_db() as conn:
+                with _db_transaction(conn):
+                    row = _lock_account_row_by_id(conn, account_id)
+                    state = _account_state_payload(row)
+                    if (
+                        not row
+                        or not row[11]
+                        or not row[6]
+                        or not row[7]
+                        or state["account_version"] != expected_version
+                        or not secrets.compare_digest(state["account_etag"], expected_etag)
+                        or recovery_session["account_version"] != expected_version
+                        or recovery_session["generation"] != state["recovery_generation"]
+                        or int(row[4] or 0) != recovery_session["generation"]
+                        or int(row[4] or 0) < 1
+                    ):
+                        err_status = 409
+                    else:
+                        new_generation = int(row[4]) + 1
+                        new_wrapper = validate_recovery_wrapper(body.get("recovery_wrapper"), new_generation)
+                        username = row[0]
+                        cursor = conn.execute(
+                            "UPDATE users SET salt = ?, auth_salt = ?, auth_verifier = ?, envelope = ?, recovery_generation = ?, recovery_key_id = ?, recovery_public_key = ?, recovery_wrapper_json = ?, backup_generation = backup_generation + 1, backup_active_set_id = NULL, account_version = account_version + 1, totp_secret = NULL, totp_enabled = 0, updated_at = ? WHERE account_id = ? AND account_version = ? AND recovery_generation = ?",
+                            (
+                                new_envelope["kdf"]["salt_base64"],
+                                auth_salt_b64,
+                                new_auth_verifier,
+                                json.dumps(new_envelope),
+                                new_generation,
+                                new_wrapper["key_id"],
+                                new_public_key,
+                                json.dumps(new_wrapper, sort_keys=True),
+                                now,
+                                account_id,
+                                expected_version,
+                                recovery_session["generation"],
+                            ),
+                        )
+                        if cursor.rowcount != 1:
+                            err_status = 409
+                        else:
+                            conn.execute("DELETE FROM backup_keys WHERE account_id = ?", (account_id,))
+                            conn.execute("DELETE FROM backup_sets WHERE account_id = ?", (account_id,))
+                            conn.execute("DELETE FROM recovery_challenges WHERE account_id = ?", (account_id,))
+                            conn.execute("DELETE FROM recovery_rate_limits WHERE account_id = ?", (account_id,))
+                            result_state = _account_state_payload(_account_row_by_id(conn, account_id))
+        if err_status is not None:
+            self._send_recovery_error(err_status, origin)
+            return
+        self._purge_account_sessions(account_id, username)
+        self._send_json({
+            "success": True,
+            "account_id": account_id,
+            "account_version": result_state["account_version"],
+            "account_etag": result_state["account_etag"],
+            "recovery_generation": result_state["recovery_generation"],
+            "backup_generation": result_state["backup_generation"],
+            "totp_enabled": False,
+        }, 200, origin)
+
+    def _rotate_recovery_key(self, body, origin):
+        _require_protocol_fields(body, {
+            "account_id", "expected_version", "expected_etag", "challenge_id",
+            "signature_base64url", "new_recovery_public_key_base64url", "new_recovery_wrapper",
+        })
+        account_id = validate_account_id(body.get("account_id"))
+        expected_version, expected_etag = _validate_expected_state(body)
+        challenge_id = validate_uuid(body.get("challenge_id"))
+        decode_base64url(body.get("signature_base64url"), "signature", expected_length=64)
+        new_public_key = validate_p256_public_key(body.get("new_recovery_public_key_base64url"))
+        session, _ = self._get_recovery_zk_session(account_id, origin, require_fresh=True)
+        if not session:
+            return
+        client_ip = self.client_address[0] if self.client_address else "unknown"
+        ip_hash = _recovery_ip_hash(client_ip)
+        now = time.time()
+        init_db()
+        failure_status = 401
+        result_state = None
+        with _db_lock:
+            with get_db() as conn:
+                with _db_transaction(conn):
+                    row = _lock_account_row_by_id(conn, account_id)
+                    if _recovery_rate_limited(conn, account_id, ip_hash, now):
+                        failure_status = 429
+                    else:
+                        state = _account_state_payload(row)
+                        if (
+                            not row
+                            or not row[11]
+                            or not row[5]
+                            or not row[6]
+                            or not row[7]
+                            or state["account_version"] != expected_version
+                            or not secrets.compare_digest(state["account_etag"], expected_etag)
+                        ):
+                            failure_status = 409
+                        else:
+                            next_generation = int(row[4] or 0) + 1
+                            new_wrapper = validate_recovery_wrapper(body.get("new_recovery_wrapper"), next_generation)
+                            challenge = conn.execute(
+                                "SELECT purpose, generation, account_version, account_etag, nonce_base64url, expires_at, consumed_at FROM recovery_challenges WHERE challenge_id = ? AND account_id = ?",
+                                (challenge_id, account_id),
+                            ).fetchone()
+                            challenge_valid = bool(
+                                challenge
+                                and challenge[0] == "recovery-rotation"
+                                and challenge[6] is None
+                                and float(challenge[5]) > now
+                                and int(challenge[1]) == int(row[4] or 0)
+                                and int(challenge[2]) == expected_version
+                                and secrets.compare_digest(challenge[3] or "", expected_etag)
+                            )
+                            signature_valid = False
+                            if challenge_valid:
+                                message = challenge_message(
+                                    "recovery-rotation",
+                                    account_id,
+                                    int(challenge[1]),
+                                    challenge_id,
+                                    challenge[4],
+                                )
+                                signature_valid = verify_p256_signature(new_public_key, body["signature_base64url"], message)
+                            challenge_consumed = False
+                            if challenge:
+                                consume_cursor = conn.execute(
+                                    "UPDATE recovery_challenges SET consumed_at = ? WHERE challenge_id = ? AND account_id = ? AND consumed_at IS NULL",
+                                    (now, challenge_id, account_id),
+                                )
+                                challenge_consumed = consume_cursor.rowcount == 1
+                            if not challenge_valid or not signature_valid or not challenge_consumed:
+                                failures = _record_recovery_failure(conn, account_id, ip_hash, now)
+                                failure_status = 429 if failures >= RECOVERY_RATE_LIMIT else 401
+                            else:
+                                cursor = conn.execute(
+                                    "UPDATE users SET recovery_generation = ?, recovery_key_id = ?, recovery_public_key = ?, recovery_wrapper_json = ?, account_version = account_version + 1, updated_at = ? "
+                                    "WHERE account_id = ? AND account_version = ? AND recovery_generation = ?",
+                                    (
+                                        next_generation,
+                                        new_wrapper["key_id"],
+                                        new_public_key,
+                                        json.dumps(new_wrapper, sort_keys=True),
+                                        now,
+                                        account_id,
+                                        expected_version,
+                                        int(row[4] or 0),
+                                    ),
+                                )
+                                if cursor.rowcount != 1:
+                                    failure_status = 409
+                                else:
+                                    conn.execute("DELETE FROM recovery_challenges WHERE account_id = ?", (account_id,))
+                                    _clear_recovery_failures(conn, account_id, ip_hash)
+                                    result_state = _account_state_payload(_account_row_by_id(conn, account_id))
+        if not result_state:
+            self._send_recovery_error(failure_status, origin)
+            return
+        self._purge_recovery_sessions(account_id)
+        self._send_json({"success": True, **result_state}, 200, origin)
+
+    def _revoke_recovery_key(self, body, origin):
+        _require_protocol_fields(body, {"account_id", "expected_version", "expected_etag"})
+        account_id = validate_account_id(body.get("account_id"))
+        expected_version, expected_etag = _validate_expected_state(body)
+        session, _ = self._get_recovery_zk_session(account_id, origin, require_fresh=True)
+        if not session:
+            return
+        init_db()
+        now = time.time()
+        result_state = None
+        err_status = None
+        with _db_lock:
+            with get_db() as conn:
+                with _db_transaction(conn):
+                    row = _lock_account_row_by_id(conn, account_id)
+                    state = _account_state_payload(row)
+                    if (
+                        not row
+                        or not row[11]
+                        or not row[5]
+                        or not row[6]
+                        or not row[7]
+                        or state["account_version"] != expected_version
+                        or not secrets.compare_digest(state["account_etag"], expected_etag)
+                    ):
+                        err_status = 409
+                    else:
+                        next_generation = int(row[4] or 0) + 1
+                        cursor = conn.execute(
+                            "UPDATE users SET recovery_generation = ?, recovery_key_id = NULL, recovery_public_key = NULL, recovery_wrapper_json = NULL, account_version = account_version + 1, updated_at = ? "
+                            "WHERE account_id = ? AND account_version = ? AND recovery_generation = ?",
+                            (next_generation, now, account_id, expected_version, int(row[4] or 0)),
+                        )
+                        if cursor.rowcount != 1:
+                            err_status = 409
+                        else:
+                            conn.execute("DELETE FROM recovery_challenges WHERE account_id = ?", (account_id,))
+                            conn.execute("DELETE FROM recovery_rate_limits WHERE account_id = ?", (account_id,))
+                            result_state = _account_state_payload(_account_row_by_id(conn, account_id))
+        if err_status is not None:
+            self._send_recovery_error(err_status, origin)
+            return
+        self._purge_recovery_sessions(account_id)
+        self._send_json({
+            "success": True,
+            "forgotten_password_recovery_disabled": True,
+            "warning": "Recovery key revoked; forgotten-password recovery is no longer available unless a new recovery key is enrolled.",
+            **result_state,
+        }, 200, origin)
+
+    def _stage_backup_codes(self, body, origin):
+        _require_protocol_fields(body, {
+            "account_id", "expected_version", "expected_etag", "set_id", "codes"
+        })
+        account_id = validate_account_id(body.get("account_id"))
+        expected_version, expected_etag = _validate_expected_state(body)
+        set_id = validate_uuid(body.get("set_id"))
+        codes = validate_code_list(body.get("codes"))
+        codes = sorted(codes, key=lambda code: code["code_id"])
+        fingerprint = hashlib.sha256(json.dumps(codes, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        session, _ = self._get_recovery_zk_session(account_id, origin, require_fresh=True)
+        if not session:
+            return
+        init_db()
+        now = time.time()
+        result_state = None
+        set_generation = None
+        set_status = None
+        err_status = None
+        with _db_lock:
+            with get_db() as conn:
+                with _db_transaction(conn):
+                    row = _lock_account_row_by_id(conn, account_id)
+                    state = _account_state_payload(row)
+                    existing = conn.execute(
+                        "SELECT generation, status, fingerprint, expires_at FROM backup_sets WHERE set_id = ? AND account_id = ?",
+                        (set_id, account_id),
+                    ).fetchone()
+                    if existing:
+                        if existing[2] != fingerprint:
+                            err_status = 409
+                        else:
+                            set_generation, set_status = int(existing[0]), existing[1]
+                            result_state = state
+                    else:
+                        if (
+                            not row
+                            or not row[11]
+                            or state["account_version"] != expected_version
+                            or not secrets.compare_digest(state["account_etag"], expected_etag)
+                        ):
+                            err_status = 409
+                        else:
+                            set_generation = int(row[8] or 0) + 1
+                            set_status = "staged"
+                            conn.execute(
+                                "UPDATE backup_sets SET status = 'expired' WHERE account_id = ? AND status = 'staged' AND expires_at <= ?",
+                                (account_id, now),
+                            )
+                            conn.execute(
+                                "INSERT INTO backup_sets (set_id, account_id, generation, status, fingerprint, created_at, expires_at) VALUES (?, ?, ?, 'staged', ?, ?, ?)",
+                                (set_id, account_id, set_generation, fingerprint, now, now + BACKUP_STAGE_TTL_SECONDS),
+                            )
+                            for code in codes:
+                                conn.execute(
+                                    "INSERT INTO backup_keys (code_id, account_id, set_id, public_key_base64url, status, created_at, used_at) VALUES (?, ?, ?, ?, 'staged', ?, NULL)",
+                                    (code["code_id"], account_id, set_id, code["public_key_base64url"], now),
+                                )
+                            cursor = conn.execute(
+                                "UPDATE users SET account_version = account_version + 1, updated_at = ? WHERE account_id = ? AND account_version = ?",
+                                (now, account_id, expected_version),
+                            )
+                            if cursor.rowcount != 1:
+                                raise _RecoveryStateConflict()
+                            result_state = _account_state_payload(_account_row_by_id(conn, account_id))
+        if err_status is not None:
+            self._send_recovery_error(err_status, origin)
+            return
+        self._send_json({
+            "success": True,
+            "set_id": set_id,
+            "generation": set_generation,
+            "status": set_status,
+            **result_state,
+        }, 200, origin)
+
+    def _activate_backup_codes(self, body, origin):
+        _require_protocol_fields(body, {
+            "account_id", "expected_version", "expected_etag", "set_id", "code_id", "challenge_id", "signature_base64url"
+        })
+        account_id = validate_account_id(body.get("account_id"))
+        expected_version, expected_etag = _validate_expected_state(body)
+        set_id = validate_uuid(body.get("set_id"))
+        code_id = validate_uuid(body.get("code_id"))
+        challenge_id = validate_uuid(body.get("challenge_id"))
+        decode_base64url(body.get("signature_base64url"), "signature", expected_length=64)
+        session, _ = self._get_recovery_zk_session(account_id, origin, require_fresh=True)
+        if not session:
+            return
+        client_ip = self.client_address[0] if self.client_address else "unknown"
+        ip_hash = _recovery_ip_hash(client_ip)
+        now = time.time()
+        init_db()
+        failure_status = 401
+        result_state = None
+        remaining = 0
+        with _db_lock:
+            with get_db() as conn:
+                with _db_transaction(conn):
+                    row = _lock_account_row_by_id(conn, account_id)
+                    if _recovery_rate_limited(conn, account_id, ip_hash, now):
+                        failure_status = 429
+                    else:
+                        challenge = conn.execute(
+                            "SELECT purpose, generation, account_version, account_etag, nonce_base64url, context_id, proof_id, expires_at, consumed_at FROM recovery_challenges WHERE challenge_id = ? AND account_id = ?",
+                            (challenge_id, account_id),
+                        ).fetchone()
+                        state = _account_state_payload(row)
+                        set_row = conn.execute(
+                            "SELECT generation, status, expires_at FROM backup_sets WHERE set_id = ? AND account_id = ?",
+                            (set_id, account_id),
+                        ).fetchone()
+                        code_row = conn.execute(
+                            "SELECT public_key_base64url, status FROM backup_keys WHERE code_id = ? AND account_id = ? AND set_id = ?",
+                            (code_id, account_id, set_id),
+                        ).fetchone()
+                        valid = bool(
+                            challenge
+                            and challenge[0] == "backup-activate"
+                            and challenge[8] is None
+                            and float(challenge[7]) > now
+                            and challenge[5] == set_id
+                            and challenge[6] == code_id
+                            and set_row
+                            and int(challenge[1]) == int(set_row[0])
+                            and challenge[2] == expected_version
+                            and secrets.compare_digest(challenge[3] or "", expected_etag)
+                            and state
+                            and state["account_version"] == expected_version
+                            and secrets.compare_digest(state["account_etag"], expected_etag)
+                            and set_row[1] == "staged"
+                            and float(set_row[2]) > now
+                            and int(row[8] or 0) + 1 == int(set_row[0])
+                            and code_row
+                            and code_row[1] == "staged"
+                        )
+                        if valid:
+                            message = challenge_message(
+                                "backup-activate", account_id, int(challenge[1]), challenge_id,
+                                challenge[4], set_id, code_id,
+                            )
+                            valid = verify_p256_signature(code_row[0], body["signature_base64url"], message)
+                        challenge_consumed = False
+                        if challenge:
+                            consume_cursor = conn.execute(
+                                "UPDATE recovery_challenges SET consumed_at = ? WHERE challenge_id = ? AND account_id = ? AND consumed_at IS NULL",
+                                (now, challenge_id, account_id),
+                            )
+                            challenge_consumed = consume_cursor.rowcount == 1
+                        if valid and challenge_consumed:
+                            old_set_id = row[9]
+                            if old_set_id:
+                                conn.execute("UPDATE backup_sets SET status = 'retired' WHERE set_id = ? AND account_id = ? AND status = 'active'", (old_set_id, account_id))
+                                conn.execute("UPDATE backup_keys SET status = 'revoked' WHERE set_id = ? AND account_id = ? AND status = 'active'", (old_set_id, account_id))
+                            set_cursor = conn.execute("UPDATE backup_sets SET status = 'active' WHERE set_id = ? AND account_id = ? AND status = 'staged'", (set_id, account_id))
+                            key_cursor = conn.execute("UPDATE backup_keys SET status = 'active' WHERE set_id = ? AND account_id = ? AND status = 'staged'", (set_id, account_id))
+                            if set_cursor.rowcount != 1 or key_cursor.rowcount != 10:
+                                raise _RecoveryStateConflict()
+                            cursor = conn.execute(
+                                "UPDATE users SET backup_generation = ?, backup_active_set_id = ?, account_version = account_version + 1, updated_at = ? WHERE account_id = ? AND account_version = ?",
+                                (int(set_row[0]), set_id, now, account_id, expected_version),
+                            )
+                            if cursor.rowcount != 1:
+                                raise _RecoveryStateConflict()
+                            _clear_recovery_failures(conn, account_id, ip_hash)
+                            remaining = int(conn.execute(
+                                "SELECT count(*) FROM backup_keys WHERE account_id = ? AND set_id = ? AND status = 'active'",
+                                (account_id, set_id),
+                            ).fetchone()[0])
+                            result_state = _account_state_payload(_account_row_by_id(conn, account_id))
+                        else:
+                            failures = _record_recovery_failure(conn, account_id, ip_hash, now)
+                            failure_status = 429 if failures >= RECOVERY_RATE_LIMIT else 401
+        if not result_state:
+            self._send_recovery_error(failure_status, origin)
+            return
+        self._send_json({"success": True, "set_id": set_id, "remaining_count": remaining, **result_state}, 200, origin)
+
+    def _cancel_backup_codes(self, body, origin):
+        _require_protocol_fields(body, {"account_id", "expected_version", "expected_etag", "set_id"})
+        account_id = validate_account_id(body.get("account_id"))
+        expected_version, expected_etag = _validate_expected_state(body)
+        set_id = validate_uuid(body.get("set_id"))
+        session, _ = self._get_recovery_zk_session(account_id, origin, require_fresh=True)
+        if not session:
+            return
+        init_db()
+        now = time.time()
+        result_state = None
+        set_generation = None
+        remaining = 0
+        err_status = None
+        with _db_lock:
+            with get_db() as conn:
+                with _db_transaction(conn):
+                    row = _lock_account_row_by_id(conn, account_id)
+                    state = _account_state_payload(row)
+                    existing = conn.execute(
+                        "SELECT generation, status FROM backup_sets WHERE set_id = ? AND account_id = ?",
+                        (set_id, account_id),
+                    ).fetchone()
+                    if not row or not row[11] or not existing:
+                        err_status = 409
+                    elif existing[1] == "canceled":
+                        set_generation = int(existing[0])
+                        result_state = state
+                    elif (
+                        existing[1] != "staged"
+                        or state["account_version"] != expected_version
+                        or not secrets.compare_digest(state["account_etag"], expected_etag)
+                    ):
+                        err_status = 409
+                    else:
+                        set_generation = int(existing[0])
+                        conn.execute(
+                            "UPDATE backup_sets SET status = 'canceled' WHERE set_id = ? AND account_id = ? AND status = 'staged'",
+                            (set_id, account_id),
+                        )
+                        conn.execute(
+                            "UPDATE backup_keys SET status = 'revoked' WHERE set_id = ? AND account_id = ? AND status = 'staged'",
+                            (set_id, account_id),
+                        )
+                        conn.execute(
+                            "DELETE FROM recovery_challenges WHERE account_id = ? AND purpose = 'backup-activate' AND context_id = ?",
+                            (account_id, set_id),
+                        )
+                        cursor = conn.execute(
+                            "UPDATE users SET account_version = account_version + 1, updated_at = ? WHERE account_id = ? AND account_version = ?",
+                            (now, account_id, expected_version),
+                        )
+                        if cursor.rowcount != 1:
+                            raise _RecoveryStateConflict()
+                        result_state = _account_state_payload(_account_row_by_id(conn, account_id))
+                    if err_status is None and row and row[9]:
+                        remaining = int(conn.execute(
+                            "SELECT count(*) FROM backup_keys WHERE account_id = ? AND set_id = ? AND status = 'active'",
+                            (account_id, row[9]),
+                        ).fetchone()[0])
+        if err_status is not None:
+            self._send_recovery_error(err_status, origin)
+            return
+        self._send_json({
+            "success": True,
+            "set_id": set_id,
+            "generation": set_generation,
+            "status": "canceled",
+            "remaining_count": remaining,
+            **result_state,
+        }, 200, origin)
+
+    def _use_backup_code(self, body, origin):
+        _require_protocol_fields(body, {
+            "account_id", "expected_version", "expected_etag", "code_id", "challenge_id", "signature_base64url"
+        })
+        account_id = validate_account_id(body.get("account_id"))
+        expected_version, expected_etag = _validate_expected_state(body)
+        code_id = validate_uuid(body.get("code_id"))
+        challenge_id = validate_uuid(body.get("challenge_id"))
+        decode_base64url(body.get("signature_base64url"), "signature", expected_length=64)
+        session, is_pending = self._get_recovery_zk_session(account_id, origin, allow_pending=True)
+        if not session:
+            return
+        client_ip = self.client_address[0] if self.client_address else "unknown"
+        ip_hash = _recovery_ip_hash(client_ip)
+        now = time.time()
+        init_db()
+        failure_status = 401
+        result_state = None
+        remaining = 0
+        account_username = None
+        with _db_lock:
+            with get_db() as conn:
+                with _db_transaction(conn):
+                    row = _lock_account_row_by_id(conn, account_id)
+                    if _recovery_rate_limited(conn, account_id, ip_hash, now):
+                        failure_status = 429
+                    else:
+                        challenge = conn.execute(
+                            "SELECT purpose, generation, account_version, account_etag, nonce_base64url, context_id, proof_id, expires_at, consumed_at FROM recovery_challenges WHERE challenge_id = ? AND account_id = ?",
+                            (challenge_id, account_id),
+                        ).fetchone()
+                        state = _account_state_payload(row)
+                        context_id = challenge[5] if challenge else None
+                        code_row = conn.execute(
+                            "SELECT public_key_base64url, status FROM backup_keys WHERE code_id = ? AND account_id = ? AND set_id = ?",
+                            (code_id, account_id, context_id),
+                        ).fetchone() if context_id else None
+                        valid = bool(
+                            challenge
+                            and challenge[0] == "backup-use"
+                            and challenge[8] is None
+                            and float(challenge[7]) > now
+                            and challenge[6] == code_id
+                            and row
+                            and state
+                            and row[9] == context_id
+                            and int(row[8] or 0) == int(challenge[1])
+                            and challenge[2] == expected_version
+                            and secrets.compare_digest(challenge[3] or "", expected_etag)
+                            and state["account_version"] == expected_version
+                            and secrets.compare_digest(state["account_etag"], expected_etag)
+                            and code_row
+                            and code_row[1] == "active"
+                        )
+                        if valid:
+                            message = challenge_message(
+                                "backup-use", account_id, int(challenge[1]), challenge_id,
+                                challenge[4], context_id, code_id,
+                            )
+                            valid = verify_p256_signature(code_row[0], body["signature_base64url"], message)
+                        challenge_consumed = False
+                        if challenge:
+                            consume_cursor = conn.execute(
+                                "UPDATE recovery_challenges SET consumed_at = ? WHERE challenge_id = ? AND account_id = ? AND consumed_at IS NULL",
+                                (now, challenge_id, account_id),
+                            )
+                            challenge_consumed = consume_cursor.rowcount == 1
+                        if valid and challenge_consumed:
+                            code_cursor = conn.execute(
+                                "UPDATE backup_keys SET status = 'used', used_at = ? WHERE code_id = ? AND account_id = ? AND set_id = ? AND status = 'active'",
+                                (now, code_id, account_id, context_id),
+                            )
+                            account_cursor = conn.execute(
+                                "UPDATE users SET account_version = account_version + 1, updated_at = ? WHERE account_id = ? AND account_version = ? AND backup_active_set_id = ? AND backup_generation = ?",
+                                (now, account_id, expected_version, context_id, int(challenge[1])),
+                            )
+                            if code_cursor.rowcount != 1 or account_cursor.rowcount != 1:
+                                raise _RecoveryStateConflict()
+                            _clear_recovery_failures(conn, account_id, ip_hash)
+                            remaining = int(conn.execute(
+                                "SELECT count(*) FROM backup_keys WHERE account_id = ? AND set_id = ? AND status = 'active'",
+                                (account_id, context_id),
+                            ).fetchone()[0])
+                            account_username = row[0]
+                            result_state = _account_state_payload(_account_row_by_id(conn, account_id))
+                        else:
+                            failures = _record_recovery_failure(conn, account_id, ip_hash, now)
+                            failure_status = 429 if failures >= RECOVERY_RATE_LIMIT else 401
+        if not result_state:
+            if is_pending and failure_status == 429:
+                with state_lock:
+                    temp_2fa_sessions.pop(self._extract_token(), None)
+            self._send_recovery_error(failure_status, origin)
+            return
+        response = {
+            "success": True,
+            "account_id": account_id,
+            "remaining_count": remaining,
+            **result_state,
+        }
+        if is_pending:
+            session_token = secrets.token_hex(32)
+            new_session = {
+                "username": account_username,
+                "account_id": account_id,
+                "unlocked": True,
+                "zk_only": True,
+                "derived_key": None,
+                "salt": None,
+                "vault": None,
+                "session_token": session_token,
+                "token_created_at": time.time(),
+                "master_password": None,
+            }
+            with state_lock:
+                active_sessions[session_token] = new_session
+                temp_2fa_sessions.pop(self._extract_token(), None)
+            response["token"] = session_token
+            response["session_token"] = session_token
+            response["username"] = account_username
+            response["zk_only"] = True
+        self._send_json(response, 200, origin)
 
     def do_OPTIONS(self):
         valid, origin = self._validate_origin_and_host()
@@ -2264,6 +3681,10 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
 
         url = urllib.parse.urlparse(self.path)
         params = urllib.parse.parse_qs(url.query)
+
+        if url.path in ("/api/recovery/state", "/api/recovery/material"):
+            self._handle_recovery_get(url, params, origin)
+            return
 
         # Au1Send Zero-Knowledge Fetch
         if url.path.startswith("/api/send/"):
@@ -2849,6 +4270,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 "file_path": str(vault_path),
                 "unlocked": bool(sess.get("unlocked")),
                 "username": sess.get("username"),
+                "account_id": sess.get("account_id") if sess.get("unlocked") else None,
                 "version": None,
                 "item_count": 0,
                 "gdrive_connected": bool(tokens and tokens.get("access_token")),
@@ -3112,7 +4534,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            if url.path == "/api/vault/blob":
+            if url.path == "/api/recovery/enrollment":
+                self._handle_recovery_put(body, origin)
+            elif url.path == "/api/vault/blob":
                 self._handle_put_vault_blob(body, origin)
             else:
                 self.send_response(404)
@@ -3157,6 +4581,21 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": f"Database / Server error: {str(ex)}"}, 500, origin)
 
     def _handle_post(self, url, body, origin):
+        if url.path in (
+            "/api/auth/zk/registration-challenge",
+            "/api/recovery/challenge",
+            "/api/recovery/verify",
+            "/api/recovery/complete",
+            "/api/recovery/rotate",
+            "/api/recovery/revoke",
+            "/api/backup-codes/stage",
+            "/api/backup-codes/activate",
+            "/api/backup-codes/cancel",
+            "/api/backup-codes/use",
+        ):
+            self._handle_recovery_post(url.path, body, origin)
+            return
+
         if url.path == "/api/send/create":
             ciphertext = body.get("ciphertext")
             raw_expires = body.get("expires_secs", 86400)
@@ -3752,34 +5191,28 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             init_db()
             with get_db() as conn:
                 row = conn.execute(
-                    "SELECT auth_salt, auth_verifier, envelope FROM users WHERE username = ?",
+                    "SELECT auth_salt, auth_verifier, envelope, account_id FROM users WHERE username = ?",
                     (username,)
                 ).fetchone()
 
             if row:
-                auth_salt, auth_verifier, envelope_str = row
-                kdf_iters = default_iters
-                if envelope_str:
-                    try:
-                        env_iters = json.loads(envelope_str).get("kdf", {}).get("iterations")
-                        if isinstance(env_iters, int) and 100_000 <= env_iters <= 5_000_000:
-                            kdf_iters = env_iters
-                    except Exception:
-                        pass
-                if not auth_verifier or not auth_salt:
+                auth_salt, auth_verifier, envelope_str, account_id = row
+                if account_id and auth_verifier and auth_salt:
+                    kdf_iterations = default_iters
+                    if envelope_str:
+                        try:
+                            env_iterations = json.loads(envelope_str).get("kdf", {}).get("iterations")
+                            if isinstance(env_iterations, int) and 100_000 <= env_iterations <= 5_000_000:
+                                kdf_iterations = env_iterations
+                        except Exception:
+                            pass
                     self._send_json({
                         "success": True,
-                        "mode": "legacy_upgrade_required",
-                        "kdf_iterations": kdf_iters,
+                        "mode": "zk",
+                        "auth_salt_base64": auth_salt,
+                        "kdf_iterations": kdf_iterations,
                     }, 200, origin)
                     return
-                self._send_json({
-                    "success": True,
-                    "mode": "zk",
-                    "auth_salt_base64": auth_salt,
-                    "kdf_iterations": kdf_iters,
-                }, 200, origin)
-                return
 
             fake_salt = hmac.new(_get_zk_prelogin_key(), username.lower().encode("utf-8"), hashlib.sha256).digest()
             self._send_json({
@@ -3790,6 +5223,16 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             }, 200, origin)
 
         elif url.path == "/api/auth/zk/register":
+            try:
+                _require_protocol_fields(body, {
+                    "username", "auth_salt_base64", "auth_proof_base64", "envelope"
+                }, {
+                    "kdf_iterations", "registration_challenge_id", "account_id",
+                    "recovery_public_key_base64url", "recovery_wrapper",
+                })
+            except RecoveryProtocolError:
+                self._send_recovery_error(400, origin)
+                return
             raw_username = body.get("username")
             if not isinstance(raw_username, str):
                 self._send_json({"error": "Username must be a string"}, 400, origin)
@@ -3810,30 +5253,94 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 if isinstance(kdf_iters, bool) or not isinstance(kdf_iters, int) or not (100_000 <= kdf_iters <= 5_000_000):
                     raise ValueError("kdf_iterations must be an integer between 100000 and 5000000")
                 envelope = validate_encrypted_envelope(body.get("envelope"))
-            except ValueError as ve:
-                self._send_json({"error": str(ve)}, 400, origin)
+                if kdf_iters != envelope["kdf"]["iterations"]:
+                    raise ValueError("kdf_iterations must match the vault envelope")
+                registration_challenge_id = body.get("registration_challenge_id")
+                raw_account_id = body.get("account_id")
+                has_recovery_key = "recovery_public_key_base64url" in body
+                has_recovery_wrapper = "recovery_wrapper" in body
+                if has_recovery_key != has_recovery_wrapper:
+                    raise ValueError("invalid request")
+                if registration_challenge_id is not None:
+                    registration_challenge_id = validate_uuid(registration_challenge_id)
+                    account_id = validate_account_id(raw_account_id)
+                else:
+                    if raw_account_id is not None or has_recovery_key:
+                        raise ValueError("invalid request")
+                    account_id = str(uuid.uuid4())
+                recovery_public_key = None
+                recovery_wrapper = None
+                if has_recovery_key:
+                    if registration_challenge_id is None:
+                        raise ValueError("invalid request")
+                    recovery_public_key = validate_p256_public_key(body.get("recovery_public_key_base64url"))
+                    recovery_wrapper = validate_recovery_wrapper(body.get("recovery_wrapper"), 1)
+            except (ValueError, RecoveryProtocolError):
+                self._send_recovery_error(400, origin)
                 return
 
             auth_salt_b64 = base64.b64encode(auth_salt_bytes).decode("ascii")
             auth_verifier = _build_auth_verifier(auth_proof_bytes)
 
             init_db()
+            now = time.time()
+            account_state = None
+            conflict = False
             with _db_lock:
                 with get_db() as conn:
-                    if conn.execute("SELECT username FROM users WHERE username = ?", (username,)).fetchone():
-                        self._send_json({"error": f"Username '{username}' is already taken"}, 409, origin)
-                        return
-                    now = time.time()
-                    conn.execute(
-                        "INSERT INTO users (username, salt, envelope, created_at, updated_at, auth_salt, auth_verifier) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (username, envelope["kdf"]["salt_base64"], json.dumps(envelope), now, now, auth_salt_b64, auth_verifier)
-                    )
-                    conn.commit()
+                    with _db_transaction(conn):
+                        if conn.execute("SELECT username FROM users WHERE username = ?", (username,)).fetchone():
+                            conflict = True
+                        elif registration_challenge_id:
+                            registration = conn.execute(
+                                "SELECT purpose, generation, account_version, subject, expires_at, consumed_at FROM recovery_challenges WHERE challenge_id = ? AND account_id = ?",
+                                (registration_challenge_id, account_id),
+                            ).fetchone()
+                            if (
+                                not registration
+                                or registration[0] != "registration"
+                                or int(registration[1]) != 0
+                                or int(registration[2]) != 1
+                                or registration[3] != username.lower()
+                                or float(registration[4]) <= now
+                                or registration[5] is not None
+                            ):
+                                conflict = True
+                            else:
+                                consumed = conn.execute(
+                                    "UPDATE recovery_challenges SET consumed_at = ? WHERE challenge_id = ? AND account_id = ? AND consumed_at IS NULL AND expires_at > ?",
+                                    (now, registration_challenge_id, account_id, now),
+                                )
+                                if consumed.rowcount != 1:
+                                    conflict = True
+                        if not conflict:
+                            conn.execute(
+                                "INSERT INTO users (username, salt, envelope, created_at, updated_at, auth_salt, auth_verifier, account_id, account_version, recovery_generation, recovery_key_id, recovery_public_key, recovery_wrapper_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
+                                (
+                                    username,
+                                    envelope["kdf"]["salt_base64"],
+                                    json.dumps(envelope),
+                                    now,
+                                    now,
+                                    auth_salt_b64,
+                                    auth_verifier,
+                                    account_id,
+                                    1 if recovery_wrapper else 0,
+                                    recovery_wrapper["key_id"] if recovery_wrapper else None,
+                                    recovery_public_key,
+                                    json.dumps(recovery_wrapper, sort_keys=True) if recovery_wrapper else None,
+                                ),
+                            )
+                            account_state = _account_state_payload(_account_row_by_id(conn, account_id))
+            if conflict:
+                self._send_recovery_error(409, origin)
+                return
 
             prune_expired_sessions()
             session_token = secrets.token_hex(32)
             sess = {
                 "username": username,
+                "account_id": account_id,
                 "unlocked": True,
                 "zk_only": True,
                 "derived_key": None,
@@ -3853,6 +5360,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 "username": username,
                 "zk_only": True,
                 "etag": _compute_envelope_etag(envelope),
+                **account_state,
             }, 200, origin)
 
         elif url.path == "/api/auth/zk/login":
@@ -3889,22 +5397,22 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             init_db()
             with get_db() as conn:
                 row = conn.execute(
-                    "SELECT username, auth_verifier, totp_secret, totp_enabled FROM users WHERE username = ?",
+                    "SELECT username, auth_verifier, totp_secret, totp_enabled, account_id FROM users WHERE username = ?",
                     (username,)
                 ).fetchone()
 
-            if not row or not row[1] or not _verify_auth_proof(auth_proof_bytes, row[1]):
+            if not row or not row[1] or not row[4] or not _verify_auth_proof(auth_proof_bytes, row[1]):
                 record_failed_attempt(rl_key)
                 self._send_json({"error": "Invalid username or authentication proof"}, 401, origin)
                 return
 
-            username_db, _, totp_secret, totp_enabled = row
+            username_db, _, totp_secret, totp_enabled, account_id = row
             self._complete_2fa_and_issue_session(
                 username_db=username_db,
                 totp_secret=totp_secret,
                 totp_enabled=totp_enabled,
                 raw_totp_code=raw_totp,
-                sess_template={"zk_only": True},
+                sess_template={"zk_only": True, "account_id": account_id},
                 user_rl_key=rl_key,
                 origin=origin,
                 include_session_token_field=True,
@@ -3918,6 +5426,19 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             username = sess.get("username")
             if not sess.get("unlocked") or not username:
                 self._send_json({"error": "Authenticated multi-user session required"}, 401, origin)
+                return
+            if sess.get("zk_only") is not True or not sess.get("account_id"):
+                self._send_recovery_error(403, origin)
+                return
+
+            init_db()
+            with get_db() as conn:
+                migration_row = conn.execute(
+                    "SELECT account_id, migration_verified FROM users WHERE username = ?",
+                    (username,),
+                ).fetchone()
+            if not migration_row or migration_row[0] != sess.get("account_id") or int(migration_row[1] or 0) != 1:
+                self._send_recovery_error(403, origin)
                 return
 
             try:
@@ -3988,6 +5509,8 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("new_kdf_iterations must be an integer between 100000 and 5000000")
                 raw_env = body.get("new_envelope") if "new_envelope" in body else body.get("envelope")
                 new_envelope = validate_encrypted_envelope(raw_env)
+                if new_kdf_iters != new_envelope["kdf"]["iterations"]:
+                    raise ValueError("new_kdf_iterations must match the new envelope")
             except ValueError as ve:
                 self._send_json({"error": str(ve)}, 400, origin)
                 return
@@ -4000,58 +5523,184 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": f"Too many attempts. Retry in {lock_rem}s."}, 429, origin)
                 return
 
+            rotation_fields = {
+                "account_id", "expected_version", "expected_account_etag",
+                "recovery_rotation_challenge_id", "recovery_rotation_signature_base64url",
+                "new_recovery_public_key_base64url", "new_recovery_wrapper",
+            }
+            rotation_requested = bool(rotation_fields.intersection(body))
+            rotation = None
+            if rotation_requested:
+                try:
+                    _require_protocol_fields(body, {
+                        "current_auth_proof_base64", "new_auth_salt_base64", "new_auth_proof_base64",
+                        "new_envelope", "expected_etag", *rotation_fields,
+                    }, {"new_kdf_iterations", "envelope"})
+                    rotation_account_id = validate_account_id(body.get("account_id"))
+                    rotation_version, rotation_etag = _validate_expected_state({
+                        "expected_version": body.get("expected_version"),
+                        "expected_etag": body.get("expected_account_etag"),
+                    })
+                    rotation_challenge_id = validate_uuid(body.get("recovery_rotation_challenge_id"))
+                    rotation_signature = body.get("recovery_rotation_signature_base64url")
+                    decode_base64url(rotation_signature, "signature", expected_length=64)
+                    new_recovery_public_key = validate_p256_public_key(body.get("new_recovery_public_key_base64url"))
+                    rotation = {
+                        "account_id": rotation_account_id,
+                        "expected_version": rotation_version,
+                        "expected_etag": rotation_etag,
+                        "challenge_id": rotation_challenge_id,
+                        "signature": rotation_signature,
+                        "new_public_key": new_recovery_public_key,
+                        "new_wrapper": body.get("new_recovery_wrapper"),
+                    }
+                except RecoveryProtocolError:
+                    self._send_recovery_error(400, origin)
+                    return
+                if sess.get("account_id") != rotation["account_id"]:
+                    self._send_recovery_error(401, origin)
+                    return
+
             init_db()
-            conflict_etag = None
-            auth_failed = False
-            not_found = False
             now = time.time()
+            response_status = None
+            response_payload = None
+            result_state = None
+            ip_hash = _recovery_ip_hash(self.client_address[0] if self.client_address else "unknown")
             with _db_lock:
                 with get_db() as conn:
-                    row = conn.execute(
-                        "SELECT auth_verifier, envelope FROM users WHERE username = ?",
-                        (username,)
-                    ).fetchone()
-                    if not row:
-                        not_found = True
-                    elif not row[0] or not _verify_auth_proof(cur_proof_bytes, row[0]):
-                        auth_failed = True
-                    else:
-                        server_etag = _compute_envelope_etag(row[1]) if row[1] else ""
-                        if not secrets.compare_digest(expected_etag.strip(), server_etag):
-                            conflict_etag = server_etag
+                    with _db_transaction(conn):
+                        row = conn.execute(
+                            "SELECT auth_verifier, envelope, account_id, account_version, recovery_generation, recovery_key_id, recovery_public_key, recovery_wrapper_json FROM users WHERE username = ?",
+                            (username,)
+                        ).fetchone()
+                        if rotation_requested and _recovery_rate_limited(conn, rotation["account_id"], ip_hash, now):
+                            response_payload, response_status = _generic_recovery_failure(429)
+                        elif not row:
+                            response_payload, response_status = _generic_recovery_failure(401) if rotation_requested else ({"error": "User account not found"}, 404)
+                        elif not row[0] or not _verify_auth_proof(cur_proof_bytes, row[0]):
+                            if rotation_requested:
+                                failures = _record_recovery_failure(conn, rotation["account_id"], ip_hash, now)
+                                response_payload, response_status = _generic_recovery_failure(429 if failures >= RECOVERY_RATE_LIMIT else 401)
+                            else:
+                                response_payload, response_status = {"error": "Current authentication proof does not match"}, 401
                         else:
-                            conn.execute(
-                                "UPDATE users SET salt = ?, auth_salt = ?, auth_verifier = ?, envelope = ?, updated_at = ? WHERE username = ?",
-                                (
-                                    new_envelope["kdf"]["salt_base64"],
-                                    new_auth_salt_b64,
-                                    new_auth_verifier,
-                                    json.dumps(new_envelope),
-                                    now,
-                                    username,
+                            server_etag = _compute_envelope_etag(row[1]) if row[1] else ""
+                            if not secrets.compare_digest(expected_etag.strip(), server_etag):
+                                response_payload, response_status = _generic_recovery_failure(409) if row[6] else ({"error": "Conflict: vault modified on server", "server_etag": server_etag}, 409)
+                            elif row[6] and not rotation_requested:
+                                response_payload, response_status = _generic_recovery_failure(409)
+                            elif rotation_requested and (
+                                row[2] != rotation["account_id"]
+                                or not row[6]
+                                or not row[7]
+                                or int(row[3] or 1) != rotation["expected_version"]
+                                or not secrets.compare_digest(_compute_account_etag(row[2], int(row[3] or 1), row[1]), rotation["expected_etag"])
+                            ):
+                                response_payload, response_status = _generic_recovery_failure(409)
+                            elif rotation_requested:
+                                try:
+                                    next_generation = int(row[4] or 0) + 1
+                                    new_wrapper = validate_recovery_wrapper(rotation["new_wrapper"], next_generation)
+                                except RecoveryProtocolError:
+                                    response_payload, response_status = _generic_recovery_failure(400)
+                                if response_status is None:
+                                    challenge = conn.execute(
+                                        "SELECT purpose, generation, account_version, account_etag, nonce_base64url, expires_at, consumed_at FROM recovery_challenges WHERE challenge_id = ? AND account_id = ?",
+                                        (rotation["challenge_id"], rotation["account_id"]),
+                                    ).fetchone()
+                                    challenge_valid = bool(
+                                        challenge
+                                        and challenge[0] == "recovery-rotation"
+                                        and challenge[6] is None
+                                        and float(challenge[5]) > now
+                                        and int(challenge[1]) == int(row[4] or 0)
+                                        and int(challenge[2]) == rotation["expected_version"]
+                                        and secrets.compare_digest(challenge[3] or "", rotation["expected_etag"])
+                                    )
+                                    signature_valid = False
+                                    if challenge_valid:
+                                        message = challenge_message(
+                                            "recovery-rotation", rotation["account_id"], int(challenge[1]),
+                                            rotation["challenge_id"], challenge[4],
+                                        )
+                                        signature_valid = (
+                                            verify_p256_signature(row[6], rotation["signature"], message)
+                                            or verify_p256_signature(rotation["new_public_key"], rotation["signature"], message)
+                                        )
+                                    if challenge:
+                                        conn.execute(
+                                            "UPDATE recovery_challenges SET consumed_at = ? WHERE challenge_id = ? AND account_id = ? AND consumed_at IS NULL",
+                                            (now, rotation["challenge_id"], rotation["account_id"]),
+                                        )
+                                    if not challenge_valid or not signature_valid:
+                                        failures = _record_recovery_failure(conn, rotation["account_id"], ip_hash, now)
+                                        response_payload, response_status = _generic_recovery_failure(429 if failures >= RECOVERY_RATE_LIMIT else 401)
+                                    else:
+                                        cursor = conn.execute(
+                                            "UPDATE users SET salt = ?, auth_salt = ?, auth_verifier = ?, envelope = ?, recovery_generation = ?, recovery_key_id = ?, recovery_public_key = ?, recovery_wrapper_json = ?, account_version = account_version + 1, updated_at = ? WHERE account_id = ? AND account_version = ? AND recovery_generation = ?",
+                                            (
+                                                new_envelope["kdf"]["salt_base64"],
+                                                new_auth_salt_b64,
+                                                new_auth_verifier,
+                                                json.dumps(new_envelope),
+                                                next_generation,
+                                                new_wrapper["key_id"],
+                                                rotation["new_public_key"],
+                                                json.dumps(new_wrapper, sort_keys=True),
+                                                now,
+                                                rotation["account_id"],
+                                                rotation["expected_version"],
+                                                int(row[4] or 0),
+                                            ),
+                                        )
+                                        if cursor.rowcount != 1:
+                                            response_payload, response_status = _generic_recovery_failure(409)
+                                        else:
+                                            conn.execute("DELETE FROM recovery_challenges WHERE account_id = ?", (rotation["account_id"],))
+                                            _clear_recovery_failures(conn, rotation["account_id"], ip_hash)
+                                            updated = _account_row_by_id(conn, rotation["account_id"])
+                                            result_state = _account_state_payload(updated)
+                            else:
+                                conn.execute(
+                                    "UPDATE users SET salt = ?, auth_salt = ?, auth_verifier = ?, envelope = ?, updated_at = ? WHERE username = ?",
+                                    (
+                                        new_envelope["kdf"]["salt_base64"],
+                                        new_auth_salt_b64,
+                                        new_auth_verifier,
+                                        json.dumps(new_envelope),
+                                        now,
+                                        username,
+                                    )
                                 )
-                            )
-                            conn.commit()
+                                response_payload, response_status = {"success": True}, 200
 
-            if not_found:
-                self._send_json({"error": "User account not found"}, 404, origin)
-                return
-            if auth_failed:
-                record_failed_attempt(rl_key)
-                self._send_json({"error": "Current authentication proof does not match"}, 401, origin)
-                return
-            if conflict_etag is not None:
-                self._send_json({"error": "Conflict: vault modified on server", "server_etag": conflict_etag}, 409, origin)
+            if response_status is not None and response_status != 200:
+                if response_status == 401 and not rotation_requested:
+                    record_failed_attempt(rl_key)
+                self._send_json(response_payload, response_status, origin)
                 return
 
             reset_rate_limit(rl_key)
             new_etag = _compute_envelope_etag(new_envelope)
-            self._send_json({
+            success_response = {
                 "success": True,
                 "etag": new_etag,
                 "updated_at": int(now),
                 "message": "Master password rotated cleanly",
-            }, 200, origin)
+            }
+            if result_state:
+                success_response.update({
+                    "account_id": result_state["account_id"],
+                    "account_version": result_state["account_version"],
+                    "account_etag": result_state["account_etag"],
+                    "recovery_generation": result_state["recovery_generation"],
+                })
+                with state_lock:
+                    for digest, recovery_session in list(recovery_sessions.items()):
+                        if recovery_session.get("account_id") == result_state["account_id"]:
+                            recovery_sessions.pop(digest, None)
+            self._send_json(success_response, 200, origin)
 
         elif url.path in ("/api/auth/login", "/api/auth/signin"):
             raw_username = body.get("username", "")
@@ -4119,6 +5768,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                         is_zk_only = bool(promoted.get("zk_only"))
                         sess = {
                             "username": promoted["username"],
+                            "account_id": promoted.get("account_id"),
                             "unlocked": True,
                             "zk_only": is_zk_only,
                             "derived_key": None if is_zk_only else promoted.get("derived_key"),
@@ -4137,6 +5787,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                                 "session_token": session_token,
                                 "username": promoted["username"],
                                 "zk_only": True,
+                                "account_id": promoted.get("account_id"),
                             }
                         else:
                             response_payload = {
@@ -4148,16 +5799,6 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                                 "folders": promoted["vault"].get("folders", [])
                             }
                         response_status = 200
-
-            if response_status == 200 and promoted and promoted.get("pending_backfill"):
-                bf_salt, bf_verifier = promoted["pending_backfill"]
-                with _db_lock:
-                    with get_db() as conn:
-                        conn.execute(
-                            "UPDATE users SET auth_salt = ?, auth_verifier = ?, updated_at = ? WHERE username = ? AND auth_verifier IS NULL",
-                            (bf_salt, bf_verifier, time.time(), promoted["username"]),
-                        )
-                        conn.commit()
 
             self._send_json(response_payload, response_status, origin)
 
@@ -4672,12 +6313,11 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                     password=new_pass,
                     iterations=kdf_iters
                 )
-                new_auth_salt_b64, new_auth_verifier = _derive_legacy_auth_material(new_pass, kdf_iters)
                 with _db_lock:
                     with get_db() as conn:
                         conn.execute(
-                            "UPDATE users SET salt = ?, envelope = ?, auth_salt = ?, auth_verifier = ?, updated_at = ? WHERE username = ?",
-                            (new_salt, json.dumps(envelope), new_auth_salt_b64, new_auth_verifier, time.time(), username)
+                            "UPDATE users SET salt = ?, envelope = ?, updated_at = ? WHERE username = ?",
+                            (new_salt, json.dumps(envelope), time.time(), username)
                         )
                         conn.commit()
             else:

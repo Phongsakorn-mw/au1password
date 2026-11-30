@@ -551,7 +551,7 @@ def run_tests():
         except Exception as e:
             log_test("ZK Change Password", False, str(e))
 
-        # 7. Legacy Account Lazy Backfill + /api/auth/zk/enroll + /api/vault/change-password rotation
+        # 7. Legacy accounts fail closed for Zero-Knowledge migration
         try:
             # Insert two legacy accounts directly in SQLite (auth_salt=NULL, auth_verifier=NULL)
             leg_pw = "LegacyUserPass!1"
@@ -577,100 +577,41 @@ def run_tests():
                 )
                 conn.commit()
 
-            # Legacy /api/vault/unlock triggers lazy backfill too
-            st_ul_bf, res_ul_bf = _http_json(f"{mu_base}/api/vault/unlock", "POST", {"username": "legacy_unlock", "password": leg_enroll_pw})
-            assert st_ul_bf == 200 and res_ul_bf.get("token")
-            _, res_pl_ul = _http_json(f"{mu_base}/api/auth/zk/prelogin", "POST", {"username": "legacy_unlock"})
-            assert res_pl_ul.get("mode") == "zk" and res_pl_ul.get("auth_salt_base64")
-
-            # Prelogin reports legacy_upgrade_required
+            # Passwordful legacy login remains available without backfilling ZK verifiers.
+            st_ul, res_ul = _http_json(f"{mu_base}/api/vault/unlock", "POST", {"username": "legacy_unlock", "password": leg_enroll_pw})
+            assert st_ul == 200 and res_ul.get("token")
             st_pl_leg, res_pl_leg = _http_json(f"{mu_base}/api/auth/zk/prelogin", "POST", {"username": "legacy_backfill"})
-            assert st_pl_leg == 200 and res_pl_leg.get("mode") == "legacy_upgrade_required"
-
-            # Legacy login triggers lazy backfill
-            st_ll, res_ll = _http_json(f"{mu_base}/api/auth/login", "POST", {"username": "legacy_backfill", "password": leg_pw})
-            assert st_ll == 200 and res_ll.get("token")
-            leg_tok = res_ll["token"]
-
-            # Prelogin now reports mode="zk", and ZK login succeeds with derived K_auth!
-            st_pl_up, res_pl_up = _http_json(f"{mu_base}/api/auth/zk/prelogin", "POST", {"username": "legacy_backfill"})
-            assert st_pl_up == 200 and res_pl_up.get("mode") == "zk" and res_pl_up.get("auth_salt_base64")
-            backfilled_proof = base64.b64encode(
-                derive_key(leg_pw, base64.b64decode(res_pl_up["auth_salt_base64"]), res_pl_up["kdf_iterations"])
+            assert st_pl_leg == 200 and res_pl_leg.get("mode") == "zk" and res_pl_leg.get("auth_salt_base64")
+            fake_proof = base64.b64encode(
+                derive_key(leg_pw, base64.b64decode(res_pl_leg["auth_salt_base64"]), res_pl_leg["kdf_iterations"])
             ).decode("ascii")
             st_zk_leg, _ = _http_json(
                 f"{mu_base}/api/auth/zk/login",
                 "POST",
-                {"username": "legacy_backfill", "auth_proof_base64": backfilled_proof},
+                {"username": "legacy_backfill", "auth_proof_base64": fake_proof},
             )
-            assert st_zk_leg == 200, f"ZK login failed after lazy backfill: {st_zk_leg}"
+            assert st_zk_leg == 401, f"Legacy account entered ZK login without verified migration context: {st_zk_leg}"
 
-            # /api/auth/zk/enroll: 409 when already enrolled
-            st_enr_dup, _ = _http_json(
+            st_ll, res_ll = _http_json(f"{mu_base}/api/auth/login", "POST", {"username": "legacy_backfill", "password": leg_pw})
+            assert st_ll == 200 and res_ll.get("token")
+            st_enroll, _ = _http_json(
                 f"{mu_base}/api/auth/zk/enroll",
                 "POST",
-                {
-                    "auth_salt_base64": base64.b64encode(os.urandom(32)).decode("ascii"),
-                    "auth_proof_base64": base64.b64encode(os.urandom(32)).decode("ascii"),
-                    "kdf_iterations": 100_000,
-                },
-                {"Authorization": f"Bearer {leg_tok}"},
+                {"auth_salt_base64": base64.b64encode(os.urandom(32)).decode("ascii"),
+                 "auth_proof_base64": base64.b64encode(os.urandom(32)).decode("ascii"), "kdf_iterations": 100_000},
+                {"Authorization": f"Bearer {res_ll['token']}"},
             )
-            assert st_enr_dup == 409, f"Expected 409 when enrolling already-enrolled account, got {st_enr_dup}"
+            assert st_enroll == 403, f"Legacy first-writer enrollment was not denied: {st_enroll}"
 
-            # /api/vault/change-password rotates auth_salt and auth_verifier too!
-            leg_new_pw = "LegacyRotatedPass!9"
-            st_lcpw, _ = _http_json(
-                f"{mu_base}/api/vault/change-password",
-                "POST",
-                {"current_password": leg_pw, "new_password": leg_new_pw},
-                {"Authorization": f"Bearer {leg_tok}"},
-            )
-            assert st_lcpw == 200
-            _, res_pl_rot = _http_json(f"{mu_base}/api/auth/zk/prelogin", "POST", {"username": "legacy_backfill"})
-            assert res_pl_rot["auth_salt_base64"] != res_pl_up["auth_salt_base64"]
-            rotated_proof = base64.b64encode(
-                derive_key(leg_new_pw, base64.b64decode(res_pl_rot["auth_salt_base64"]), res_pl_rot["kdf_iterations"])
-            ).decode("ascii")
-            st_rot_ok, _ = _http_json(
-                f"{mu_base}/api/auth/zk/login",
-                "POST",
-                {"username": "legacy_backfill", "auth_proof_base64": rotated_proof},
-            )
-            assert st_rot_ok == 200, "ZK login failed after /api/vault/change-password"
-
-            # Direct /api/auth/zk/enroll test on un-enrolled session (inject un-enrolled token in-process or clear auth_verifier before enroll)
-            st_le, res_le = _http_json(f"{mu_base}/api/auth/login", "POST", {"username": "legacy_enroll", "password": leg_enroll_pw})
-            assert st_le == 200 and res_le.get("token")
-            # Clear auth_verifier in DB to simulate pre-migration authenticated Web session enrolling directly
             with sqlite3.connect(db_file) as conn:
-                conn.execute("UPDATE users SET auth_salt = NULL, auth_verifier = NULL WHERE username = ?", ("legacy_enroll",))
-                conn.commit()
-            enr_mat = _make_zk_material("EnrollNewSecret!5")
-            st_enr_ok, _ = _http_json(
-                f"{mu_base}/api/auth/zk/enroll",
-                "POST",
-                {
-                    "auth_salt_base64": enr_mat["auth_salt_b64"],
-                    "auth_proof_base64": enr_mat["auth_proof_b64"],
-                    "kdf_iterations": enr_mat["iterations"],
-                },
-                {"Authorization": f"Bearer {res_le['token']}"},
-            )
-            assert st_enr_ok == 200, f"Expected 200 on /api/auth/zk/enroll, got {st_enr_ok}"
-            st_enr_2nd, _ = _http_json(
-                f"{mu_base}/api/auth/zk/enroll",
-                "POST",
-                {
-                    "auth_salt_base64": enr_mat["auth_salt_b64"],
-                    "auth_proof_base64": enr_mat["auth_proof_b64"],
-                    "kdf_iterations": enr_mat["iterations"],
-                },
-                {"Authorization": f"Bearer {res_le['token']}"},
-            )
-            assert st_enr_2nd == 409, f"Expected 409 on duplicate enroll, got {st_enr_2nd}"
+                for legacy_username in ("legacy_unlock", "legacy_backfill", "legacy_enroll"):
+                    migration_row = conn.execute(
+                        "SELECT account_id, auth_salt, auth_verifier FROM users WHERE username = ?",
+                        (legacy_username,),
+                    ).fetchone()
+                    assert migration_row[0] is None and migration_row[1] is None and migration_row[2] is None
 
-            log_test("Legacy Backfill & Enroll: lazy login backfill, change-password rotation & /api/auth/zk/enroll", True)
+            log_test("Legacy migration denial: no passwordful lazy backfill or first-writer ZK enrollment", True)
         except Exception as e:
             log_test("Legacy Backfill & Enroll", False, str(e))
     finally:

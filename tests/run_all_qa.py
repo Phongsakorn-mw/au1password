@@ -20,6 +20,7 @@ import test_batch_delete
 import test_multi_user
 import test_wp3_sync_send
 import test_zk_e2ee
+import test_recovery_protocol
 
 def is_port_open(host="127.0.0.1", port=8765):
     try:
@@ -105,6 +106,12 @@ def main():
         total_passed += p9
         total_failed += f9
         all_errors.extend(errs9)
+
+        # 10. Recovery-key and one-time backup-code protocol
+        p10, f10, errs10 = test_recovery_protocol.run_tests()
+        total_passed += p10
+        total_failed += f10
+        all_errors.extend(errs10)
 
     finally:
         if server_proc:
