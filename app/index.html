@@ -1858,6 +1858,13 @@
           <button type="button" class="btn-icon" style="font-size:13px; padding:0 4px;" onclick="dismissRecoveryMissingBanner()" title="Dismiss">&times;</button>
         </div>
       </div>
+      <div id="postMigration2faBanner" style="display:none; background:rgba(245,158,11,0.14); border-bottom:1px solid rgba(245,158,11,0.34); padding:8px 12px; font-size:11.5px; color:#fde68a; gap:8px; align-items:center; justify-content:space-between;">
+        <span id="postMigration2faBannerText" data-i18n="legacy_mig_2fa_notice">Your legacy account had 2FA enabled. For security, 2FA secrets are not exported—please set up 2FA Authenticator and backup codes in Settings after migration completes.</span>
+        <div style="display:flex; gap:6px; flex-shrink:0;">
+          <button type="button" class="btn-primary" style="font-size:10.5px; padding:3px 8px;" id="btnBannerSetup2fa" onclick="openSettingsModal('security')" data-i18n="setup_2fa">Set Up 2FA Authenticator</button>
+          <button type="button" class="btn-icon" style="font-size:13px; padding:0 4px;" onclick="dismissPostMigration2faBanner()" title="Dismiss">&times;</button>
+        </div>
+      </div>
       <div class="list-header-search">
         <div class="search-input-box" style="flex: 1;">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--text-dim);"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
@@ -2517,6 +2524,7 @@
         <label class="form-label">Format Source</label>
         <select class="form-select" id="importFormatSelect" onchange="onImportFormatChange()">
           <option value="auto">Auto-Detect File Format (JSON / CSV / QR Code) [Recommended]</option>
+          <option value="au1password-encrypted" data-i18n="import_fmt_au1_encrypted">Au1Password Legacy Export / Encrypted Vault (.au1legacy.json, .enc)</option>
           <option value="google-auth">Google Authenticator (QR Code Image / otpauth-migration://)</option>
           <option value="bitwarden-json">Bitwarden / Vaultwarden (.json)</option>
           <option value="chrome-csv">Google Chrome / Microsoft Edge / Brave (.csv)</option>
@@ -2528,7 +2536,20 @@
 
       <div class="form-group">
         <label class="form-label" id="importFileLabel">Select File or QR Code Screenshot</label>
-        <input type="file" id="importFileInput" class="form-input" accept=".json,.csv,image/*,.txt" onchange="previewImportFile(this)">
+        <input type="file" id="importFileInput" class="form-input" accept=".json,.enc,.bak,.csv,image/*,.txt" onchange="previewImportFile(this)">
+      </div>
+
+      <!-- Local Decryption Prompt for Au1Password Encrypted Vault / Legacy Export -->
+      <div id="importEncryptedAuthBox" style="display: none; background: var(--bg-elevated); border: 1px solid var(--surface-border); border-radius: var(--radius-sm); padding: 12px; margin-top: 8px;">
+        <div style="font-size: 11.5px; font-weight: 700; color: var(--accent); margin-bottom: 4px;" id="importEncBannerTitle" data-i18n="legacy_mig_zk_banner">100% Offline Browser Decryption — Your legacy file and password never leave this device.</div>
+        <div id="importEncFileSummary" style="font-size: 11px; color: var(--text-muted); margin-bottom: 8px;"></div>
+        <div id="importEnc2faNotice" style="display: none; background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.35); border-radius: 6px; padding: 7px 9px; font-size: 11px; color: #fbbf24; margin-bottom: 8px;"></div>
+        <div class="form-group" style="margin-bottom: 8px;">
+          <label class="form-label" for="importEncryptedPassInput" id="importEncPassLabel" data-i18n="legacy_mig_pass_label">Legacy Master Password</label>
+          <input type="password" id="importEncryptedPassInput" class="form-input" placeholder="Enter legacy master password" data-i18n-placeholder="legacy_mig_pass_ph" autocomplete="off">
+        </div>
+        <div id="importEncryptedError" class="auth-error-banner" style="margin-bottom: 8px;"></div>
+        <button type="button" class="btn-primary" id="btnImportDecryptLocal" onclick="handleImportEncryptedDecrypt()" style="width: 100%; justify-content: center;" data-i18n="legacy_mig_decrypt_btn">Decrypt Locally</button>
       </div>
 
       <!-- Google Authenticator Direct URI Paste Box -->
@@ -3085,8 +3106,103 @@
           </button>
         </div>
 
+        <div id="authLegacyHintRow" style="display:none; width:100%; margin-top:9px; padding:8px 10px; border-radius:8px; background:rgba(59,130,246,0.08); border:1px solid rgba(59,130,246,0.25); font-size:11px; color:var(--text-muted); text-align:left; line-height:1.4;">
+          <span id="authLegacyHintText" data-i18n="auth_legacy_hint">Migrating from an older non-Zero-Knowledge account? Ask your administrator for an encrypted legacy export (.au1legacy.json) or use your local .enc file via Migrate Legacy Vault.</span>
+        </div>
+
+        <div id="authLegacyMigrateEntryRow" style="margin-top:8px;">
+          <button type="button" id="btnOpenLegacyMigrate" onclick="openLegacyMigrationView()" style="background:none; border:none; color:var(--accent); font-size:11.5px; font-weight:600; cursor:pointer; text-decoration:underline;" data-i18n="auth_migrate_legacy_entry">
+            Have a legacy vault file or admin export? Migrate Legacy Vault
+          </button>
+        </div>
+
         <div id="authSwitchPrompt" style="margin-top:10px; font-size:11.5px; color:var(--text-muted); cursor:pointer;" onclick="toggleAuthTab()">
           Don't have an account? <span style="color:var(--accent); font-weight:600;">Create one</span>
+        </div>
+      </div>
+
+      <!-- Client-Side Offline Legacy Vault Migration Container (Path B) -->
+      <div id="authLegacyMigrateContainer" style="display:none; width:100%; flex-direction:column; align-items:center; text-align:left;">
+        <h3 style="font-size:15.5px; font-weight:700; margin-bottom:4px; text-align:center;" id="legacyMigTitle" data-i18n="legacy_mig_title">Migrate Legacy Vault</h3>
+        <p style="font-size:11.5px; color:var(--text-muted); margin:0 0 10px 0; text-align:center;" id="legacyMigSubtitle" data-i18n="legacy_mig_subtitle">Decrypt your legacy export or .enc file locally and create a new Zero-Knowledge account.</p>
+
+        <div id="legacyMigZkBanner" style="width:100%; background:rgba(16,185,129,0.1); border:1px solid rgba(16,185,129,0.32); border-radius:8px; padding:8px 10px; font-size:11px; line-height:1.45; color:#6ee7b7; margin-bottom:10px; font-weight:600;" data-i18n="legacy_mig_zk_banner">
+          100% Offline Browser Decryption — Your legacy file and password never leave this device.
+        </div>
+
+        <!-- Step 1: 100% Offline File Verification & Local Decryption -->
+        <div id="legacyMigStep1Panel" style="width:100%;">
+          <div class="form-group" style="margin-bottom:8px;">
+            <label class="form-label" style="font-size:11px;" for="legacyMigFileInput" id="legacyMigFileLabel" data-i18n="legacy_mig_file_label">Legacy Export (.au1legacy.json) or Vault File (.enc)</label>
+            <input type="file" id="legacyMigFileInput" class="form-input" accept=".json,.enc,.bak" onchange="handleLegacyMigFileSelect(this)">
+          </div>
+          <div id="legacyMigFileStatus" style="display:none; font-size:11px; color:var(--accent); margin-bottom:8px; padding:6px 8px; border-radius:6px; background:rgba(59,130,246,0.08); border:1px solid rgba(59,130,246,0.22);"></div>
+          <div class="form-group" style="margin-bottom:10px;">
+            <label class="form-label" style="font-size:11px;" for="legacyMigPasswordInput" id="legacyMigPassLabel" data-i18n="legacy_mig_pass_label">Legacy Master Password</label>
+            <div style="display:flex; gap:6px; align-items:center;">
+              <input type="password" id="legacyMigPasswordInput" class="form-input" placeholder="Enter legacy master password" data-i18n-placeholder="legacy_mig_pass_ph" style="flex:1;" autocomplete="off">
+              <button type="button" class="btn-secondary" id="btnToggleLegacyMigPassReveal" onclick="toggleModalSecretInput('legacyMigPasswordInput', 'btnToggleLegacyMigPassReveal')" style="font-size:11px; padding:7px 9px;" data-i18n="reveal">Reveal</button>
+            </div>
+          </div>
+          <div id="legacyMigStep1Error" class="auth-error-banner" style="margin-bottom:8px;"></div>
+          <button type="button" id="btnLegacyMigDecrypt" class="btn-primary" onclick="handleLegacyMigDecrypt()" style="width:100%; justify-content:center; padding:9px; font-size:12.5px; font-weight:700;" data-i18n="legacy_mig_decrypt_btn">
+            Decrypt Locally
+          </button>
+        </div>
+
+        <!-- Step 2: Register Fresh ZK Account & Upload Opaque Blob -->
+        <div id="legacyMigStep2Panel" style="display:none; width:100%;">
+          <div id="legacyMigDecryptedSummary" style="background:rgba(16,185,129,0.1); border:1px solid rgba(16,185,129,0.3); border-radius:8px; padding:8px 10px; font-size:11.5px; color:#6ee7b7; margin-bottom:8px; font-weight:600;"></div>
+          <div id="legacyMig2faNotice" style="display:none; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.35); border-radius:8px; padding:8px 10px; font-size:11px; line-height:1.45; color:#fbbf24; margin-bottom:10px;" data-i18n="legacy_mig_2fa_notice">
+            Your legacy account had 2FA enabled. For security, 2FA secrets are not exported—please set up 2FA Authenticator and backup codes in Settings after migration completes.
+          </div>
+          <div id="legacyMigRegisterFields">
+            <div class="form-group" style="margin-bottom:8px;">
+              <label class="form-label" style="font-size:11px;" for="legacyMigNewUsername" id="legacyMigNewUserLabel" data-i18n="legacy_mig_new_user_label">New Zero-Knowledge Username</label>
+              <input type="text" id="legacyMigNewUsername" class="form-input" placeholder="Username" data-i18n-placeholder="username_ph" autocomplete="username" autocapitalize="none">
+            </div>
+            <div class="form-group" style="margin-bottom:8px;">
+              <label class="form-label" style="font-size:11px;" for="legacyMigNewPassword" id="legacyMigNewPassLabel" data-i18n="legacy_mig_new_pw_label">New Master Password (min 12 chars)</label>
+              <input type="password" id="legacyMigNewPassword" class="form-input" placeholder="New Master Password" data-i18n-placeholder="new_pw_ph" autocomplete="new-password">
+            </div>
+            <div class="form-group" style="margin-bottom:8px;">
+              <label class="form-label" style="font-size:11px;" for="legacyMigConfirmPassword" id="legacyMigConfirmPassLabel" data-i18n="legacy_mig_confirm_pw_label">Confirm New Master Password</label>
+              <input type="password" id="legacyMigConfirmPassword" class="form-input" placeholder="Confirm Master Password" data-i18n-placeholder="confirm_pw_ph" autocomplete="new-password">
+            </div>
+            <div id="legacyMigRecoverySection" style="background:var(--bg-elevated); border:1px solid var(--surface-border); border-radius:8px; padding:9px 10px; margin-bottom:8px;">
+              <label style="display:flex; align-items:center; gap:7px; font-size:11.5px; font-weight:600; color:var(--text-main); cursor:pointer;">
+                <input type="checkbox" id="legacyMigWithRecoveryCheck" checked onchange="onLegacyMigRecoveryToggle()">
+                <span id="legacyMigWithRecoveryLabel" data-i18n="signup_with_recovery">Set up Recovery Key during signup (Recommended)</span>
+              </label>
+              <div id="legacyMigRecoverySetupBox" style="display:none; margin-top:8px;">
+                <div style="font-size:10.5px; color:#fbbf24; margin-bottom:6px;" id="legacyMigRecoveryWarnText" data-i18n="signup_recovery_warn">Treat this Recovery Key like a master key: anyone holding it can decrypt your vault and reset your password and 2FA.</div>
+                <div style="display:flex; gap:5px; align-items:center; margin-bottom:6px;">
+                  <input type="password" id="legacyMigRecoveryKeyDisplay" class="form-input" readonly style="font-family:monospace; font-size:11px; flex:1;" value="">
+                  <button type="button" class="btn-secondary" id="btnToggleLegacyMigRecReveal" onclick="toggleModalSecretInput('legacyMigRecoveryKeyDisplay', 'btnToggleLegacyMigRecReveal')" style="font-size:10.5px; padding:4px 7px;" data-i18n="reveal">Reveal</button>
+                  <button type="button" class="btn-secondary" id="btnCopyLegacyMigRecKey" onclick="copyLegacyMigRecoveryKey()" style="font-size:10.5px; padding:4px 7px;" data-i18n="copy">Copy</button>
+                  <button type="button" class="btn-secondary" id="btnDownloadLegacyMigRecKey" onclick="downloadLegacyMigRecoveryKey()" style="font-size:10.5px; padding:4px 7px;" data-i18n="download">Download</button>
+                </div>
+                <label style="display:flex; align-items:center; gap:6px; font-size:10.5px; color:var(--text-muted); margin-bottom:6px; cursor:pointer;">
+                  <input type="checkbox" id="legacyMigRecoverySavedChk">
+                  <span id="legacyMigRecoverySavedText" data-i18n="signup_recovery_saved">I saved this Recovery Key safely.</span>
+                </label>
+                <input type="password" id="legacyMigRecoveryVerifyInput" class="form-input" placeholder="Paste Recovery Key to confirm (au1rk1_...)" data-i18n-placeholder="signup_recovery_verify_ph" style="font-family:monospace; font-size:11px; width:100%;" autocomplete="off">
+              </div>
+            </div>
+          </div>
+          <div id="legacyMigStep2Error" class="auth-error-banner" style="margin-bottom:8px;"></div>
+          <button type="button" id="btnLegacyMigSubmit" class="btn-primary" onclick="handleLegacyMigSubmit()" style="width:100%; justify-content:center; padding:9px; font-size:12.5px; font-weight:700;" data-i18n="legacy_mig_submit_btn">
+            Create ZK Account &amp; Upload Vault
+          </button>
+          <button type="button" id="btnLegacyMigRetryUpload" class="btn-primary" onclick="handleLegacyMigRetryUpload()" style="display:none; width:100%; justify-content:center; padding:9px; font-size:12.5px; font-weight:700; margin-top:6px;" data-i18n="legacy_mig_retry_upload_btn">
+            Retry Encrypted Upload
+          </button>
+        </div>
+
+        <div style="margin-top:10px; text-align:center;">
+          <button type="button" id="btnCancelLegacyMigrate" onclick="cancelLegacyMigrationView()" style="background:none; border:none; color:var(--accent); font-size:11.5px; font-weight:600; cursor:pointer;" data-i18n="twofa_back_signin">
+            ← Back to Sign In
+          </button>
         </div>
       </div>
 
@@ -3210,6 +3326,7 @@
 
     const CURRENT_FORMAT_ID = "au1password-vault-v1";
     const LEGACY_FORMAT_ID = "otter-vault-v1";
+    const LEGACY_EXPORT_FORMAT = "au1password-legacy-export-v1";
     const RECOVERY_WRAP_FORMAT = "au1password-recovery-wrap-v1";
     const RECOVERY_KEY_PREFIX = "au1rk1_";
     const BACKUP_CODE_PREFIX = "au1bc1_";
@@ -3217,6 +3334,10 @@
     const LEGACY_KDF_ITERATIONS = 250000;
     const MIN_KDF_ITERATIONS = 100000;
     const MAX_KDF_ITERATIONS = 5000000;
+
+    const FORBIDDEN_PLAINTEXT_KEYS = ["items", "folders", "password", "vault"];
+    const PROTOTYPE_POLLUTION_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+    const DEFAULT_VAULT_FOLDERS = ["Personal", "Work", "Finance", "Social"];
 
     const KDF_ALGORITHM = "PBKDF2-HMAC-SHA256";
     const HKDF_ALGORITHM = "HKDF-SHA256";
@@ -3467,9 +3588,11 @@
       }
 
       assertPassword(passwordOrKey);
-      const candidateIterations = [parsed.iterations];
-      if (parsed.iterations !== DEFAULT_KDF_ITERATIONS && parsed.iterations !== LEGACY_KDF_ITERATIONS) {
-        candidateIterations.push(DEFAULT_KDF_ITERATIONS, LEGACY_KDF_ITERATIONS);
+      const candidateIterations = [];
+      for (const cand of [parsed.iterations, LEGACY_KDF_ITERATIONS, DEFAULT_KDF_ITERATIONS]) {
+        if (!candidateIterations.includes(cand)) {
+          candidateIterations.push(cand);
+        }
       }
 
       let lastError;
@@ -3879,9 +4002,312 @@
       }
     }
 
+    function isPlainObject(val) {
+      return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+    }
+
+    function escapeJsonStringPythonStyle(str) {
+      return JSON.stringify(str).replace(/[\u007f-\uffff]/g, (ch) =>
+        "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0")
+      );
+    }
+
+    /**
+     * Canonical compact JSON serializer matching Python `json.dumps(..., sort_keys=True, separators=(",", ":"))`.
+     */
+    function canonicalJsonStringify(obj) {
+      if (obj === null) return "null";
+      const typ = typeof obj;
+      if (typ === "boolean") return obj ? "true" : "false";
+      if (typ === "number") return Number.isFinite(obj) ? String(obj) : "null";
+      if (typ === "string") return escapeJsonStringPythonStyle(obj);
+      if (Array.isArray(obj)) {
+        const items = obj.map((elem) => {
+          if (elem === undefined || typeof elem === "function" || typeof elem === "symbol") {
+            return "null";
+          }
+          return canonicalJsonStringify(elem);
+        });
+        return `[${items.join(",")}]`;
+      }
+      if (typ === "object") {
+        const keys = Object.keys(obj).sort();
+        const parts = [];
+        for (const k of keys) {
+          const v = obj[k];
+          if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
+          parts.push(`${escapeJsonStringPythonStyle(k)}:${canonicalJsonStringify(v)}`);
+        }
+        return `{${parts.join(",")}}`;
+      }
+      return "null";
+    }
+
+    function assertNoForbiddenPlaintextKeys(obj, label = "envelope") {
+      if (!isPlainObject(obj)) {
+        throw new Error(`Invalid ${label}: expected JSON object`);
+      }
+      for (const key of FORBIDDEN_PLAINTEXT_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(obj, key)) {
+          throw new Error(`Invalid ${label}: plaintext key '${key}' is forbidden`);
+        }
+      }
+    }
+
+    /**
+     * Validate an `au1password-legacy-export-v1` v1 export bundle and verify its
+     * canonical envelope SHA-256 checksum in constant time.
+     */
+    async function verifyLegacyExportBundle(bundle) {
+      if (!isPlainObject(bundle)) {
+        throw new Error("Invalid legacy export bundle: expected JSON object");
+      }
+      assertNoForbiddenPlaintextKeys(bundle, "legacy export bundle");
+      if (Object.prototype.hasOwnProperty.call(bundle, "totp_secret")) {
+        throw new Error("Invalid legacy export bundle: totp_secret is forbidden");
+      }
+      if (bundle.format !== LEGACY_EXPORT_FORMAT) {
+        throw new Error(`Unsupported legacy export format: ${bundle.format}`);
+      }
+      if (bundle.version !== 1) {
+        throw new Error(`Unsupported legacy export version: ${bundle.version}`);
+      }
+      if (bundle.source !== undefined) {
+        if (!isPlainObject(bundle.source)) {
+          throw new Error("Invalid legacy export bundle: source must be an object");
+        }
+        if (Object.prototype.hasOwnProperty.call(bundle.source, "totp_secret")) {
+          throw new Error("Invalid legacy export bundle: source.totp_secret is forbidden");
+        }
+      }
+      assertNoForbiddenPlaintextKeys(bundle.envelope, "bundle.envelope");
+      parseEnvelopeBoundary(bundle.envelope);
+
+      if (!isPlainObject(bundle.integrity) || typeof bundle.integrity.envelope_sha256 !== "string") {
+        throw new Error("Invalid legacy export bundle: missing integrity.envelope_sha256");
+      }
+      const expectedHex = bundle.integrity.envelope_sha256.trim().toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(expectedHex)) {
+        throw new Error("Invalid legacy export bundle: malformed integrity.envelope_sha256");
+      }
+
+      const canonicalBytes = new TextEncoder().encode(canonicalJsonStringify(bundle.envelope));
+      const digestBuf = await getWebCrypto().subtle.digest("SHA-256", canonicalBytes);
+      const computedBytes = new Uint8Array(digestBuf);
+      const expectedBytes = new Uint8Array(32);
+      for (let i = 0; i < 32; i += 1) {
+        expectedBytes[i] = parseInt(expectedHex.slice(i * 2, i * 2 + 2), 16);
+      }
+      let diff = 0;
+      for (let i = 0; i < 32; i += 1) {
+        diff |= computedBytes[i] ^ expectedBytes[i];
+      }
+      if (diff !== 0) {
+        throw new Error("Legacy export bundle integrity check failed (SHA-256 mismatch)");
+      }
+      return {
+        format: bundle.format,
+        version: bundle.version,
+        source: bundle.source || {},
+        envelope: bundle.envelope,
+        envelopeSha256: expectedHex
+      };
+    }
+
+    function stripPrototypePollution(value) {
+      if (Array.isArray(value)) {
+        return value.map(stripPrototypePollution);
+      }
+      if (isPlainObject(value)) {
+        const out = {};
+        for (const k of Object.keys(value)) {
+          if (!PROTOTYPE_POLLUTION_KEYS.has(k)) {
+            out[k] = stripPrototypePollution(value[k]);
+          }
+        }
+        return out;
+      }
+      return value;
+    }
+
+    function normalizeVaultTimestamp(value, fallbackTs) {
+      if (typeof value === "number" && Number.isFinite(value)) {
+        return Math.trunc(value);
+      }
+      if (typeof value === "string" && value.trim()) {
+        const raw = value.trim();
+        if (/^-?\d+(?:\.\d+)?$/.test(raw)) {
+          const num = Number(raw);
+          if (Number.isFinite(num)) return Math.trunc(num);
+        }
+        const parsedMs = Date.parse(raw);
+        if (Number.isFinite(parsedMs)) {
+          return Math.floor(parsedMs / 1000);
+        }
+        const numFallback = Number(raw);
+        if (Number.isFinite(numFallback)) {
+          return Math.trunc(numFallback);
+        }
+      }
+      return fallbackTs;
+    }
+
+    function normalizeRustVaultItem(cleanItem, fallbackTs) {
+      const payload = cleanItem.payload;
+      const kind = String(payload.kind || "").trim().toLowerCase();
+      const data = isPlainObject(payload.data) ? payload.data : {};
+
+      const out = {};
+      for (const k of Object.keys(cleanItem)) {
+        if (k !== "payload") out[k] = cleanItem[k];
+      }
+      out.id = String(out.id || randomUuid());
+      out.title = typeof out.title === "string" ? out.title : "Untitled";
+      out.created_at = normalizeVaultTimestamp(out.created_at, fallbackTs);
+      out.updated_at = normalizeVaultTimestamp(out.updated_at, out.created_at);
+      out.favorite = Boolean(out.favorite);
+      out.archived = Boolean(out.archived);
+      out.trashed = Boolean(out.trashed);
+      const existingNotes = typeof out.notes === "string" ? out.notes : "";
+
+      if (kind === "login") {
+        out.type = "login";
+        out.username = String(data.username || "");
+        out.password = String(data.password || "");
+        out.url = String(data.url || "");
+        out.totp = String(data.totp_secret || out.totp || "");
+        out.notes = existingNotes;
+        const consumed = new Set(["username", "password", "url", "totp_secret"]);
+        for (const k of Object.keys(data)) {
+          if (!consumed.has(k) && !Object.prototype.hasOwnProperty.call(out, k)) {
+            out[k] = data[k];
+          }
+        }
+      } else if (kind === "note") {
+        out.type = "note";
+        const content = String(data.content || "");
+        if (content && existingNotes && existingNotes !== content) {
+          out.notes = `${content}\n\n${existingNotes}`;
+        } else {
+          out.notes = content || existingNotes;
+        }
+        for (const k of Object.keys(data)) {
+          if (k !== "content" && !Object.prototype.hasOwnProperty.call(out, k)) {
+            out[k] = data[k];
+          }
+        }
+      } else if (kind === "image" || kind === "file") {
+        out.type = "note";
+        out.otter_kind = kind;
+        out.notes = existingNotes;
+        const filename = String(data.filename || out.title || "attachment");
+        const mimeType = String(data.mime_type || "application/octet-stream");
+        const dataB64 = String(data.data_base64 || "");
+        let sizeBytes = data.size_bytes;
+        if (sizeBytes == null && dataB64) {
+          try {
+            sizeBytes = base64ToBytes(dataB64.replace(/\s+/g, "")).length;
+          } catch (_) {
+            sizeBytes = 0;
+          }
+        }
+        const attachment = {
+          name: filename,
+          size: Number(sizeBytes || 0),
+          type: mimeType,
+          data: dataB64 ? `data:${mimeType};base64,${dataB64}` : ""
+        };
+        if (data.checksum_sha256) attachment.checksum_sha256 = data.checksum_sha256;
+        if (data.dimensions) attachment.dimensions = data.dimensions;
+        const existingAttachments = Array.isArray(out.attachments) ? out.attachments : [];
+        out.attachments = [...existingAttachments, attachment];
+        const consumed = new Set(["filename", "mime_type", "size_bytes", "data_base64", "checksum_sha256", "dimensions"]);
+        for (const k of Object.keys(data)) {
+          if (!consumed.has(k) && !Object.prototype.hasOwnProperty.call(out, k)) {
+            out[k] = data[k];
+          }
+        }
+      } else {
+        out.type = kind || "login";
+        out.notes = existingNotes;
+        for (const k of Object.keys(data)) {
+          if (!Object.prototype.hasOwnProperty.call(out, k)) {
+            out[k] = data[k];
+          }
+        }
+      }
+      return out;
+    }
+
+    /**
+     * Losslessly normalize both Python/Web flat vault payloads and Rust otter-cli
+     * `payload: {kind, data}` items while stripping prototype-pollution keys.
+     */
+    function normalizeMigratedVault(vaultObj) {
+      if (!isPlainObject(vaultObj)) {
+        throw new Error("Vault payload must be a JSON object");
+      }
+      const clean = stripPrototypePollution(vaultObj);
+      const nowTs = Math.floor(Date.now() / 1000);
+      const rawItems = clean.items === undefined ? [] : clean.items;
+      if (!Array.isArray(rawItems)) {
+        throw new Error("Vault payload 'items' must be a list");
+      }
+      const createdAt = normalizeVaultTimestamp(clean.created_at, nowTs);
+      const updatedAt = normalizeVaultTimestamp(clean.updated_at, createdAt);
+
+      const normalizedItems = rawItems.map((rawItem) => {
+        if (!isPlainObject(rawItem)) {
+          throw new Error("Each vault item must be a JSON object");
+        }
+        if (isPlainObject(rawItem.payload) && Object.prototype.hasOwnProperty.call(rawItem.payload, "kind")) {
+          return normalizeRustVaultItem(rawItem, updatedAt);
+        }
+        const itemCopy = { ...rawItem };
+        if (!itemCopy.id) itemCopy.id = randomUuid();
+        if (!itemCopy.type) itemCopy.type = "login";
+        if (typeof itemCopy.created_at === "string") {
+          itemCopy.created_at = normalizeVaultTimestamp(itemCopy.created_at, createdAt);
+        }
+        if (typeof itemCopy.updated_at === "string") {
+          itemCopy.updated_at = normalizeVaultTimestamp(itemCopy.updated_at, updatedAt);
+        }
+        return itemCopy;
+      });
+
+      let folders;
+      if (Array.isArray(clean.folders)) {
+        const seen = new Set();
+        folders = [];
+        for (const f of clean.folders) {
+          if (typeof f === "string" && !seen.has(f)) {
+            seen.add(f);
+            folders.push(f);
+          }
+        }
+      } else {
+        folders = [...DEFAULT_VAULT_FOLDERS];
+      }
+
+      const result = {};
+      const topReserved = new Set(["version", "items", "folders", "created_at", "updated_at"]);
+      for (const k of Object.keys(clean)) {
+        if (!topReserved.has(k)) {
+          result[k] = clean[k];
+        }
+      }
+      result.version = Number(clean.version) || 1;
+      result.items = normalizedItems;
+      result.folders = folders;
+      result.created_at = createdAt;
+      result.updated_at = updatedAt;
+      return result;
+    }
+
     root.Au1Crypto = {
       CURRENT_FORMAT_ID,
       LEGACY_FORMAT_ID,
+      LEGACY_EXPORT_FORMAT,
       RECOVERY_WRAP_FORMAT,
       RECOVERY_KEY_PREFIX,
       BACKUP_CODE_PREFIX,
@@ -3897,6 +4323,11 @@
       deriveAuthProofBase64,
       deriveVaultKeyWithRaw,
       importVaultKeyFromB64,
+      parseEnvelopeBoundary,
+      assertNoForbiddenPlaintextKeys,
+      canonicalJsonStringify,
+      verifyLegacyExportBundle,
+      normalizeMigratedVault,
       decryptVaultEnvelope,
       encryptVaultEnvelope,
       createEmptyEncryptedVault,
@@ -4496,26 +4927,43 @@
     setTimeout(() => { el.style.display = "none"; }, 2000);
   }
 
+  function isSensitiveCopyLabel(label) {
+    const low = String(label || "").toLowerCase();
+    return (
+      low.includes("pass") ||
+      low.includes("totp") ||
+      low.includes("secret") ||
+      low.includes("pin") ||
+      low.includes("cvv") ||
+      low.includes("recovery") ||
+      low.includes("backup") ||
+      low.includes("รหัสผ่าน") ||
+      low.includes("รหัสลับ") ||
+      low.includes("กู้คืน") ||
+      low.includes("รหัสสำรอง")
+    );
+  }
+
   let clipboardClearTimer = null;
-  function copyText(val, label) {
+  function copyText(val, label, isSensitive = null) {
     if (!val) return;
     navigator.clipboard.writeText(val).then(() => {
-      const isSensitive = label.toLowerCase().includes("pass") || label.toLowerCase().includes("totp") || label.toLowerCase().includes("secret") || label.toLowerCase().includes("pin");
-      if (isSensitive) {
-        showToast(`Copied ${label}! (Auto-clears in 30s)`);
+      const sensitive = typeof isSensitive === "boolean" ? isSensitive : isSensitiveCopyLabel(label);
+      if (sensitive) {
+        showToast(t("copied_sensitive_toast", { label }));
         if (clipboardClearTimer) clearTimeout(clipboardClearTimer);
         clipboardClearTimer = setTimeout(() => {
           navigator.clipboard.readText().then(current => {
             if (current === val) {
               navigator.clipboard.writeText("");
-              showToast("Clipboard cleared for security");
+              showToast(t("clipboard_cleared_toast"));
             }
           }).catch(() => {
             navigator.clipboard.writeText("");
           });
         }, 30000);
       } else {
-        showToast(`Copied ${label}!`);
+        showToast(t("copied_label_toast", { label }));
       }
     });
   }
@@ -4926,7 +5374,43 @@
       archive: "Archive",
       unarchive: "Unarchive",
       share_link: "Share Link",
-      share_link_title: "Share One-Time Link (Au1Send)"
+      share_link_title: "Share One-Time Link (Au1Send)",
+      copied_sensitive_toast: "Copied {label}! (Auto-clears in 30s)",
+      copied_label_toast: "Copied {label}!",
+      clipboard_cleared_toast: "Clipboard cleared for security",
+      auth_invalid_creds: "Invalid username or password",
+      auth_migrate_legacy_entry: "Have a legacy vault file or admin export? Migrate Legacy Vault",
+      auth_legacy_hint: "Migrating from an older non-Zero-Knowledge account? Ask your administrator for an encrypted legacy export (.au1legacy.json) or use your local .enc file via Migrate Legacy Vault.",
+      legacy_mig_title: "Migrate Legacy Vault",
+      legacy_mig_subtitle: "Decrypt your legacy export or .enc file locally and create a new Zero-Knowledge account.",
+      legacy_mig_zk_banner: "100% Offline Browser Decryption — Your legacy file and password never leave this device.",
+      legacy_mig_file_label: "Legacy Export (.au1legacy.json) or Vault File (.enc)",
+      legacy_mig_pass_label: "Legacy Master Password",
+      legacy_mig_pass_ph: "Enter legacy master password",
+      legacy_mig_decrypt_btn: "Decrypt Locally",
+      legacy_mig_decrypting_btn: "Decrypting Locally…",
+      legacy_mig_file_too_large: "File exceeds the 15 MiB client-side safety limit.",
+      legacy_mig_bundle_tampered: "Invalid or tampered legacy export bundle (SHA-256 verification failed): {err}",
+      legacy_mig_select_file_first: "Please select a valid .au1legacy.json or .enc file first.",
+      legacy_mig_enter_pw: "Please enter your legacy master password.",
+      legacy_mig_decrypt_failed: "Local decryption failed. Check your legacy master password and file format.",
+      legacy_mig_envelope_too_large: "Migrated vault exceeds the 10 MiB encrypted upload limit.",
+      legacy_mig_decrypted_summary: "Decrypted locally: {count} items",
+      legacy_mig_2fa_notice: "Your legacy account had 2FA enabled. For security, 2FA secrets are not exported—please set up 2FA Authenticator and backup codes in Settings after migration completes.",
+      legacy_mig_new_user_label: "New Zero-Knowledge Username",
+      legacy_mig_new_pw_label: "New Master Password (min 12 chars)",
+      legacy_mig_confirm_pw_label: "Confirm New Master Password",
+      legacy_mig_submit_btn: "Create ZK Account & Upload Vault",
+      legacy_mig_submitting_btn: "Encrypting & Uploading…",
+      legacy_mig_retry_upload_btn: "Retry Encrypted Upload",
+      legacy_mig_conflict_409: "This username is already taken or still reserved by a legacy account on this server. Choose a new username (e.g. name_zk) or ask your administrator to archive the old legacy record.",
+      legacy_mig_upload_retry_err: "Account registered, but encrypted vault upload failed ({err}). Your migrated vault is safely preserved in memory—click Retry Encrypted Upload.",
+      legacy_mig_success_toast: "Legacy vault migrated locally ({count} items) to {username}!",
+      legacy_mig_loaded_bundle: "Verified SHA-256 export bundle ({format}) — ready for offline decryption.",
+      legacy_mig_loaded_raw: "Validated encrypted envelope ({format}) — ready for offline decryption.",
+      import_fmt_au1_encrypted: "Au1Password Legacy Export / Encrypted Vault (.au1legacy.json, .enc)",
+      import_enc_preview_title: "Decrypted {count} items locally from {format}",
+      import_enc_preview_detail: "{newCount} new items, {dupCount} potential duplicates found. Saved end-to-end encrypted via Zero-Knowledge vault sync."
     },
     th: {
       app_title: "Au1Password",
@@ -5245,7 +5729,43 @@
       archive: "เก็บเข้าคลัง",
       unarchive: "นำออกจากคลังเก็บ",
       share_link: "แชร์ลิงก์",
-      share_link_title: "แชร์ลิงก์ใช้ครั้งเดียว (Au1Send)"
+      share_link_title: "แชร์ลิงก์ใช้ครั้งเดียว (Au1Send)",
+      copied_sensitive_toast: "คัดลอก{label}แล้ว! (ล้างคลิปบอร์ดอัตโนมัติใน 30 วินาที)",
+      copied_label_toast: "คัดลอก{label}แล้ว!",
+      clipboard_cleared_toast: "ล้างคลิปบอร์ดเพื่อความปลอดภัยแล้ว",
+      auth_invalid_creds: "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง",
+      auth_migrate_legacy_entry: "มีไฟล์คลังรุ่นเก่าหรือไฟล์ส่งออกจากผู้ดูแลระบบ? ย้ายข้อมูลคลังแบบออฟไลน์",
+      auth_legacy_hint: "กำลังย้ายจากบัญชีรุ่นเก่าที่ไม่ใช่ Zero-Knowledge หรือไม่? ขอไฟล์ส่งออกแบบเข้ารหัส (.au1legacy.json) จากผู้ดูแลระบบ หรือใช้ไฟล์ .enc ของคุณผ่านเมนู ย้ายข้อมูลคลังแบบออฟไลน์",
+      legacy_mig_title: "ย้ายข้อมูลคลังรุ่นเก่าแบบออฟไลน์",
+      legacy_mig_subtitle: "ถอดรหัสไฟล์ส่งออกรุ่นเก่าหรือไฟล์ .enc ในเครื่องของคุณแล้วสร้างบัญชี Zero-Knowledge ใหม่",
+      legacy_mig_zk_banner: "ถอดรหัสในเบราว์เซอร์ 100% — ไฟล์คลังและรหัสผ่านของคุณจะไม่ถูกส่งไปยังเซิร์ฟเวอร์",
+      legacy_mig_file_label: "ไฟล์ส่งออกรุ่นเก่า (.au1legacy.json) หรือไฟล์คลัง (.enc)",
+      legacy_mig_pass_label: "รหัสผ่านหลักเดิม",
+      legacy_mig_pass_ph: "กรอกรหัสผ่านหลักเดิม",
+      legacy_mig_decrypt_btn: "ถอดรหัสในเครื่อง",
+      legacy_mig_decrypting_btn: "กำลังถอดรหัสในเครื่อง…",
+      legacy_mig_file_too_large: "ไฟล์มีขนาดเกินขีดจำกัดความปลอดภัย 15 MiB ในเบราว์เซอร์",
+      legacy_mig_bundle_tampered: "ไฟล์ส่งออกรุ่นเก่าไม่ถูกต้องหรือถูกดัดแปลง (การตรวจสอบ SHA-256 ไม่ผ่าน): {err}",
+      legacy_mig_select_file_first: "กรุณาเลือกไฟล์ .au1legacy.json หรือ .enc ที่ถูกต้องก่อน",
+      legacy_mig_enter_pw: "กรุณากรอกรหัสผ่านหลักเดิมของคุณ",
+      legacy_mig_decrypt_failed: "ถอดรหัสในเครื่องไม่สำเร็จ กรุณาตรวจสอบรหัสผ่านหลักเดิมและรูปแบบไฟล์",
+      legacy_mig_envelope_too_large: "ข้อมูลคลังที่เข้ารหัสใหม่มีขนาดเกินขีดจำกัดการอัปโหลด 10 MiB",
+      legacy_mig_decrypted_summary: "ถอดรหัสในเครื่องสำเร็จ: {count} รายการ",
+      legacy_mig_2fa_notice: "บัญชีเดิมของคุณเปิดใช้ 2FA อยู่ เพื่อความปลอดภัย ระบบจะไม่ส่งออกคีย์ 2FA เดิม กรุณาตั้งค่า 2FA Authenticator และรหัสสำรองใหม่ในหน้าตั้งค่าหลังย้ายข้อมูลเสร็จ",
+      legacy_mig_new_user_label: "ชื่อผู้ใช้บัญชี Zero-Knowledge ใหม่",
+      legacy_mig_new_pw_label: "รหัสผ่านหลักใหม่ (อย่างน้อย 12 ตัวอักษร)",
+      legacy_mig_confirm_pw_label: "ยืนยันรหัสผ่านหลักใหม่",
+      legacy_mig_submit_btn: "สร้างบัญชี Zero-Knowledge และอัปโหลดคลัง",
+      legacy_mig_submitting_btn: "กำลังเข้ารหัสและอัปโหลด…",
+      legacy_mig_retry_upload_btn: "ลองอัปโหลดคลังที่เข้ารหัสอีกครั้ง",
+      legacy_mig_conflict_409: "ชื่อผู้ใช้นี้ถูกใช้แล้ว หรือยังถูกสงวนไว้โดยบัญชีรุ่นเก่าบนเซิร์ฟเวอร์นี้ กรุณาเลือกชื่อผู้ใช้ใหม่ (เช่น name_zk) หรือให้ผู้ดูแลระบบเก็บบัญชีเก่าเข้าคลังเก็บก่อน",
+      legacy_mig_upload_retry_err: "สร้างบัญชีสำเร็จแล้ว แต่การอัปโหลดคลังที่เข้ารหัสล้มเหลว ({err}) ข้อมูลคลังที่ถอดรหัสแล้วยังปลอดภัยอยู่ในหน่วยความจำ กรุณากดปุ่มลองอัปโหลดอีกครั้ง",
+      legacy_mig_success_toast: "ย้ายข้อมูลคลังรุ่นเก่าแบบออฟไลน์ ({count} รายการ) ไปยัง {username} สำเร็จแล้ว!",
+      legacy_mig_loaded_bundle: "ตรวจสอบ SHA-256 ไฟล์ส่งออกสำเร็จ ({format}) — พร้อมถอดรหัสในเครื่อง",
+      legacy_mig_loaded_raw: "ตรวจสอบโครงสร้างไฟล์เข้ารหัสแล้ว ({format}) — พร้อมถอดรหัสในเครื่อง",
+      import_fmt_au1_encrypted: "ไฟล์ส่งออก Au1Password รุ่นเก่า / คลังเข้ารหัส (.au1legacy.json, .enc)",
+      import_enc_preview_title: "ถอดรหัสในเครื่องสำเร็จ {count} รายการจาก {format}",
+      import_enc_preview_detail: "พบรายการใหม่ {newCount} รายการ และรายการที่อาจซ้ำ {dupCount} รายการ พร้อมบันทึกแบบเข้ารหัส Zero-Knowledge"
     }
   };
 
@@ -5325,6 +5845,15 @@
     setPh("recNewKeyVerifyInput", "rec_new_key_verify_ph");
     setTxt("btnCompleteRecovery", "rec_complete_btn");
     setTxt("btnCancelRecovery", "twofa_back_signin");
+    if (legacyMigFlowSession?.normalizedVault) {
+      const sumEl = document.getElementById("legacyMigDecryptedSummary");
+      if (sumEl) {
+        const cnt = Array.isArray(legacyMigFlowSession.normalizedVault.items)
+          ? legacyMigFlowSession.normalizedVault.items.length
+          : 0;
+        sumEl.textContent = t("legacy_mig_decrypted_summary", { count: cnt });
+      }
+    }
 
     if (typeof updateAuthTabLabels === "function") updateAuthTabLabels();
     if (typeof renderRecoveryAndBackupBadges === "function" && accountRecoveryState) renderRecoveryAndBackupBadges();
@@ -5437,10 +5966,13 @@
         unlockModal.classList.add("active");
       }
       setTimeout(() => {
-        const inp = document.getElementById("masterPasswordInput");
-        if (inp) {
-          inp.value = "";
-          inp.focus();
+        const stdContainer = document.getElementById("authStandardContainer");
+        if (!stdContainer || stdContainer.style.display !== "none") {
+          const inp = document.getElementById("masterPasswordInput");
+          if (inp) {
+            inp.value = "";
+            inp.focus();
+          }
         }
         if (typeof checkPendingImportFromSend === "function") checkPendingImportFromSend();
       }, 50);
@@ -5629,7 +6161,7 @@
 
   function copyGenResult() {
     const text = document.getElementById("genModalResult").textContent;
-    copyText(text, "Generated Password");
+    copyText(text, t("password"), true);
   }
 
   function openPasswordGeneratorModal() {
@@ -6375,11 +6907,12 @@
 
   let detailCopyEntries = [];
 
-  function registerDetailCopy(value, label) {
+  function registerDetailCopy(value, label, isSensitive = false) {
     const idx = detailCopyEntries.length;
     detailCopyEntries.push({
       value: value == null ? "" : String(value),
-      label: label == null ? "Value" : String(label)
+      label: label == null ? "Value" : String(label),
+      isSensitive: Boolean(isSensitive)
     });
     return idx;
   }
@@ -6451,8 +6984,8 @@
     if (item.totp) {
       const td = await computeTotp(item.totp);
       const secs = td ? td.secondsLeft : 0;
-      const otpCopyIdx = registerDetailCopy(td ? td.otp : "", t("totp_code"));
-      const totpSecretCopyIdx = registerDetailCopy(item.totp || "", t("totp_secret_label"));
+      const otpCopyIdx = registerDetailCopy(td ? td.otp : "", t("totp_code"), true);
+      const totpSecretCopyIdx = registerDetailCopy(item.totp || "", t("totp_secret_label"), true);
       totpHtml = `
         <div class="totp-display-card">
           <div>
@@ -6508,9 +7041,9 @@
         </div>
       `;
     } else if (item.type === "card") {
-      const chCopyIdx = registerDetailCopy(item.cardholder || "", t("cardholder"));
-      const cnCopyIdx = registerDetailCopy(item.cardNumber || "", t("card_number"));
-      const cvvCopyIdx = registerDetailCopy(item.cardCvv || "", t("card_cvv_short"));
+      const chCopyIdx = registerDetailCopy(item.cardholder || "", t("cardholder"), false);
+      const cnCopyIdx = registerDetailCopy(item.cardNumber || "", t("card_number"), true);
+      const cvvCopyIdx = registerDetailCopy(item.cardCvv || "", t("card_cvv_short"), true);
       contentHtml = `
         <div class="fields-section">
           <div class="field-row">
@@ -6626,8 +7159,8 @@
         `;
       }
 
-      const usernameCopyIdx = registerDetailCopy(item.username || item.user || "", t("username"));
-      const passwordCopyIdx = registerDetailCopy(item.password || "", t("password"));
+      const usernameCopyIdx = registerDetailCopy(item.username || item.user || "", t("username"), false);
+      const passwordCopyIdx = registerDetailCopy(item.password || "", t("password"), true);
       contentHtml = `
         <div class="fields-section">
           <div class="field-row">
@@ -6687,7 +7220,7 @@
             const fieldId = `detail_cf_val_${idx}`;
             const cfLabel = cf.label || "Field";
             const rawVal = escapeHtml(cf.value || "");
-            const cfCopyIdx = registerDetailCopy(cf.value || "", cfLabel);
+            const cfCopyIdx = registerDetailCopy(cf.value || "", cfLabel, isHidden || isSensitiveCopyLabel(cfLabel));
             return `
               <div class="field-row">
                 <span class="field-label">${escapeHtml(cfLabel)}</span>
@@ -7838,6 +8371,13 @@
   let settingsRecoveryPending = null;
   let stagedBackupSession = null;
   let authInFlight = false;
+  let legacyMigFlowSession = null;
+  let legacyMigPendingUpload = null;
+  let legacyMigRecoveryKey = null;
+  let legacyMigInFlight = false;
+  let pendingImportEncrypted = null;
+  const MAX_LEGACY_IMPORT_FILE_BYTES = 15 * 1024 * 1024;
+  const MAX_VAULT_UPLOAD_BYTES = 10 * 1024 * 1024;
 
   function getAuthHeaders(extra = {}) {
     const h = { "Content-Type": "application/json", ...extra };
@@ -7893,8 +8433,11 @@
     pending2faAccountId = null;
     useBackupCodeFor2fa = false;
     wipeTransientRecoverySecrets();
+    if (typeof resetLegacyMigrationFlowState === "function") resetLegacyMigrationFlowState();
     const banner = document.getElementById("recoveryMissingBanner");
     if (banner) banner.style.display = "none";
+    const tfaMigBanner = document.getElementById("postMigration2faBanner");
+    if (tfaMigBanner) tfaMigBanner.style.display = "none";
     vaultCreatedAt = Math.floor(Date.now() / 1000);
     vaultExtraProps = {};
     vaultItems = [];
@@ -8710,6 +9253,9 @@
             setVaultLockedState(false);
             renderUserBadge();
             refreshVaultAccountSecurityBanner();
+            if (urlParams.get("action") === "migrate-legacy") {
+              setTimeout(() => openImportModal("au1password-encrypted"), 150);
+            }
             return;
           }
         } catch (_) {
@@ -8719,11 +9265,17 @@
       clearClientVaultSession();
       setVaultLockedState(true);
       renderUserBadge();
+      if (urlParams.get("action") === "migrate-legacy") {
+        openLegacyMigrationView();
+      }
     } catch (e) {
       setBootBannerState("error", t("auth_connection_failed"));
       clearClientVaultSession();
       setVaultLockedState(true);
       renderUserBadge();
+      if (urlParams.get("action") === "migrate-legacy") {
+        openLegacyMigrationView();
+      }
     } finally {
       clearTimeout(slowTimer);
       if (timeoutId) clearTimeout(timeoutId);
@@ -8752,12 +9304,16 @@
     const passInput = document.getElementById("masterPasswordInput");
     const confirmInput = document.getElementById("confirmPasswordInput");
     const errEl = document.getElementById("unlockError");
+    const legacyHintRow = document.getElementById("authLegacyHintRow");
     if (usernameInput) usernameInput.classList.remove("input-error");
     if (passInput) passInput.classList.remove("input-error");
     if (confirmInput) confirmInput.classList.remove("input-error");
     if (errEl) {
       errEl.style.display = "none";
       errEl.innerHTML = "";
+    }
+    if (legacyHintRow) {
+      legacyHintRow.style.display = "none";
     }
   }
 
@@ -8796,6 +9352,7 @@
     const policyBox = document.getElementById("authSignupPolicyBox");
     const regRecSec = document.getElementById("regRecoverySection");
     const forgotRow = document.getElementById("authForgotRecoveryRow");
+    const legacyEntryRow = document.getElementById("authLegacyMigrateEntryRow");
     const btnSubmit = document.getElementById("btnSubmitUnlock");
     const switchPrompt = document.getElementById("authSwitchPrompt");
 
@@ -8808,6 +9365,7 @@
       if (policyBox) policyBox.style.display = "block";
       if (regRecSec) regRecSec.style.display = "block";
       if (forgotRow) forgotRow.style.display = "none";
+      if (legacyEntryRow) legacyEntryRow.style.display = "none";
       if (btnSubmit) btnSubmit.textContent = t("auth_register_btn");
       if (switchPrompt) switchPrompt.innerHTML = currentLang === "th"
         ? `มีบัญชีอยู่แล้ว? <span style="color:var(--accent); font-weight:600;">เข้าสู่ระบบ</span>`
@@ -8821,6 +9379,7 @@
       if (policyBox) policyBox.style.display = "none";
       if (regRecSec) regRecSec.style.display = "none";
       if (forgotRow) forgotRow.style.display = "block";
+      if (legacyEntryRow) legacyEntryRow.style.display = "block";
       if (btnSubmit) btnSubmit.textContent = t("auth_signin_btn");
       if (switchPrompt) switchPrompt.innerHTML = currentLang === "th"
         ? `ยังไม่มีบัญชี? <span style="color:var(--accent); font-weight:600;">สมัครสมาชิกใหม่</span>`
@@ -8881,7 +9440,7 @@
 
   function copyRegRecoveryKey() {
     if (pendingRegRecoveryKey?.recoveryKeyString) {
-      copyText(pendingRegRecoveryKey.recoveryKeyString, "Recovery Key");
+      copyText(pendingRegRecoveryKey.recoveryKeyString, t("recovery_key_title"), true);
     }
   }
 
@@ -9101,7 +9660,12 @@
           });
           const data = await res.json().catch(() => ({}));
           if (!res.ok) {
-            throw new Error(data.error || (currentLang === "th" ? "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง" : "Invalid username or password"));
+            if (res.status === 401) {
+              const hintRow = document.getElementById("authLegacyHintRow");
+              if (hintRow) hintRow.style.display = "block";
+              throw new Error(t("auth_invalid_creds"));
+            }
+            throw new Error(data.error || t("auth_invalid_creds"));
           }
           await completePasswordUnlock(data, password, username);
         } else {
@@ -9155,12 +9719,14 @@
     const stdContainer = document.getElementById("authStandardContainer");
     const prmptContainer = document.getElementById("auth2faPromptContainer");
     const recContainer = document.getElementById("authRecoveryContainer");
+    const migContainer = document.getElementById("authLegacyMigrateContainer");
     const codeInput = document.getElementById("auth2faCodeInput");
     const backupInput = document.getElementById("auth2faBackupInput");
     const errEl = document.getElementById("auth2faError");
     useBackupCodeFor2fa = false;
     if (stdContainer) stdContainer.style.display = "none";
     if (recContainer) recContainer.style.display = "none";
+    if (migContainer) migContainer.style.display = "none";
     if (prmptContainer) prmptContainer.style.display = "flex";
     if (errEl) {
       errEl.style.display = "none";
@@ -9442,8 +10008,10 @@
     const std = document.getElementById("authStandardContainer");
     const tfa = document.getElementById("auth2faPromptContainer");
     const rec = document.getElementById("authRecoveryContainer");
+    const mig = document.getElementById("authLegacyMigrateContainer");
     if (std) std.style.display = "none";
     if (tfa) tfa.style.display = "none";
+    if (mig) mig.style.display = "none";
     if (rec) rec.style.display = "flex";
     const stdUser = (document.getElementById("authUsernameInput")?.value || "").trim();
     const recUser = document.getElementById("recUsernameInput");
@@ -9459,9 +10027,568 @@
     if (std) std.style.display = "flex";
   }
 
+  function dismissPostMigration2faBanner() {
+    const banner = document.getElementById("postMigration2faBanner");
+    if (banner) banner.style.display = "none";
+  }
+
+  function showLegacyMigBannerError(elId, msg) {
+    showRecoveryBannerError(elId, msg);
+  }
+
+  function resetLegacyMigrationFlowState() {
+    if (legacyMigRecoveryKey) {
+      zeroBytesArray(legacyMigRecoveryKey.scalarBytes);
+      legacyMigRecoveryKey = null;
+    }
+    if (legacyMigPendingUpload) {
+      legacyMigPendingUpload.vaultKey = null;
+      legacyMigPendingUpload.rawKeyB64 = null;
+      legacyMigPendingUpload.envelope = null;
+      legacyMigPendingUpload.normalizedVault = null;
+      legacyMigPendingUpload = null;
+    }
+    legacyMigFlowSession = null;
+    legacyMigInFlight = false;
+
+    const fileIn = document.getElementById("legacyMigFileInput");
+    if (fileIn) fileIn.value = "";
+    const statusEl = document.getElementById("legacyMigFileStatus");
+    if (statusEl) { statusEl.style.display = "none"; statusEl.textContent = ""; }
+
+    [
+      "legacyMigPasswordInput", "legacyMigNewUsername", "legacyMigNewPassword",
+      "legacyMigConfirmPassword", "legacyMigRecoveryKeyDisplay", "legacyMigRecoveryVerifyInput"
+    ].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) { el.value = ""; el.classList.remove("input-error"); }
+    });
+    const savedChk = document.getElementById("legacyMigRecoverySavedChk");
+    if (savedChk) savedChk.checked = false;
+    const withRecChk = document.getElementById("legacyMigWithRecoveryCheck");
+    if (withRecChk) withRecChk.checked = true;
+    const recSetupBox = document.getElementById("legacyMigRecoverySetupBox");
+    if (recSetupBox) recSetupBox.style.display = "none";
+    resetModalSecretMask("legacyMigPasswordInput", "btnToggleLegacyMigPassReveal");
+    resetModalSecretMask("legacyMigRecoveryKeyDisplay", "btnToggleLegacyMigRecReveal");
+    showLegacyMigBannerError("legacyMigStep1Error", "");
+    showLegacyMigBannerError("legacyMigStep2Error", "");
+
+    const sumEl = document.getElementById("legacyMigDecryptedSummary");
+    if (sumEl) sumEl.textContent = "";
+    const notice2fa = document.getElementById("legacyMig2faNotice");
+    if (notice2fa) notice2fa.style.display = "none";
+
+    const p1 = document.getElementById("legacyMigStep1Panel");
+    const p2 = document.getElementById("legacyMigStep2Panel");
+    const regFields = document.getElementById("legacyMigRegisterFields");
+    const btnDecrypt = document.getElementById("btnLegacyMigDecrypt");
+    const btnSubmit = document.getElementById("btnLegacyMigSubmit");
+    const btnRetry = document.getElementById("btnLegacyMigRetryUpload");
+    if (p1) p1.style.display = "block";
+    if (p2) p2.style.display = "none";
+    if (regFields) regFields.style.display = "block";
+    if (btnDecrypt) { btnDecrypt.disabled = true; btnDecrypt.textContent = t("legacy_mig_decrypt_btn"); }
+    if (btnSubmit) { btnSubmit.style.display = "flex"; btnSubmit.disabled = false; btnSubmit.textContent = t("legacy_mig_submit_btn"); }
+    if (btnRetry) { btnRetry.style.display = "none"; btnRetry.disabled = false; }
+  }
+
+  function openLegacyMigrationView() {
+    resetLegacyMigrationFlowState();
+    clearAuthValidation();
+    const std = document.getElementById("authStandardContainer");
+    const tfa = document.getElementById("auth2faPromptContainer");
+    const rec = document.getElementById("authRecoveryContainer");
+    const mig = document.getElementById("authLegacyMigrateContainer");
+    if (std) std.style.display = "none";
+    if (tfa) tfa.style.display = "none";
+    if (rec) rec.style.display = "none";
+    if (mig) mig.style.display = "flex";
+    applyI18n();
+  }
+
+  function cancelLegacyMigrationView() {
+    resetLegacyMigrationFlowState();
+    const mig = document.getElementById("authLegacyMigrateContainer");
+    const std = document.getElementById("authStandardContainer");
+    if (mig) mig.style.display = "none";
+    if (std) std.style.display = "flex";
+    applyI18n();
+  }
+
+  async function onLegacyMigRecoveryToggle() {
+    const chk = document.getElementById("legacyMigWithRecoveryCheck");
+    const setupBox = document.getElementById("legacyMigRecoverySetupBox");
+    const disp = document.getElementById("legacyMigRecoveryKeyDisplay");
+    const savedChk = document.getElementById("legacyMigRecoverySavedChk");
+    const verifyIn = document.getElementById("legacyMigRecoveryVerifyInput");
+    if (!chk || !setupBox) return;
+
+    if (!chk.checked) {
+      if (legacyMigRecoveryKey) {
+        zeroBytesArray(legacyMigRecoveryKey.scalarBytes);
+        legacyMigRecoveryKey = null;
+      }
+      setupBox.style.display = "none";
+      if (disp) { disp.value = ""; disp.type = "password"; }
+      if (savedChk) savedChk.checked = false;
+      if (verifyIn) { verifyIn.value = ""; verifyIn.type = "password"; }
+      resetModalSecretMask("legacyMigRecoveryKeyDisplay", "btnToggleLegacyMigRecReveal");
+      return;
+    }
+
+    try {
+      if (legacyMigRecoveryKey) zeroBytesArray(legacyMigRecoveryKey.scalarBytes);
+      legacyMigRecoveryKey = await Au1Crypto.generateRecoveryKeyPair();
+      setupBox.style.display = "block";
+      if (disp) {
+        disp.value = legacyMigRecoveryKey.recoveryKeyString;
+        disp.type = "password";
+      }
+      resetModalSecretMask("legacyMigRecoveryKeyDisplay", "btnToggleLegacyMigRecReveal");
+      if (savedChk) savedChk.checked = false;
+      if (verifyIn) verifyIn.value = "";
+    } catch (err) {
+      chk.checked = false;
+      showLegacyMigBannerError("legacyMigStep2Error", err.message || "Failed to generate recovery key");
+    }
+  }
+
+  function copyLegacyMigRecoveryKey() {
+    if (legacyMigRecoveryKey?.recoveryKeyString) {
+      copyText(legacyMigRecoveryKey.recoveryKeyString, t("recovery_key_title"), true);
+    }
+  }
+
+  function downloadLegacyMigRecoveryKey() {
+    if (!legacyMigRecoveryKey?.recoveryKeyString) return;
+    const uname = (document.getElementById("legacyMigNewUsername")?.value || "migrated_account").trim() || "migrated_account";
+    downloadTextFile(`au1password-recovery-key-${uname}.txt`, `Au1Password Recovery Key\nAccount: ${uname}\nKey: ${legacyMigRecoveryKey.recoveryKeyString}\n`);
+  }
+
+  /**
+   * Parse and verify an uploaded `.au1legacy.json` bundle or raw encrypted VaultEnvelope
+   * strictly in browser memory (zero network calls) before allowing password decryption.
+   */
+  async function parseAndVerifyEncryptedVaultFile(file) {
+    if (!file) throw new Error(t("legacy_mig_select_file_first"));
+    if (file.size > MAX_LEGACY_IMPORT_FILE_BYTES) {
+      throw new Error(t("legacy_mig_file_too_large"));
+    }
+    const rawText = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error("Failed to read file"));
+      reader.readAsText(file);
+    });
+    let parsed;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (_) {
+      throw new Error("Selected file is not valid JSON");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Selected file must contain a JSON object");
+    }
+    if (parsed.format === Au1Crypto.LEGACY_EXPORT_FORMAT || parsed.integrity !== undefined) {
+      try {
+        const verified = await Au1Crypto.verifyLegacyExportBundle(parsed);
+        return {
+          isBundle: true,
+          source: verified.source || {},
+          envelope: verified.envelope,
+          formatLabel: `${verified.format} (${verified.envelope.format})`
+        };
+      } catch (err) {
+        throw new Error(t("legacy_mig_bundle_tampered", { err: err.message || "invalid checksum" }));
+      }
+    }
+    Au1Crypto.assertNoForbiddenPlaintextKeys(parsed, "vault envelope");
+    Au1Crypto.parseEnvelopeBoundary(parsed);
+    return {
+      isBundle: false,
+      source: {},
+      envelope: parsed,
+      formatLabel: parsed.format || "vault-envelope"
+    };
+  }
+
+  async function handleLegacyMigFileSelect(input) {
+    showLegacyMigBannerError("legacyMigStep1Error", "");
+    const statusEl = document.getElementById("legacyMigFileStatus");
+    const btnDecrypt = document.getElementById("btnLegacyMigDecrypt");
+    if (statusEl) { statusEl.style.display = "none"; statusEl.textContent = ""; }
+    if (btnDecrypt) btnDecrypt.disabled = true;
+    legacyMigFlowSession = null;
+
+    const file = input?.files?.[0];
+    if (!file) return;
+    try {
+      const parsed = await parseAndVerifyEncryptedVaultFile(file);
+      legacyMigFlowSession = {
+        fileName: file.name,
+        isBundle: parsed.isBundle,
+        source: parsed.source,
+        envelope: parsed.envelope,
+        normalizedVault: null,
+        hadTotpEnabled: Boolean(parsed.source?.had_totp_enabled === true)
+      };
+      if (statusEl) {
+        statusEl.textContent = parsed.isBundle
+          ? t("legacy_mig_loaded_bundle", { format: parsed.formatLabel })
+          : t("legacy_mig_loaded_raw", { format: parsed.formatLabel });
+        statusEl.style.display = "block";
+      }
+      if (btnDecrypt) btnDecrypt.disabled = false;
+    } catch (err) {
+      legacyMigFlowSession = null;
+      if (btnDecrypt) btnDecrypt.disabled = true;
+      showLegacyMigBannerError("legacyMigStep1Error", err.message || "Invalid legacy vault file");
+    }
+  }
+
+  async function handleLegacyMigDecrypt() {
+    if (legacyMigInFlight) return;
+    showLegacyMigBannerError("legacyMigStep1Error", "");
+    if (!legacyMigFlowSession || !legacyMigFlowSession.envelope) {
+      showLegacyMigBannerError("legacyMigStep1Error", t("legacy_mig_select_file_first"));
+      return;
+    }
+    const passIn = document.getElementById("legacyMigPasswordInput");
+    const legacyPw = passIn ? passIn.value : "";
+    if (!legacyPw) {
+      showLegacyMigBannerError("legacyMigStep1Error", t("legacy_mig_enter_pw"));
+      if (passIn) passIn.focus();
+      return;
+    }
+
+    const btn = document.getElementById("btnLegacyMigDecrypt");
+    legacyMigInFlight = true;
+    if (btn) { btn.disabled = true; btn.textContent = t("legacy_mig_decrypting_btn"); }
+    let decrypted = null;
+    try {
+      decrypted = await Au1Crypto.decryptVaultEnvelope(legacyMigFlowSession.envelope, legacyPw);
+      if (passIn) passIn.value = "";
+      resetModalSecretMask("legacyMigPasswordInput", "btnToggleLegacyMigPassReveal");
+
+      const normalizedVault = Au1Crypto.normalizeMigratedVault(decrypted.vault);
+      const estimatedJsonBytes = new TextEncoder().encode(JSON.stringify(normalizedVault)).length;
+      if (estimatedJsonBytes >= MAX_VAULT_UPLOAD_BYTES - 4096) {
+        throw new Error(t("legacy_mig_envelope_too_large"));
+      }
+      decrypted.rawKeyB64 = null;
+      decrypted.key = null;
+      decrypted = null;
+
+      legacyMigFlowSession.normalizedVault = normalizedVault;
+      legacyMigFlowSession.envelope = null; // No longer needed in RAM
+
+      const count = Array.isArray(normalizedVault.items) ? normalizedVault.items.length : 0;
+      const sumEl = document.getElementById("legacyMigDecryptedSummary");
+      if (sumEl) sumEl.textContent = t("legacy_mig_decrypted_summary", { count });
+
+      const notice2fa = document.getElementById("legacyMig2faNotice");
+      if (notice2fa) {
+        notice2fa.textContent = t("legacy_mig_2fa_notice");
+        notice2fa.style.display = legacyMigFlowSession.hadTotpEnabled ? "block" : "none";
+      }
+
+      const newUserEl = document.getElementById("legacyMigNewUsername");
+      if (newUserEl) {
+        newUserEl.value = typeof legacyMigFlowSession.source?.legacy_username === "string"
+          ? legacyMigFlowSession.source.legacy_username
+          : "";
+      }
+
+      document.getElementById("legacyMigStep1Panel").style.display = "none";
+      document.getElementById("legacyMigStep2Panel").style.display = "block";
+      const withRecChk = document.getElementById("legacyMigWithRecoveryCheck");
+      if (withRecChk) {
+        withRecChk.checked = true;
+        await onLegacyMigRecoveryToggle();
+      }
+      applyI18n();
+    } catch (err) {
+      if (passIn) passIn.value = "";
+      resetModalSecretMask("legacyMigPasswordInput", "btnToggleLegacyMigPassReveal");
+      const msg = (err && err.name === "OperationError") ? t("legacy_mig_decrypt_failed") : (err?.message || t("legacy_mig_decrypt_failed"));
+      showLegacyMigBannerError("legacyMigStep1Error", msg);
+      if (btn) btn.disabled = false;
+    } finally {
+      if (decrypted) {
+        decrypted.rawKeyB64 = null;
+        decrypted.key = null;
+      }
+      legacyMigInFlight = false;
+      if (btn) btn.textContent = t("legacy_mig_decrypt_btn");
+    }
+  }
+
+  async function uploadPendingMigratedVault() {
+    if (!legacyMigPendingUpload) return false;
+    showLegacyMigBannerError("legacyMigStep2Error", "");
+    const btnRetry = document.getElementById("btnLegacyMigRetryUpload");
+    const btnSubmit = document.getElementById("btnLegacyMigSubmit");
+    const regFields = document.getElementById("legacyMigRegisterFields");
+
+    if (btnRetry) { btnRetry.disabled = true; btnRetry.textContent = t("legacy_mig_submitting_btn"); }
+    try {
+      const headers = {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + legacyMigPendingUpload.token,
+        "X-Vault-Token": legacyMigPendingUpload.token
+      };
+      const putPayload = {
+        envelope: legacyMigPendingUpload.envelope,
+        expected_etag: legacyMigPendingUpload.etag
+      };
+      const payloadBytes = new TextEncoder().encode(JSON.stringify(putPayload)).length;
+      if (payloadBytes >= MAX_VAULT_UPLOAD_BYTES) {
+        throw new Error(t("legacy_mig_envelope_too_large"));
+      }
+      const putRes = await fetch("/api/vault/blob", {
+        method: "PUT",
+        headers,
+        body: JSON.stringify(putPayload)
+      });
+      const putData = await putRes.json().catch(() => ({}));
+      if (!putRes.ok || putData.error) {
+        throw new Error(putData.error || `HTTP ${putRes.status}`);
+      }
+
+      const finalToken = legacyMigPendingUpload.token;
+      const finalAccountId = legacyMigPendingUpload.accountId;
+      const finalUsername = legacyMigPendingUpload.username;
+      const finalVault = legacyMigPendingUpload.normalizedVault;
+      const finalKey = legacyMigPendingUpload.vaultKey;
+      const finalRawKeyB64 = legacyMigPendingUpload.rawKeyB64;
+      const finalEnvelope = legacyMigPendingUpload.envelope;
+      const finalEtag = putData.etag || legacyMigPendingUpload.etag || null;
+      const hadTotp = Boolean(legacyMigPendingUpload.hadTotpEnabled);
+      const itemCount = Array.isArray(finalVault?.items) ? finalVault.items.length : 0;
+
+      commitUnlockedClientVault({
+        token: finalToken,
+        accountId: finalAccountId,
+        username: finalUsername,
+        vault: finalVault,
+        key: finalKey,
+        rawKeyB64: finalRawKeyB64,
+        envelope: finalEnvelope,
+        etag: finalEtag
+      });
+      resetLegacyMigrationFlowState();
+
+      const migContainer = document.getElementById("authLegacyMigrateContainer");
+      const stdContainer = document.getElementById("authStandardContainer");
+      if (migContainer) migContainer.style.display = "none";
+      if (stdContainer) stdContainer.style.display = "flex";
+
+      setVaultLockedState(false);
+      renderUserBadge();
+      updateBadges();
+      renderFoldersList();
+      renderVaultItems();
+      if (vaultItems.length > 0) {
+        const first = vaultItems.find(i => !i.trashed && !i.archived) || vaultItems[0];
+        selectItem(first.id);
+      }
+      refreshVaultAccountSecurityBanner();
+      const post2faBanner = document.getElementById("postMigration2faBanner");
+      if (post2faBanner) {
+        post2faBanner.style.display = hadTotp ? "flex" : "none";
+      }
+      showToast(t("legacy_mig_success_toast", { count: itemCount, username: finalUsername }));
+      return true;
+    } catch (err) {
+      if (regFields) regFields.style.display = "none";
+      if (btnSubmit) btnSubmit.style.display = "none";
+      if (btnRetry) {
+        btnRetry.style.display = "flex";
+        btnRetry.disabled = false;
+        btnRetry.textContent = t("legacy_mig_retry_upload_btn");
+      }
+      showLegacyMigBannerError(
+        "legacyMigStep2Error",
+        t("legacy_mig_upload_retry_err", { err: err.message || "Network error" })
+      );
+      return false;
+    }
+  }
+
+  async function handleLegacyMigRetryUpload() {
+    if (legacyMigInFlight || !legacyMigPendingUpload) return;
+    legacyMigInFlight = true;
+    try {
+      await uploadPendingMigratedVault();
+    } finally {
+      legacyMigInFlight = false;
+    }
+  }
+
+  async function handleLegacyMigSubmit() {
+    if (legacyMigInFlight) return;
+    if (legacyMigPendingUpload) {
+      await handleLegacyMigRetryUpload();
+      return;
+    }
+    showLegacyMigBannerError("legacyMigStep2Error", "");
+    if (!legacyMigFlowSession?.normalizedVault) {
+      showLegacyMigBannerError("legacyMigStep2Error", t("legacy_mig_select_file_first"));
+      return;
+    }
+
+    const usernameEl = document.getElementById("legacyMigNewUsername");
+    const newPassEl = document.getElementById("legacyMigNewPassword");
+    const confirmPassEl = document.getElementById("legacyMigConfirmPassword");
+    const username = (usernameEl ? usernameEl.value : "").trim();
+    const newPass = newPassEl ? newPassEl.value : "";
+    const confirmPass = confirmPassEl ? confirmPassEl.value : "";
+
+    if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(username)) {
+      const msg = currentLang === "th"
+        ? "ชื่อผู้ใช้ต้องมี 3-32 ตัวอักษร (ตัวอักษร, ตัวเลข, _, -, .)"
+        : "Username must be 3-32 characters (letters, numbers, _, -, .)";
+      showLegacyMigBannerError("legacyMigStep2Error", msg);
+      if (usernameEl) { usernameEl.classList.add("input-error"); usernameEl.focus(); }
+      return;
+    }
+    if (newPass.length < 12) {
+      showLegacyMigBannerError("legacyMigStep2Error", t("signup_pw_min12"));
+      if (newPassEl) { newPassEl.classList.add("input-error"); newPassEl.focus(); }
+      return;
+    }
+    if (newPass !== confirmPass) {
+      showLegacyMigBannerError("legacyMigStep2Error", currentLang === "th" ? "รหัสผ่านทั้งสองช่องไม่ตรงกัน" : "Passwords do not match");
+      if (confirmPassEl) { confirmPassEl.classList.add("input-error"); confirmPassEl.focus(); }
+      return;
+    }
+
+    const wantsRecovery = Boolean(document.getElementById("legacyMigWithRecoveryCheck")?.checked);
+    if (wantsRecovery) {
+      const savedOk = Boolean(document.getElementById("legacyMigRecoverySavedChk")?.checked);
+      const typedVerify = (document.getElementById("legacyMigRecoveryVerifyInput")?.value || "").replace(/\s+/g, "");
+      if (!legacyMigRecoveryKey || !savedOk || typedVerify !== legacyMigRecoveryKey.recoveryKeyString) {
+        showLegacyMigBannerError("legacyMigStep2Error", t("signup_recovery_confirm_err"));
+        document.getElementById("legacyMigRecoveryVerifyInput")?.focus();
+        return;
+      }
+    }
+
+    const btnSubmit = document.getElementById("btnLegacyMigSubmit");
+    legacyMigInFlight = true;
+    if (btnSubmit) { btnSubmit.disabled = true; btnSubmit.textContent = t("legacy_mig_submitting_btn"); }
+
+    try {
+      const iterations = Au1Crypto.DEFAULT_KDF_ITERATIONS;
+      const authSaltB64 = Au1Crypto.bytesToBase64(Au1Crypto.randomBytes(32));
+      const authProofB64 = await Au1Crypto.deriveAuthProofBase64(newPass, authSaltB64, iterations);
+
+      const vaultSalt = Au1Crypto.randomBytes(32);
+      const vaultKdf = {
+        algorithm: "PBKDF2-HMAC-SHA256",
+        salt_base64: Au1Crypto.bytesToBase64(vaultSalt),
+        iterations
+      };
+      const derived = await Au1Crypto.deriveVaultKeyWithRaw(newPass, vaultSalt, iterations);
+      const normVault = legacyMigFlowSession.normalizedVault;
+      const bootstrapVault = {
+        version: 1,
+        items: [],
+        folders: Array.isArray(normVault.folders) ? [...normVault.folders] : ["Personal", "Work", "Finance", "Social"],
+        created_at: normVault.created_at || Math.floor(Date.now() / 1000),
+        updated_at: Math.floor(Date.now() / 1000)
+      };
+      const envInit = await Au1Crypto.encryptVaultEnvelope(bootstrapVault, derived.key, vaultKdf);
+      const envMigrated = await Au1Crypto.encryptVaultEnvelope(normVault, derived.key, vaultKdf);
+      const envMigratedBytes = new TextEncoder().encode(JSON.stringify({ envelope: envMigrated, expected_etag: "0".repeat(64) })).length;
+      if (envMigratedBytes >= MAX_VAULT_UPLOAD_BYTES) {
+        throw new Error(t("legacy_mig_envelope_too_large"));
+      }
+
+      const regPayload = {
+        username,
+        auth_salt_base64: authSaltB64,
+        auth_proof_base64: authProofB64,
+        kdf_iterations: iterations,
+        envelope: envInit
+      };
+
+      if (wantsRecovery && legacyMigRecoveryKey) {
+        const chRes = await fetch("/api/auth/zk/registration-challenge", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username })
+        });
+        const chData = await chRes.json().catch(() => ({}));
+        if (!chRes.ok || !chData.account_id || !chData.challenge_id) {
+          throw new Error(chData.error || "Failed to initiate recovery registration challenge");
+        }
+        const wrapper = await Au1Crypto.wrapVaultKeyWithRecovery({
+          scalarBytes: legacyMigRecoveryKey.scalarBytes,
+          accountId: chData.account_id,
+          generation: 1,
+          rawVaultKeyB64: derived.rawB64
+        });
+        regPayload.account_id = chData.account_id;
+        regPayload.registration_challenge_id = chData.challenge_id;
+        regPayload.recovery_public_key_base64url = legacyMigRecoveryKey.publicKeyB64u;
+        regPayload.recovery_wrapper = wrapper;
+      }
+
+      const regRes = await fetch("/api/auth/zk/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(regPayload)
+      });
+      const regData = await regRes.json().catch(() => ({}));
+      if (regRes.status === 409) {
+        // Keep decrypted vault in RAM so user can choose an unused username without re-decrypting
+        showLegacyMigBannerError("legacyMigStep2Error", t("legacy_mig_conflict_409"));
+        if (usernameEl) { usernameEl.classList.add("input-error"); usernameEl.focus(); }
+        return;
+      }
+      if (!regRes.ok) {
+        throw new Error(regData.error || "Registration failed");
+      }
+
+      // Immediately clear password inputs & recovery scalar upon successful ZK registration
+      if (newPassEl) newPassEl.value = "";
+      if (confirmPassEl) confirmPassEl.value = "";
+      const verifyIn = document.getElementById("legacyMigRecoveryVerifyInput");
+      if (verifyIn) verifyIn.value = "";
+      if (legacyMigRecoveryKey) {
+        zeroBytesArray(legacyMigRecoveryKey.scalarBytes);
+        legacyMigRecoveryKey = null;
+      }
+
+      legacyMigPendingUpload = {
+        token: regData.token || regData.session_token,
+        accountId: regData.account_id || null,
+        username: regData.username || username,
+        vaultKey: derived.key,
+        rawKeyB64: derived.rawB64,
+        envelope: envMigrated,
+        etag: regData.etag || null,
+        normalizedVault: normVault,
+        hadTotpEnabled: Boolean(legacyMigFlowSession.hadTotpEnabled)
+      };
+
+      await uploadPendingMigratedVault();
+    } catch (err) {
+      showLegacyMigBannerError("legacyMigStep2Error", err.message || "Migration failed");
+    } finally {
+      legacyMigInFlight = false;
+      if (btnSubmit && btnSubmit.style.display !== "none") {
+        btnSubmit.disabled = false;
+        btnSubmit.textContent = t("legacy_mig_submit_btn");
+      }
+    }
+  }
+
   function copyRecoveryReplacementKey() {
     if (recoveryFlowSession?.replacementKey?.recoveryKeyString) {
-      copyText(recoveryFlowSession.replacementKey.recoveryKeyString, "Recovery Key");
+      copyText(recoveryFlowSession.replacementKey.recoveryKeyString, t("recovery_key_title"), true);
     }
   }
 
@@ -9751,7 +10878,7 @@
 
   function copy2faSecret() {
     if (!current2faSecret) return;
-    copyText(current2faSecret, currentLang === "th" ? "คัดลอกรหัสลับ 2FA แล้ว" : "2FA Secret copied");
+    copyText(current2faSecret, t("totp_secret_label"), true);
   }
 
   async function confirm2faEnable() {
@@ -9880,7 +11007,10 @@
           e.preventDefault();
           e.stopPropagation();
           e.stopImmediatePropagation();
-          document.getElementById("masterPasswordInput")?.focus();
+          const stdContainer = document.getElementById("authStandardContainer");
+          if (!stdContainer || stdContainer.style.display !== "none") {
+            document.getElementById("masterPasswordInput")?.focus();
+          }
         }
       }
     }, true); // Capturing phase to suppress all clicks before they hit sticky/fixed bars
@@ -9910,7 +11040,10 @@
           }
         }
         if (!unlockModal.contains(document.activeElement)) {
-          document.getElementById("masterPasswordInput")?.focus();
+          const stdContainer = document.getElementById("authStandardContainer");
+          if (!stdContainer || stdContainer.style.display !== "none") {
+            document.getElementById("masterPasswordInput")?.focus();
+          }
         }
       }
     }
@@ -9937,10 +11070,27 @@
 
   let parsedGoogleAuthAccounts = [];
 
+  function resetImportEncryptedState() {
+    pendingImportEncrypted = null;
+    const encBox = document.getElementById("importEncryptedAuthBox");
+    const passIn = document.getElementById("importEncryptedPassInput");
+    const errEl = document.getElementById("importEncryptedError");
+    const sumEl = document.getElementById("importEncFileSummary");
+    const notice2fa = document.getElementById("importEnc2faNotice");
+    if (encBox) encBox.style.display = "none";
+    if (passIn) passIn.value = "";
+    if (errEl) { errEl.style.display = "none"; errEl.innerHTML = ""; }
+    if (sumEl) sumEl.textContent = "";
+    if (notice2fa) { notice2fa.style.display = "none"; notice2fa.textContent = ""; }
+  }
+
   function onImportFormatChange() {
     const fmt = document.getElementById("importFormatSelect").value;
     const gauthBox = document.getElementById("gauthDirectBox");
     const fileLabel = document.getElementById("importFileLabel");
+    resetImportEncryptedState();
+    document.getElementById("importPreviewBox").style.display = "none";
+    parsedImportItems = [];
     if (gauthBox) {
       gauthBox.style.display = (fmt === "google-auth" || fmt === "auto") ? "block" : "none";
     }
@@ -10123,10 +11273,84 @@
     parsedGoogleAuthAccounts = [];
   }
 
-  function previewImportFile(input) {
+  async function handleImportEncryptedDecrypt() {
+    if (!pendingImportEncrypted?.envelope) return;
+    const passIn = document.getElementById("importEncryptedPassInput");
+    const btn = document.getElementById("btnImportDecryptLocal");
+    const pw = passIn ? passIn.value : "";
+    showRecoveryBannerError("importEncryptedError", "");
+    if (!pw) {
+      showRecoveryBannerError("importEncryptedError", t("legacy_mig_enter_pw"));
+      if (passIn) passIn.focus();
+      return;
+    }
+
+    if (btn) { btn.disabled = true; btn.textContent = t("legacy_mig_decrypting_btn"); }
+    let decrypted = null;
+    try {
+      decrypted = await Au1Crypto.decryptVaultEnvelope(pendingImportEncrypted.envelope, pw);
+      if (passIn) passIn.value = "";
+
+      const normalized = Au1Crypto.normalizeMigratedVault(decrypted.vault);
+      decrypted.rawKeyB64 = null;
+      decrypted.key = null;
+      decrypted = null;
+
+      const existingIds = new Set(vaultItems.map(i => i.id));
+      parsedImportItems = (normalized.items || []).map(it => {
+        const copy = { ...it };
+        if (!copy.id || existingIds.has(copy.id)) {
+          copy.id = generateSecureId("imp");
+        }
+        existingIds.add(copy.id);
+        return copy;
+      });
+      parsedGoogleAuthAccounts = [];
+
+      const existingMap = new Set(vaultItems.map(it => ((it.url || "") + "|" + (it.username || "")).toLowerCase()));
+      let newCount = 0;
+      let dupCount = 0;
+      parsedImportItems.forEach(it => {
+        const key = ((it.url || "") + "|" + (it.username || "")).toLowerCase();
+        if (existingMap.has(key)) dupCount++;
+        else newCount++;
+      });
+
+      const previewBox = document.getElementById("importPreviewBox");
+      previewBox.style.display = "block";
+      document.getElementById("importPreviewTitle").textContent = t("import_enc_preview_title", {
+        count: parsedImportItems.length,
+        format: pendingImportEncrypted.formatLabel
+      });
+      document.getElementById("importPreviewDetails").innerHTML = `
+        <div>${escapeHtml(t("import_enc_preview_detail", { newCount, dupCount }))}</div>
+      `;
+      const btnConfirm = document.getElementById("btnConfirmImport");
+      if (btnConfirm) {
+        btnConfirm.style.display = "flex";
+        btnConfirm.textContent = `Confirm & Import ${parsedImportItems.length} Items to Vault`;
+        btnConfirm.onclick = confirmImport;
+      }
+      pendingImportEncrypted.envelope = null;
+    } catch (err) {
+      if (passIn) passIn.value = "";
+      const msg = (err && err.name === "OperationError") ? t("legacy_mig_decrypt_failed") : (err?.message || t("legacy_mig_decrypt_failed"));
+      showRecoveryBannerError("importEncryptedError", msg);
+    } finally {
+      if (decrypted) {
+        decrypted.rawKeyB64 = null;
+        decrypted.key = null;
+      }
+      if (btn) { btn.disabled = false; btn.textContent = t("legacy_mig_decrypt_btn"); }
+    }
+  }
+
+  async function previewImportFile(input) {
     const file = input.files[0];
     if (!file) return;
     const format = document.getElementById("importFormatSelect").value;
+    resetImportEncryptedState();
+    document.getElementById("importPreviewBox").style.display = "none";
 
     // 1. QR Code Image File Upload
     if (file.type.startsWith("image/") || file.name.match(/\.(png|jpg|jpeg|webp|svg)$/i)) {
@@ -10158,13 +11382,62 @@
       return;
     }
 
-    // 2. Standard Text/CSV/JSON File Upload
+    if (file.size > MAX_LEGACY_IMPORT_FILE_BYTES) {
+      alert(t("legacy_mig_file_too_large"));
+      return;
+    }
+
+    // 2. Standard Text/CSV/JSON/Encrypted Vault File Upload
     const reader = new FileReader();
     reader.onload = async (e) => {
       try {
         const raw = e.target.result;
         if (raw.trim().startsWith("otpauth-migration://") || raw.trim().startsWith("otpauth://")) {
           handleGoogleAuthUriInput(raw.trim());
+          return;
+        }
+
+        let maybeJson = null;
+        if (raw.trim().startsWith("{")) {
+          try { maybeJson = JSON.parse(raw); } catch (_) {}
+        }
+        const looksEncryptedAu1 = Boolean(
+          maybeJson && (
+            maybeJson.format === Au1Crypto.LEGACY_EXPORT_FORMAT ||
+            maybeJson.format === Au1Crypto.CURRENT_FORMAT_ID ||
+            maybeJson.format === Au1Crypto.LEGACY_FORMAT_ID ||
+            maybeJson.integrity !== undefined
+          )
+        );
+        if (format === "au1password-encrypted" || (format === "auto" && looksEncryptedAu1)) {
+          try {
+            const verified = await parseAndVerifyEncryptedVaultFile(file);
+            pendingImportEncrypted = verified;
+            const encBox = document.getElementById("importEncryptedAuthBox");
+            const sumEl = document.getElementById("importEncFileSummary");
+            const notice2fa = document.getElementById("importEnc2faNotice");
+            const passIn = document.getElementById("importEncryptedPassInput");
+            const btnDec = document.getElementById("btnImportDecryptLocal");
+            if (sumEl) {
+              sumEl.textContent = verified.isBundle
+                ? t("legacy_mig_loaded_bundle", { format: verified.formatLabel })
+                : t("legacy_mig_loaded_raw", { format: verified.formatLabel });
+            }
+            if (notice2fa) {
+              notice2fa.textContent = t("legacy_mig_2fa_notice");
+              notice2fa.style.display = verified.source?.had_totp_enabled === true ? "block" : "none";
+            }
+            if (btnDec) btnDec.disabled = false;
+            if (encBox) encBox.style.display = "block";
+            if (passIn) { passIn.value = ""; passIn.focus(); }
+          } catch (encErr) {
+            pendingImportEncrypted = null;
+            const encBox = document.getElementById("importEncryptedAuthBox");
+            const btnDec = document.getElementById("btnImportDecryptLocal");
+            if (encBox) encBox.style.display = "block";
+            if (btnDec) btnDec.disabled = true;
+            showRecoveryBannerError("importEncryptedError", encErr.message || "Invalid encrypted vault file");
+          }
           return;
         }
 
@@ -10209,8 +11482,10 @@
       vaultItems = prevItems;
       return;
     }
+    resetImportEncryptedState();
     closeModal("importModal");
     updateBadges();
+    renderFoldersList();
     renderVaultItems();
     showToast(`Imported ${parsedImportItems.length} items successfully`);
   }
@@ -10271,7 +11546,7 @@
 
   function copyLanUrl() {
     const url = document.getElementById("mobileLanUrlText").textContent;
-    copyText(url, "Mobile URL");
+    copyText(url, "Mobile URL", false);
   }
 
   function openExtensionModal() {
@@ -10454,7 +11729,7 @@
 
   function copySettingsRecoveryKey() {
     if (settingsRecoveryPending?.keyPair?.recoveryKeyString) {
-      copyText(settingsRecoveryPending.keyPair.recoveryKeyString, "Recovery Key");
+      copyText(settingsRecoveryPending.keyPair.recoveryKeyString, t("recovery_key_title"), true);
     }
   }
 
@@ -10660,7 +11935,7 @@
   function copyAllStagedBackupCodes() {
     if (!stagedBackupSession?.codes) return;
     const text = stagedBackupSession.codes.map((c, i) => `${i + 1}. ${c.codeString}`).join("\n");
-    copyText(text, t("backup_copied_all"));
+    copyText(text, t("backup_codes_title"), true);
   }
 
   function downloadStagedBackupCodes() {
@@ -10876,6 +12151,10 @@
       setTimeout(() => {
         document.getElementById("settingsRecoverySection")?.scrollIntoView({ behavior: "smooth", block: "start" });
       }, 60);
+    } else if (focusSection === "security") {
+      setTimeout(() => {
+        document.getElementById("btnOpen2faSetup")?.scrollIntoView({ behavior: "smooth", block: "center" });
+      }, 60);
     }
   }
 
@@ -10997,7 +12276,7 @@
         if (!btn) return;
         const idx = Number(btn.dataset.backupCopyIdx);
         const codeObj = (stagedBackupSession?.codes && Number.isInteger(idx)) ? stagedBackupSession.codes[idx] : null;
-        if (codeObj?.codeString) copyText(codeObj.codeString, `Backup Code #${idx + 1}`);
+        if (codeObj?.codeString) copyText(codeObj.codeString, `${currentLang === "th" ? "รหัสสำรอง" : "Backup Code"} #${idx + 1}`, true);
       });
     }
 
@@ -11040,7 +12319,7 @@
         if (action === "copy") {
           const idx = Number(btn.dataset.copyIdx);
           const entry = Number.isInteger(idx) ? detailCopyEntries[idx] : null;
-          if (entry) copyText(entry.value, entry.label);
+          if (entry) copyText(entry.value, entry.label, Boolean(entry.isSensitive));
         } else if (action === "toggle-pass") {
           const item = vaultItems.find(i => i.id === itemId);
           togglePassVisibility(item ? (item.password || "") : "");
@@ -11094,7 +12373,9 @@
     checkVaultStatus();
     if (typeof checkPendingImportFromSend === "function") checkPendingImportFromSend();
     const urlParams = new URLSearchParams(window.location.search);
-    if (urlParams.get("modal") === "folders") {
+    if (urlParams.get("action") === "migrate-legacy") {
+      openLegacyMigrationView();
+    } else if (urlParams.get("modal") === "folders") {
       setTimeout(openManageFoldersModal, 300);
     }
 
@@ -11104,7 +12385,9 @@
       "twoFactorVerifyCodeInput", "regRecoveryVerifyInput",
       "settingsRecoveryVerifyInput", "backupVerifyCodeInput",
       "recUsernameInput", "recRecoveryKeyInput", "recNewPasswordInput",
-      "recConfirmPasswordInput", "recNewKeyVerifyInput"
+      "recConfirmPasswordInput", "recNewKeyVerifyInput",
+      "legacyMigPasswordInput", "legacyMigNewUsername", "legacyMigNewPassword",
+      "legacyMigConfirmPassword", "legacyMigRecoveryVerifyInput", "importEncryptedPassInput"
     ].forEach(id => {
       const el = document.getElementById(id);
       if (el) {
@@ -11117,6 +12400,9 @@
           if (errSetup) errSetup.style.display = "none";
           showRecoveryBannerError("recStep1Error", "");
           showRecoveryBannerError("recStep2Error", "");
+          showRecoveryBannerError("legacyMigStep1Error", "");
+          showRecoveryBannerError("legacyMigStep2Error", "");
+          showRecoveryBannerError("importEncryptedError", "");
           showBannerMsg("settingsRecoveryError", "");
           showBannerMsg("settingsBackupError", "");
         });

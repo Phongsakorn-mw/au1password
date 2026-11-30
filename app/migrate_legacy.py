@@ -12,6 +12,7 @@ import argparse
 import base64
 from enum import Enum
 import getpass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -178,22 +179,31 @@ def classify_salt_storage(raw_salt) -> str:
     return "other"
 
 
+_LIBPQ_PW_RE = re.compile(
+    r"(?i)(^|\s)(password\s*=\s*)(?:'(?:\\.|[^'])*'|\"(?:\\.|[^\"])*\"|\S+)"
+)
+_URI_QUERY_PW_RE = re.compile(r"(?i)(^|&)password=[^&]*")
+
+
 def redact_dsn(dsn: str) -> str:
-    """Mask password credentials in a PostgreSQL DSN before logging or reporting."""
+    """Mask password credentials in PostgreSQL URIs (userinfo & query) and libpq DSNs."""
     if not dsn:
         return ""
     try:
         parts = urllib.parse.urlsplit(dsn)
-        if parts.password is None:
-            return dsn
-        user = parts.username or ""
-        host = parts.hostname or ""
-        if ":" in host and not host.startswith("["):
-            host = f"[{host}]"
-        port = f":{parts.port}" if parts.port is not None else ""
-        auth = f"{urllib.parse.quote(user, safe='')}:%2A%2A%2A@" if user else "***@"
-        netloc = f"{auth}{host}{port}"
-        return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+        if parts.scheme or parts.netloc:
+            netloc = parts.netloc
+            if parts.password is not None:
+                user = parts.username or ""
+                host = parts.hostname or ""
+                if ":" in host and not host.startswith("["):
+                    host = f"[{host}]"
+                port = f":{parts.port}" if parts.port is not None else ""
+                auth = f"{urllib.parse.quote(user, safe='')}:%2A%2A%2A@" if user else "***@"
+                netloc = f"{auth}{host}{port}"
+            redacted_query = _URI_QUERY_PW_RE.sub(r"\1password=***", parts.query) if parts.query else parts.query
+            return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, redacted_query, parts.fragment))
+        return _LIBPQ_PW_RE.sub(r"\1\2***", dsn)
     except Exception:
         return "postgresql://***"
 
@@ -1082,10 +1092,8 @@ def _verify_post_write_row(verify_row, expected_account_id: str, k_auth: bytes, 
 
 
 def _check_forbidden_password_flags(argv: list[str]) -> None:
-    """Reject --password / -p before argparse without ever echoing the password value."""
-    for tok in argv:
-        if tok == "--":
-            break
+    """Reject --password / -p and malformed secret-carrying argv tails before argparse."""
+    for idx, tok in enumerate(argv):
         if (
             tok == "--password"
             or tok.startswith("--password=")
@@ -1097,6 +1105,25 @@ def _check_forbidden_password_flags(argv: list[str]) -> None:
                 "Passing a master password via CLI arguments (--password / -p) is forbidden; "
                 "use an interactive TTY prompt, --password-stdin, or --password-fd.",
             )
+        if tok.startswith("--password-stdin="):
+            raise CliError(
+                EXIT_USAGE,
+                "--password-stdin does not take an inline value; pass password via stdin pipe.",
+            )
+        if tok.startswith("--password-fd="):
+            fd_tail = tok[len("--password-fd="):]
+            if not re.fullmatch(r"-?\d+", fd_tail):
+                raise CliError(
+                    EXIT_USAGE,
+                    "--password-fd requires a non-negative integer file descriptor.",
+                )
+        elif tok == "--password-fd" and idx + 1 < len(argv):
+            next_tok = argv[idx + 1]
+            if not next_tok.startswith("-") and not re.fullmatch(r"\d+", next_tok):
+                raise CliError(
+                    EXIT_USAGE,
+                    "--password-fd requires a non-negative integer file descriptor.",
+                )
 
 
 def _read_password_boundary(args) -> str:
@@ -1373,6 +1400,7 @@ def _handle_export_legacy(args, targets: dict) -> tuple[int, dict]:
             if args.include_migrated or classify_user_row(r).is_legacy
         ]
 
+    used_stems: set[str] = set()
     for row in rows:
         uname = row["username"]
         state = classify_user_row(row)
@@ -1386,7 +1414,20 @@ def _handle_export_legacy(args, targets: dict) -> tuple[int, dict]:
             created_at=row.get("created_at"),
             updated_at=row.get("updated_at"),
         )
-        dest = out_path if out_path is not None else (out_dir / f"{_safe_filename_component(uname)}.au1legacy.json")
+        if out_path is not None:
+            dest = out_path
+        else:
+            base_stem = _safe_filename_component(uname)
+            stem = base_stem
+            if stem.lower() in used_stems:
+                suffix = hashlib.sha256(uname.encode("utf-8")).hexdigest()[:8]
+                stem = f"{base_stem}_{suffix}"
+                counter = 2
+                while stem.lower() in used_stems:
+                    stem = f"{base_stem}_{suffix}_{counter}"
+                    counter += 1
+            used_stems.add(stem.lower())
+            dest = out_dir / f"{stem}.au1legacy.json"
         _write_json_atomically(dest, bundle, label="export bundle")
         exported.append({
             "username": uname,

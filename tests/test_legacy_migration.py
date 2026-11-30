@@ -1076,15 +1076,21 @@ def run_tests():
     try:
         _copy_sqlite_db(db_t1, tmp_t4 / "au1password.db")
 
-        # --password / -p rejection without echoing secret
+        # --password / -p rejection (including malformed tails & after --) without echoing secret
         for bad_args in (
             ["--data-dir", str(tmp_t4), "--migrate-in-place", "--username", "legacy_pre_zk", "--password", "SuperSecretEchoCheck99"],
             ["--data-dir", str(tmp_t4), "--migrate-in-place", "--username", "legacy_pre_zk", "--password=SuperSecretEchoCheck99"],
             ["--data-dir", str(tmp_t4), "--migrate-in-place", "--username", "legacy_pre_zk", "-p", "SuperSecretEchoCheck99"],
+            ["--data-dir", str(tmp_t4), "--inspect", "--password-stdin=SuperSecretEchoCheck99"],
+            ["--data-dir", str(tmp_t4), "--inspect", "--password-fd=SuperSecretEchoCheck99"],
+            ["--data-dir", str(tmp_t4), "--inspect", "--", "-p", "SuperSecretEchoCheck99"],
+            ["--data-dir", str(tmp_t4), "--inspect", "--", "--password", "SuperSecretEchoCheck99"],
         ):
             r_bad = _run_cli_with_fd(bad_args)
             assert r_bad.returncode == 2, f"Expected exit 2 for {bad_args}, got {r_bad.returncode}"
-            assert "SuperSecretEchoCheck99" not in (r_bad.stdout + r_bad.stderr)
+            assert "SuperSecretEchoCheck99" not in (r_bad.stdout + r_bad.stderr), (
+                f"Secret echoed in output for {bad_args}: {r_bad.stdout + r_bad.stderr}"
+            )
 
         # --password-stdin refused on TTY
         master_fd, slave_fd = pty.openpty()
@@ -1274,6 +1280,72 @@ def run_tests():
     finally:
         for d in (tmp_t1, tmp_t2, tmp_t3, tmp_t4):
             shutil.rmtree(d, ignore_errors=True)
+
+    # 6. CLI Hardening Carry-Overs: redact_dsn query/libpq & --all-legacy filename collision disambiguation
+    tmp_t5 = Path(tempfile.mkdtemp(prefix="au1_mig_t5_"))
+    try:
+        from app.migrate_legacy import redact_dsn
+
+        uri_userinfo = redact_dsn("postgresql://admin:Sup3rS3cret!@pg.internal:5432/au1")
+        assert "Sup3rS3cret!" not in uri_userinfo and "admin" in uri_userinfo
+
+        uri_query = redact_dsn("postgresql://admin@pg.internal:5432/au1?sslmode=require&password=QuerySecret99")
+        assert "QuerySecret99" not in uri_query and "sslmode=require" in uri_query, f"Query password leaked: {uri_query}"
+
+        uri_both = redact_dsn("postgres://admin:UserinfoSec1@pg.internal:5432/au1?password=QuerySec2&connect_timeout=5")
+        assert "UserinfoSec1" not in uri_both and "QuerySec2" not in uri_both and "connect_timeout=5" in uri_both
+
+        libpq_unquoted = redact_dsn("host=pg.internal dbname=au1 user=admin password=LibpqSecret99 sslmode=require")
+        assert "LibpqSecret99" not in libpq_unquoted and "host=pg.internal" in libpq_unquoted, f"Libpq leaked: {libpq_unquoted}"
+
+        libpq_quoted = redact_dsn("host=pg.internal dbname=au1 user=admin password='Libpq Quoted 99' port=5432")
+        assert "Libpq Quoted 99" not in libpq_quoted and "port=5432" in libpq_quoted, f"Quoted libpq leaked: {libpq_quoted}"
+
+        # Colliding sanitized usernames during --export-legacy --all-legacy --out-dir
+        col_db = tmp_t5 / "collide.db"
+        col_out_dir = tmp_t5 / "exports"
+        with contextlib.closing(sqlite3.connect(col_db)) as conn:
+            conn.execute(
+                """
+                CREATE TABLE users (
+                    username TEXT PRIMARY KEY COLLATE NOCASE,
+                    salt TEXT,
+                    envelope TEXT,
+                    created_at REAL,
+                    updated_at REAL,
+                    totp_secret TEXT,
+                    totp_enabled INTEGER DEFAULT 0
+                )
+                """
+            )
+            env_a, s_a = _make_legacy_envelope({"version": 1, "items": [{"id": "ca", "title": "CA"}]}, "ColPassA!1", fmt="otter-vault-v1", aad=b"otter-vault-v1")
+            env_b, s_b = _make_legacy_envelope({"version": 1, "items": [{"id": "cb", "title": "CB"}]}, "ColPassB!2", fmt="otter-vault-v1", aad=b"otter-vault-v1")
+            conn.execute(
+                "INSERT INTO users (username, salt, envelope, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                ("alice/evil", s_a, json.dumps(env_a), 1.0, 1.0),
+            )
+            conn.execute(
+                "INSERT INTO users (username, salt, envelope, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                ("alice:evil", s_b, json.dumps(env_b), 1.0, 1.0),
+            )
+            conn.commit()
+
+        r_col = _run_cli_with_fd([
+            "--db-path", str(col_db), "--export-legacy", "--all-legacy", "--out-dir", str(col_out_dir), "--json",
+        ])
+        assert r_col.returncode == 0, f"--export-legacy collision test failed: {r_col.stderr}"
+        col_rep = json.loads(r_col.stdout)
+        assert len(col_rep["exported"]) == 2
+        disk_files = sorted(col_out_dir.glob("*.au1legacy.json"))
+        assert len(disk_files) == 2, f"Expected 2 distinct export files, got {len(disk_files)}: {disk_files}"
+        exported_users = {json.loads(p.read_text(encoding="utf-8"))["source"]["legacy_username"] for p in disk_files}
+        assert exported_users == {"alice/evil", "alice:evil"}
+
+        log_test("CLI Hardening Carry-Overs: redact_dsn (query/libpq), argv no-echo, --all-legacy filename disambiguation", True)
+    except Exception as e:
+        log_test("CLI Hardening Carry-Overs", False, str(e))
+    finally:
+        shutil.rmtree(tmp_t5, ignore_errors=True)
 
     return passed, failed, errors
 

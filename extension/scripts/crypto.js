@@ -8,6 +8,7 @@
 
   const CURRENT_FORMAT_ID = "au1password-vault-v1";
   const LEGACY_FORMAT_ID = "otter-vault-v1";
+  const LEGACY_EXPORT_FORMAT = "au1password-legacy-export-v1";
   const RECOVERY_WRAP_FORMAT = "au1password-recovery-wrap-v1";
   const RECOVERY_KEY_PREFIX = "au1rk1_";
   const BACKUP_CODE_PREFIX = "au1bc1_";
@@ -15,6 +16,10 @@
   const LEGACY_KDF_ITERATIONS = 250000;
   const MIN_KDF_ITERATIONS = 100000;
   const MAX_KDF_ITERATIONS = 5000000;
+
+  const FORBIDDEN_PLAINTEXT_KEYS = ["items", "folders", "password", "vault"];
+  const PROTOTYPE_POLLUTION_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+  const DEFAULT_VAULT_FOLDERS = ["Personal", "Work", "Finance", "Social"];
 
   const KDF_ALGORITHM = "PBKDF2-HMAC-SHA256";
   const HKDF_ALGORITHM = "HKDF-SHA256";
@@ -380,9 +385,11 @@
     }
 
     assertPassword(passwordOrKey);
-    const candidateIterations = [parsed.iterations];
-    if (parsed.iterations !== DEFAULT_KDF_ITERATIONS && parsed.iterations !== LEGACY_KDF_ITERATIONS) {
-      candidateIterations.push(DEFAULT_KDF_ITERATIONS, LEGACY_KDF_ITERATIONS);
+    const candidateIterations = [];
+    for (const cand of [parsed.iterations, LEGACY_KDF_ITERATIONS, DEFAULT_KDF_ITERATIONS]) {
+      if (!candidateIterations.includes(cand)) {
+        candidateIterations.push(cand);
+      }
     }
 
     let lastError;
@@ -995,9 +1002,312 @@
     }
   }
 
+  function isPlainObject(val) {
+    return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+  }
+
+  function escapeJsonStringPythonStyle(str) {
+    return JSON.stringify(str).replace(/[\u007f-\uffff]/g, (ch) =>
+      "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0")
+    );
+  }
+
+  /**
+   * Canonical compact JSON serializer matching Python `json.dumps(..., sort_keys=True, separators=(",", ":"))`.
+   */
+  function canonicalJsonStringify(obj) {
+    if (obj === null) return "null";
+    const typ = typeof obj;
+    if (typ === "boolean") return obj ? "true" : "false";
+    if (typ === "number") return Number.isFinite(obj) ? String(obj) : "null";
+    if (typ === "string") return escapeJsonStringPythonStyle(obj);
+    if (Array.isArray(obj)) {
+      const items = obj.map((elem) => {
+        if (elem === undefined || typeof elem === "function" || typeof elem === "symbol") {
+          return "null";
+        }
+        return canonicalJsonStringify(elem);
+      });
+      return `[${items.join(",")}]`;
+    }
+    if (typ === "object") {
+      const keys = Object.keys(obj).sort();
+      const parts = [];
+      for (const k of keys) {
+        const v = obj[k];
+        if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
+        parts.push(`${escapeJsonStringPythonStyle(k)}:${canonicalJsonStringify(v)}`);
+      }
+      return `{${parts.join(",")}}`;
+    }
+    return "null";
+  }
+
+  function assertNoForbiddenPlaintextKeys(obj, label = "envelope") {
+    if (!isPlainObject(obj)) {
+      throw new Error(`Invalid ${label}: expected JSON object`);
+    }
+    for (const key of FORBIDDEN_PLAINTEXT_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(obj, key)) {
+        throw new Error(`Invalid ${label}: plaintext key '${key}' is forbidden`);
+      }
+    }
+  }
+
+  /**
+   * Validate an `au1password-legacy-export-v1` v1 export bundle and verify its
+   * canonical envelope SHA-256 checksum in constant time.
+   */
+  async function verifyLegacyExportBundle(bundle) {
+    if (!isPlainObject(bundle)) {
+      throw new Error("Invalid legacy export bundle: expected JSON object");
+    }
+    assertNoForbiddenPlaintextKeys(bundle, "legacy export bundle");
+    if (Object.prototype.hasOwnProperty.call(bundle, "totp_secret")) {
+      throw new Error("Invalid legacy export bundle: totp_secret is forbidden");
+    }
+    if (bundle.format !== LEGACY_EXPORT_FORMAT) {
+      throw new Error(`Unsupported legacy export format: ${bundle.format}`);
+    }
+    if (bundle.version !== 1) {
+      throw new Error(`Unsupported legacy export version: ${bundle.version}`);
+    }
+    if (bundle.source !== undefined) {
+      if (!isPlainObject(bundle.source)) {
+        throw new Error("Invalid legacy export bundle: source must be an object");
+      }
+      if (Object.prototype.hasOwnProperty.call(bundle.source, "totp_secret")) {
+        throw new Error("Invalid legacy export bundle: source.totp_secret is forbidden");
+      }
+    }
+    assertNoForbiddenPlaintextKeys(bundle.envelope, "bundle.envelope");
+    parseEnvelopeBoundary(bundle.envelope);
+
+    if (!isPlainObject(bundle.integrity) || typeof bundle.integrity.envelope_sha256 !== "string") {
+      throw new Error("Invalid legacy export bundle: missing integrity.envelope_sha256");
+    }
+    const expectedHex = bundle.integrity.envelope_sha256.trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(expectedHex)) {
+      throw new Error("Invalid legacy export bundle: malformed integrity.envelope_sha256");
+    }
+
+    const canonicalBytes = new TextEncoder().encode(canonicalJsonStringify(bundle.envelope));
+    const digestBuf = await getWebCrypto().subtle.digest("SHA-256", canonicalBytes);
+    const computedBytes = new Uint8Array(digestBuf);
+    const expectedBytes = new Uint8Array(32);
+    for (let i = 0; i < 32; i += 1) {
+      expectedBytes[i] = parseInt(expectedHex.slice(i * 2, i * 2 + 2), 16);
+    }
+    let diff = 0;
+    for (let i = 0; i < 32; i += 1) {
+      diff |= computedBytes[i] ^ expectedBytes[i];
+    }
+    if (diff !== 0) {
+      throw new Error("Legacy export bundle integrity check failed (SHA-256 mismatch)");
+    }
+    return {
+      format: bundle.format,
+      version: bundle.version,
+      source: bundle.source || {},
+      envelope: bundle.envelope,
+      envelopeSha256: expectedHex
+    };
+  }
+
+  function stripPrototypePollution(value) {
+    if (Array.isArray(value)) {
+      return value.map(stripPrototypePollution);
+    }
+    if (isPlainObject(value)) {
+      const out = {};
+      for (const k of Object.keys(value)) {
+        if (!PROTOTYPE_POLLUTION_KEYS.has(k)) {
+          out[k] = stripPrototypePollution(value[k]);
+        }
+      }
+      return out;
+    }
+    return value;
+  }
+
+  function normalizeVaultTimestamp(value, fallbackTs) {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      return Math.trunc(value);
+    }
+    if (typeof value === "string" && value.trim()) {
+      const raw = value.trim();
+      if (/^-?\d+(?:\.\d+)?$/.test(raw)) {
+        const num = Number(raw);
+        if (Number.isFinite(num)) return Math.trunc(num);
+      }
+      const parsedMs = Date.parse(raw);
+      if (Number.isFinite(parsedMs)) {
+        return Math.floor(parsedMs / 1000);
+      }
+      const numFallback = Number(raw);
+      if (Number.isFinite(numFallback)) {
+        return Math.trunc(numFallback);
+      }
+    }
+    return fallbackTs;
+  }
+
+  function normalizeRustVaultItem(cleanItem, fallbackTs) {
+    const payload = cleanItem.payload;
+    const kind = String(payload.kind || "").trim().toLowerCase();
+    const data = isPlainObject(payload.data) ? payload.data : {};
+
+    const out = {};
+    for (const k of Object.keys(cleanItem)) {
+      if (k !== "payload") out[k] = cleanItem[k];
+    }
+    out.id = String(out.id || randomUuid());
+    out.title = typeof out.title === "string" ? out.title : "Untitled";
+    out.created_at = normalizeVaultTimestamp(out.created_at, fallbackTs);
+    out.updated_at = normalizeVaultTimestamp(out.updated_at, out.created_at);
+    out.favorite = Boolean(out.favorite);
+    out.archived = Boolean(out.archived);
+    out.trashed = Boolean(out.trashed);
+    const existingNotes = typeof out.notes === "string" ? out.notes : "";
+
+    if (kind === "login") {
+      out.type = "login";
+      out.username = String(data.username || "");
+      out.password = String(data.password || "");
+      out.url = String(data.url || "");
+      out.totp = String(data.totp_secret || out.totp || "");
+      out.notes = existingNotes;
+      const consumed = new Set(["username", "password", "url", "totp_secret"]);
+      for (const k of Object.keys(data)) {
+        if (!consumed.has(k) && !Object.prototype.hasOwnProperty.call(out, k)) {
+          out[k] = data[k];
+        }
+      }
+    } else if (kind === "note") {
+      out.type = "note";
+      const content = String(data.content || "");
+      if (content && existingNotes && existingNotes !== content) {
+        out.notes = `${content}\n\n${existingNotes}`;
+      } else {
+        out.notes = content || existingNotes;
+      }
+      for (const k of Object.keys(data)) {
+        if (k !== "content" && !Object.prototype.hasOwnProperty.call(out, k)) {
+          out[k] = data[k];
+        }
+      }
+    } else if (kind === "image" || kind === "file") {
+      out.type = "note";
+      out.otter_kind = kind;
+      out.notes = existingNotes;
+      const filename = String(data.filename || out.title || "attachment");
+      const mimeType = String(data.mime_type || "application/octet-stream");
+      const dataB64 = String(data.data_base64 || "");
+      let sizeBytes = data.size_bytes;
+      if (sizeBytes == null && dataB64) {
+        try {
+          sizeBytes = base64ToBytes(dataB64.replace(/\s+/g, "")).length;
+        } catch (_) {
+          sizeBytes = 0;
+        }
+      }
+      const attachment = {
+        name: filename,
+        size: Number(sizeBytes || 0),
+        type: mimeType,
+        data: dataB64 ? `data:${mimeType};base64,${dataB64}` : ""
+      };
+      if (data.checksum_sha256) attachment.checksum_sha256 = data.checksum_sha256;
+      if (data.dimensions) attachment.dimensions = data.dimensions;
+      const existingAttachments = Array.isArray(out.attachments) ? out.attachments : [];
+      out.attachments = [...existingAttachments, attachment];
+      const consumed = new Set(["filename", "mime_type", "size_bytes", "data_base64", "checksum_sha256", "dimensions"]);
+      for (const k of Object.keys(data)) {
+        if (!consumed.has(k) && !Object.prototype.hasOwnProperty.call(out, k)) {
+          out[k] = data[k];
+        }
+      }
+    } else {
+      out.type = kind || "login";
+      out.notes = existingNotes;
+      for (const k of Object.keys(data)) {
+        if (!Object.prototype.hasOwnProperty.call(out, k)) {
+          out[k] = data[k];
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Losslessly normalize both Python/Web flat vault payloads and Rust otter-cli
+   * `payload: {kind, data}` items while stripping prototype-pollution keys.
+   */
+  function normalizeMigratedVault(vaultObj) {
+    if (!isPlainObject(vaultObj)) {
+      throw new Error("Vault payload must be a JSON object");
+    }
+    const clean = stripPrototypePollution(vaultObj);
+    const nowTs = Math.floor(Date.now() / 1000);
+    const rawItems = clean.items === undefined ? [] : clean.items;
+    if (!Array.isArray(rawItems)) {
+      throw new Error("Vault payload 'items' must be a list");
+    }
+    const createdAt = normalizeVaultTimestamp(clean.created_at, nowTs);
+    const updatedAt = normalizeVaultTimestamp(clean.updated_at, createdAt);
+
+    const normalizedItems = rawItems.map((rawItem) => {
+      if (!isPlainObject(rawItem)) {
+        throw new Error("Each vault item must be a JSON object");
+      }
+      if (isPlainObject(rawItem.payload) && Object.prototype.hasOwnProperty.call(rawItem.payload, "kind")) {
+        return normalizeRustVaultItem(rawItem, updatedAt);
+      }
+      const itemCopy = { ...rawItem };
+      if (!itemCopy.id) itemCopy.id = randomUuid();
+      if (!itemCopy.type) itemCopy.type = "login";
+      if (typeof itemCopy.created_at === "string") {
+        itemCopy.created_at = normalizeVaultTimestamp(itemCopy.created_at, createdAt);
+      }
+      if (typeof itemCopy.updated_at === "string") {
+        itemCopy.updated_at = normalizeVaultTimestamp(itemCopy.updated_at, updatedAt);
+      }
+      return itemCopy;
+    });
+
+    let folders;
+    if (Array.isArray(clean.folders)) {
+      const seen = new Set();
+      folders = [];
+      for (const f of clean.folders) {
+        if (typeof f === "string" && !seen.has(f)) {
+          seen.add(f);
+          folders.push(f);
+        }
+      }
+    } else {
+      folders = [...DEFAULT_VAULT_FOLDERS];
+    }
+
+    const result = {};
+    const topReserved = new Set(["version", "items", "folders", "created_at", "updated_at"]);
+    for (const k of Object.keys(clean)) {
+      if (!topReserved.has(k)) {
+        result[k] = clean[k];
+      }
+    }
+    result.version = Number(clean.version) || 1;
+    result.items = normalizedItems;
+    result.folders = folders;
+    result.created_at = createdAt;
+    result.updated_at = updatedAt;
+    return result;
+  }
+
   const Au1Crypto = {
     CURRENT_FORMAT_ID,
     LEGACY_FORMAT_ID,
+    LEGACY_EXPORT_FORMAT,
     RECOVERY_WRAP_FORMAT,
     RECOVERY_KEY_PREFIX,
     BACKUP_CODE_PREFIX,
@@ -1014,6 +1324,11 @@
     deriveVaultKey,
     deriveVaultKeyWithRaw,
     importVaultKeyFromB64,
+    parseEnvelopeBoundary,
+    assertNoForbiddenPlaintextKeys,
+    canonicalJsonStringify,
+    verifyLegacyExportBundle,
+    normalizeMigratedVault,
     decryptVaultEnvelope,
     encryptVaultEnvelope,
     createEmptyEncryptedVault,

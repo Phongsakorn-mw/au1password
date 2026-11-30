@@ -480,10 +480,12 @@ await test("Recovery P-256 Key & Backup Codes: WebCrypto <-> Python app/recovery
   assert.equal(imported.publicKeyB64u, kp.publicKeyB64u);
   assert.equal(Buffer.compare(imported.scalarBytes, kp.scalarBytes), 0);
 
-  // Corrupted checksum must reject
-  const lastChar = kp.recoveryKeyString.slice(-1);
-  const badKeyStr = kp.recoveryKeyString.slice(0, -1) + (lastChar === "A" ? "B" : "A");
-  await assert.rejects(() => Au1Crypto.parseRecoveryKeyString(badKeyStr), /checksum|invalid/i);
+  // Corrupted checksum must reject (mutate a non-terminal body char so Base64URL padding bits stay valid)
+  const mutateIdx = 10;
+  const origChar = kp.recoveryKeyString[mutateIdx];
+  const mutatedChar = origChar === "A" ? "B" : "A";
+  const badKeyStr = kp.recoveryKeyString.slice(0, mutateIdx) + mutatedChar + kp.recoveryKeyString.slice(mutateIdx + 1);
+  await assert.rejects(() => Au1Crypto.parseRecoveryKeyString(badKeyStr), /checksum/i);
 
   const msgInfo = execFileSync("python3", [
     "-c",

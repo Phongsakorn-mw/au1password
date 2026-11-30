@@ -21,6 +21,7 @@ import test_multi_user
 import test_wp3_sync_send
 import test_zk_e2ee
 import test_recovery_protocol
+import test_legacy_migration
 
 def is_port_open(host="127.0.0.1", port=8765):
     try:
@@ -112,6 +113,12 @@ def main():
         total_passed += p10
         total_failed += f10
         all_errors.extend(errs10)
+
+        # 11. Item #32 Path A Offline Legacy Migration & Crypto Helpers
+        p11, f11, errs11 = test_legacy_migration.run_tests()
+        total_passed += p11
+        total_failed += f11
+        all_errors.extend(errs11)
 
     finally:
         if server_proc:
