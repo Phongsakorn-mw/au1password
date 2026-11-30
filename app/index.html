@@ -4666,7 +4666,6 @@
       copied: "Copied!",
       reveal: "Reveal",
       mask: "Mask",
-      hide: "Hide",
       edit: "Edit",
       delete: "Delete",
       restore: "Restore",
@@ -4896,7 +4895,38 @@
       sync_conflict_local: "Local Wins (Always Overwrite)",
       sync_zk_notice_title: "Multi-Cloud & Zero-Knowledge:",
       sync_zk_notice_body: "All data is encrypted locally using AES-256-GCM + PBKDF2 (600,000+ iterations - OWASP Recommended High-Security Standard) before uploading. Neither Google, GitHub, GitLab, nor SafeHost ever see your master password or plaintext data.",
-      done_btn: "Done"
+      done_btn: "Done",
+      reused_passwords_banner_count: "{count} accounts share passwords",
+      dup_usernames_banner_count: "{count} accounts share usernames",
+      inspect_groups: "Inspect Groups",
+      badge_passkey: "Passkey",
+      badge_reused: "Reused",
+      badge_reused_title: "Reused password across {count} accounts",
+      badge_shared: "Shared",
+      badge_shared_title: "Username used across {count} accounts",
+      badge_weak: "Weak",
+      badge_weak_title: "Weak password (< 10 chars)",
+      untitled: "Untitled",
+      item_not_found: "Item not found",
+      trash_banner_title: "Item in Trash:",
+      trash_banner_body: "Soft-deleted on {date}.",
+      copy_key: "Copy Key",
+      card_cvv_short: "CVV",
+      attachments_count: "Encrypted Attachments ({count})",
+      aes_encrypted_badge: "AES-256-GCM Encrypted",
+      download_decrypted_file: "Download Decrypted File",
+      shared_username_alert: "Shared Username: Matches {count} other account(s)",
+      reused_pw_alert: "Reused Password Warning: Shared with {count} other account(s)",
+      accounts_sharing_pw: "Accounts sharing this password:",
+      more_accounts_suffix: "+ {count} more",
+      change_unique_pw_btn: "Change / Generate Unique Password",
+      click_inspect_item_title: "Click to inspect and edit this item",
+      back_to_items: "Back to Items",
+      favorite: "Favorite",
+      archive: "Archive",
+      unarchive: "Unarchive",
+      share_link: "Share Link",
+      share_link_title: "Share One-Time Link (Au1Send)"
     },
     th: {
       app_title: "Au1Password",
@@ -5184,7 +5214,38 @@
       sync_conflict_local: "ยึดเครื่องเป็นหลัก (อัปโหลดทับเสมอ)",
       sync_zk_notice_title: "Multi-Cloud & Zero-Knowledge:",
       sync_zk_notice_body: "ข้อมูลทั้งหมดถูกเข้ารหัสบนอุปกรณ์ของคุณด้วย AES-256-GCM + PBKDF2 (600,000+ รอบตามมาตรฐาน OWASP) ก่อนอัปโหลด ทั้ง Google, GitHub, GitLab และ SafeHost จะไม่มีวันเห็นรหัสผ่านหลักหรือข้อมูลดิบของคุณ",
-      done_btn: "เสร็จสิ้น"
+      done_btn: "เสร็จสิ้น",
+      reused_passwords_banner_count: "{count} บัญชีใช้รหัสผ่านซ้ำกัน",
+      dup_usernames_banner_count: "{count} บัญชีใช้ชื่อผู้ใช้ซ้ำกัน",
+      inspect_groups: "ดูกลุ่มที่ซ้ำ",
+      badge_passkey: "พาสคีย์",
+      badge_reused: "ซ้ำ",
+      badge_reused_title: "รหัสผ่านซ้ำกับ {count} บัญชี",
+      badge_shared: "ซ้ำ",
+      badge_shared_title: "ชื่อผู้ใช้ซ้ำกับ {count} บัญชี",
+      badge_weak: "อ่อน",
+      badge_weak_title: "รหัสผ่านอ่อน (< 10 ตัวอักษร)",
+      untitled: "ไม่มีชื่อรายการ",
+      item_not_found: "ไม่พบรายการ",
+      trash_banner_title: "รายการในถังขยะ:",
+      trash_banner_body: "ถูกลบชั่วคราวเมื่อ {date}",
+      copy_key: "คัดลอกคีย์",
+      card_cvv_short: "รหัส CVV",
+      attachments_count: "ไฟล์แนบเข้ารหัส ({count})",
+      aes_encrypted_badge: "เข้ารหัส AES-256-GCM",
+      download_decrypted_file: "ดาวน์โหลดไฟล์ที่ถอดรหัสแล้ว",
+      shared_username_alert: "ชื่อผู้ใช้ซ้ำ: ตรงกับ {count} บัญชีอื่น",
+      reused_pw_alert: "คำเตือนรหัสผ่านซ้ำ: ใช้ร่วมกับ {count} บัญชีอื่น",
+      accounts_sharing_pw: "บัญชีที่ใช้รหัสผ่านนี้ร่วมกัน:",
+      more_accounts_suffix: "+ อีก {count} บัญชี",
+      change_unique_pw_btn: "เปลี่ยน / สุ่มรหัสผ่านที่ไม่ซ้ำ",
+      click_inspect_item_title: "คลิกเพื่อดูและแก้ไขรายการนี้",
+      back_to_items: "กลับไปรายการ",
+      favorite: "รายการโปรด",
+      archive: "เก็บเข้าคลัง",
+      unarchive: "นำออกจากคลังเก็บ",
+      share_link: "แชร์ลิงก์",
+      share_link_title: "แชร์ลิงก์ใช้ครั้งเดียว (Au1Send)"
     }
   };
 
@@ -6220,9 +6281,9 @@
       banner.innerHTML = `
         <div style="display:flex; align-items:center; gap:6px;">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="1.8"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-          <span><strong>Reused Passwords</strong>: ${list.length} accounts share passwords</span>
+          <span><strong>${escapeHtml(t("reused_passwords"))}</strong>: ${escapeHtml(t("reused_passwords_banner_count", { count: list.length }))}</span>
         </div>
-        <button class="btn-secondary" style="font-size:10.5px; padding:2px 6px;" data-vault-action="open-health-reused">Inspect Groups</button>
+        <button class="btn-secondary" style="font-size:10.5px; padding:2px 6px;" data-vault-action="open-health-reused">${escapeHtml(t("inspect_groups"))}</button>
       `;
       container.appendChild(banner);
     } else if (activeCategory === "duplicate_usernames") {
@@ -6231,9 +6292,9 @@
       banner.innerHTML = `
         <div style="display:flex; align-items:center; gap:6px;">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#60a5fa" stroke-width="1.8"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
-          <span><strong>Duplicate Usernames</strong>: ${list.length} accounts share usernames</span>
+          <span><strong>${escapeHtml(t("duplicate_usernames"))}</strong>: ${escapeHtml(t("dup_usernames_banner_count", { count: list.length }))}</span>
         </div>
-        <button class="btn-secondary" style="font-size:10.5px; padding:2px 6px;" data-vault-action="open-health-users">Inspect Groups</button>
+        <button class="btn-secondary" style="font-size:10.5px; padding:2px 6px;" data-vault-action="open-health-users">${escapeHtml(t("inspect_groups"))}</button>
       `;
       container.appendChild(banner);
     }
@@ -6254,21 +6315,21 @@
       const sub = item.username || item.user || item.rpId || item.cardholder || (item.type || "Login");
 
       let badgesHtml = "";
-      if (item.type === "passkey") badgesHtml += `<span class="badge-chip passkey">Passkey</span>`;
+      if (item.type === "passkey") badgesHtml += `<span class="badge-chip passkey">${escapeHtml(t("badge_passkey"))}</span>`;
       if (item.totp) badgesHtml += `<span class="badge-chip totp">2FA</span>`;
       if (item.folder) badgesHtml += `<span class="badge-chip folder">${escapeHtml(item.folder)}</span>`;
 
       if (audit.reusedPassItemIds.has(item.id)) {
         const count = audit.passMap[item.password]?.length || 2;
-        badgesHtml += `<span class="badge-chip warning" title="Reused password across ${count} accounts"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="margin-right:2px;"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg><span class="badge-text-hide-narrow">Reused </span>${count}</span>`;
+        badgesHtml += `<span class="badge-chip warning" title="${escapeHtml(t("badge_reused_title", { count }))}"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="margin-right:2px;"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg><span class="badge-text-hide-narrow">${escapeHtml(t("badge_reused"))} </span>${count}</span>`;
       }
       if (audit.dupUserItemIds.has(item.id)) {
         const u = (item.username || item.user || "").trim().toLowerCase();
         const count = audit.userMap[u]?.length || 2;
-        badgesHtml += `<span class="badge-chip user-dup" title="Username used across ${count} accounts"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="margin-right:2px;"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><span class="badge-text-hide-narrow">Shared </span>${count}</span>`;
+        badgesHtml += `<span class="badge-chip user-dup" title="${escapeHtml(t("badge_shared_title", { count }))}"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="margin-right:2px;"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><span class="badge-text-hide-narrow">${escapeHtml(t("badge_shared"))} </span>${count}</span>`;
       }
       if (item.password && item.password.length > 0 && item.password.length < 10) {
-        badgesHtml += `<span class="badge-chip danger" title="Weak password (< 10 chars)"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="margin-right:2px;"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg><span class="badge-text-hide-narrow">Weak</span></span>`;
+        badgesHtml += `<span class="badge-chip danger" title="${escapeHtml(t("badge_weak_title"))}"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="margin-right:2px;"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg><span class="badge-text-hide-narrow">${escapeHtml(t("badge_weak"))}</span></span>`;
       }
 
       const favStar = item.favorite ? `<svg width="11" height="11" viewBox="0 0 24 24" fill="#eab308" stroke="#eab308"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>` : "";
@@ -6287,7 +6348,7 @@
         <div class="item-entry-badge-icon">${typeSvg}</div>
         <div class="item-entry-content">
           <div class="item-entry-header">
-            <span class="item-entry-title">${escapeHtml(item.title || "Untitled")}</span>
+            <span class="item-entry-title">${escapeHtml(item.title || t("untitled"))}</span>
             ${favStar}
           </div>
           <div class="item-entry-sub">${escapeHtml(sub)}</div>
@@ -6365,7 +6426,7 @@
     detailRenderedItemId = id || null;
     const item = vaultItems.find(i => i.id === id);
     if (!item) {
-      pane.innerHTML = `<div style="margin:auto;text-align:center;color:var(--text-dim);font-size:13px;">Item not found</div>`;
+      pane.innerHTML = `<div style="margin:auto;text-align:center;color:var(--text-dim);font-size:13px;">${escapeHtml(t("item_not_found"))}</div>`;
       return;
     }
 
@@ -6374,9 +6435,10 @@
 
     let trashBannerHtml = "";
     if (item.trashed) {
+      const trashedDate = new Date(item.trashed_at || Date.now()).toLocaleDateString();
       trashBannerHtml = `
         <div class="trash-banner">
-          <div><strong>Item in Trash:</strong> Soft-deleted on ${new Date(item.trashed_at || Date.now()).toLocaleDateString()}.</div>
+          <div><strong>${escapeHtml(t("trash_banner_title"))}</strong> ${escapeHtml(t("trash_banner_body", { date: trashedDate }))}</div>
           <div style="display:flex; gap:6px;">
             <button class="btn-primary" style="font-size:11px;" data-detail-action="restore" data-item-id="${safeItemId}">${escapeHtml(t("restore"))}</button>
             <button class="btn-secondary" style="font-size:11px; color:var(--rose);" data-detail-action="delete-permanent" data-item-id="${safeItemId}">${escapeHtml(t("purge_selected"))}</button>
@@ -6402,15 +6464,15 @@
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
               <span>${secs}s</span>
             </div>
-            <button class="btn-action-sm" id="btnToggleDetailTotp" data-detail-action="toggle-totp" data-item-id="${safeItemId}" title="Reveal / Mask OTP" aria-label="Reveal OTP">
+            <button class="btn-action-sm" id="btnToggleDetailTotp" data-detail-action="toggle-totp" data-item-id="${safeItemId}" title="${escapeHtml(t("reveal"))} / ${escapeHtml(t("mask"))}" aria-label="${escapeHtml(t("reveal"))}">
               <span class="action-text">${escapeHtml(t("reveal"))}</span>
             </button>
-            <button class="btn-primary btn-action-sm" data-detail-action="copy" data-copy-idx="${otpCopyIdx}" title="Copy OTP Code" aria-label="Copy OTP">
+            <button class="btn-primary btn-action-sm" data-detail-action="copy" data-copy-idx="${otpCopyIdx}" title="${escapeHtml(t("copy_otp"))}" aria-label="${escapeHtml(t("copy_otp"))}">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
               <span class="action-text">${escapeHtml(t("copy_otp"))}</span>
             </button>
-            <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${totpSecretCopyIdx}" title="Copy TOTP Secret Key" aria-label="Copy TOTP Secret">
-              <span class="action-text">${escapeHtml(t("copy"))} Key</span>
+            <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${totpSecretCopyIdx}" title="${escapeHtml(t("copy"))} ${escapeHtml(t("totp_secret_label"))}" aria-label="${escapeHtml(t("copy"))} ${escapeHtml(t("totp_secret_label"))}">
+              <span class="action-text">${escapeHtml(t("copy_key"))}</span>
             </button>
           </div>
         </div>
@@ -6448,14 +6510,14 @@
     } else if (item.type === "card") {
       const chCopyIdx = registerDetailCopy(item.cardholder || "", t("cardholder"));
       const cnCopyIdx = registerDetailCopy(item.cardNumber || "", t("card_number"));
-      const cvvCopyIdx = registerDetailCopy(item.cardCvv || "", "CVV");
+      const cvvCopyIdx = registerDetailCopy(item.cardCvv || "", t("card_cvv_short"));
       contentHtml = `
         <div class="fields-section">
           <div class="field-row">
             <span class="field-label">${escapeHtml(t("cardholder"))}</span>
             <div class="field-value">
               <span class="field-text">${escapeHtml(item.cardholder || "")}</span>
-              <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${chCopyIdx}" title="Copy Cardholder" aria-label="Copy Cardholder">
+              <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${chCopyIdx}" title="${escapeHtml(t("copy"))} ${escapeHtml(t("cardholder"))}" aria-label="${escapeHtml(t("copy"))} ${escapeHtml(t("cardholder"))}">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                 <span class="action-text">${escapeHtml(t("copy"))}</span>
               </button>
@@ -6466,10 +6528,10 @@
             <div class="field-value">
               <span class="field-text" id="cardNumberMaskedVal" style="font-family:monospace;">••••••••••••</span>
               <div class="field-actions">
-                <button class="btn-action-sm" id="btnToggleDetailCardNum" data-detail-action="toggle-card-num" data-item-id="${safeItemId}" title="Reveal Card Number" aria-label="Reveal Card Number">
+                <button class="btn-action-sm" id="btnToggleDetailCardNum" data-detail-action="toggle-card-num" data-item-id="${safeItemId}" title="${escapeHtml(t("reveal"))} ${escapeHtml(t("card_number"))}" aria-label="${escapeHtml(t("reveal"))} ${escapeHtml(t("card_number"))}">
                   <span class="action-text">${escapeHtml(t("reveal"))}</span>
                 </button>
-                <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${cnCopyIdx}" title="Copy Card Number" aria-label="Copy Card Number">
+                <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${cnCopyIdx}" title="${escapeHtml(t("copy"))} ${escapeHtml(t("card_number"))}" aria-label="${escapeHtml(t("copy"))} ${escapeHtml(t("card_number"))}">
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                   <span class="action-text">${escapeHtml(t("copy"))}</span>
                 </button>
@@ -6487,10 +6549,10 @@
             <div class="field-value">
               <span class="field-text" id="cardCvvMaskedVal" style="font-family:monospace;">•••</span>
               <div class="field-actions">
-                <button class="btn-action-sm" id="btnToggleDetailCardCvv" data-detail-action="toggle-card-cvv" data-item-id="${safeItemId}" title="Reveal CVV" aria-label="Reveal CVV">
+                <button class="btn-action-sm" id="btnToggleDetailCardCvv" data-detail-action="toggle-card-cvv" data-item-id="${safeItemId}" title="${escapeHtml(t("reveal"))} ${escapeHtml(t("card_cvv_short"))}" aria-label="${escapeHtml(t("reveal"))} ${escapeHtml(t("card_cvv_short"))}">
                   <span class="action-text">${escapeHtml(t("reveal"))}</span>
                 </button>
-                <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${cvvCopyIdx}" title="Copy CVV" aria-label="Copy CVV">
+                <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${cvvCopyIdx}" title="${escapeHtml(t("copy"))} ${escapeHtml(t("card_cvv_short"))}" aria-label="${escapeHtml(t("copy"))} ${escapeHtml(t("card_cvv_short"))}">
                   <span class="action-text">${escapeHtml(t("copy"))}</span>
                 </button>
               </div>
@@ -6517,15 +6579,15 @@
           <div class="field-audit-alert info">
             <div class="audit-alert-header">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#60a5fa" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
-              <span>Shared Username: ชื่อผู้ใช้นี้ตรงกับ ${others.length} บัญชีอื่น</span>
+              <span>${escapeHtml(t("shared_username_alert", { count: others.length }))}</span>
             </div>
             <div class="audit-related-list" style="max-height: 120px; overflow-y: auto;">
               ${previewOthers.map(m => `
-                <button class="btn-related-item" data-detail-action="select-item" data-item-id="${escapeHtml(m.id)}" title="คลิกเพื่อไปดูบัญชีนี้">
+                <button class="btn-related-item" data-detail-action="select-item" data-item-id="${escapeHtml(m.id)}" title="${escapeHtml(t("click_inspect_item_title"))}">
                   <span>${escapeHtml(m.title)}</span> ↗
                 </button>
               `).join("")}
-              ${remCount > 0 ? `<span class="badge-chip folder" style="cursor:default; align-self:center; font-size:10px; padding:3px 6px;">+ อีก ${remCount} บัญชี</span>` : ""}
+              ${remCount > 0 ? `<span class="badge-chip folder" style="cursor:default; align-self:center; font-size:10px; padding:3px 6px;">${escapeHtml(t("more_accounts_suffix", { count: remCount }))}</span>` : ""}
             </div>
           </div>
         `;
@@ -6540,24 +6602,24 @@
           <div class="field-audit-alert warning">
             <div class="audit-alert-header">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-              <span>Reused Password Warning: รหัสผ่านนี้ซ้ำกับ ${others.length} บัญชีอื่น</span>
+              <span>${escapeHtml(t("reused_pw_alert", { count: others.length }))}</span>
             </div>
             <div style="font-size:11px; color:var(--text-muted); margin-bottom:4px;">
-              บัญชีที่ใช้รหัสผ่านนี้ร่วมกัน:
+              ${escapeHtml(t("accounts_sharing_pw"))}
             </div>
             <div class="audit-related-list" style="max-height: 120px; overflow-y: auto;">
               ${previewOthers.map(m => `
-                <button class="btn-related-item" data-detail-action="select-item" data-item-id="${escapeHtml(m.id)}" title="คลิกเพื่อไปดูและแก้ไขรายการนี้">
+                <button class="btn-related-item" data-detail-action="select-item" data-item-id="${escapeHtml(m.id)}" title="${escapeHtml(t("click_inspect_item_title"))}">
                   <span>${escapeHtml(m.title)}</span>
-                  <span style="opacity:0.6; font-size:10px;">(${escapeHtml(m.username || 'no user')})</span> ↗
+                  <span style="opacity:0.6; font-size:10px;">(${escapeHtml(m.username || "no user")})</span> ↗
                 </button>
               `).join("")}
-              ${remCount > 0 ? `<span class="badge-chip warning" style="cursor:default; align-self:center; font-size:10px; padding:3px 6px;">+ อีก ${remCount} บัญชี</span>` : ""}
+              ${remCount > 0 ? `<span class="badge-chip warning" style="cursor:default; align-self:center; font-size:10px; padding:3px 6px;">${escapeHtml(t("more_accounts_suffix", { count: remCount }))}</span>` : ""}
             </div>
             <div style="margin-top:8px;">
               <button class="btn-primary" style="font-size:11px; padding:5px 12px; display:inline-flex; align-items:center; gap:6px;" data-detail-action="edit-item" data-item-id="${safeItemId}">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
-                <span>Change / Generate Unique Password</span>
+                <span>${escapeHtml(t("change_unique_pw_btn"))}</span>
               </button>
             </div>
           </div>
@@ -6653,9 +6715,9 @@
           <div style="padding: 12px 18px 6px 18px; font-size:11px; font-weight:700; color:var(--text-dim); text-transform:uppercase; display:flex; justify-content:space-between; align-items:center;">
             <div style="display:flex; align-items:center; gap:6px;">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
-              <span>Encrypted Attachments (${item.attachments.length})</span>
+              <span>${escapeHtml(t("attachments_count", { count: item.attachments.length }))}</span>
             </div>
-            <span class="badge-chip folder" style="font-size:10px; padding:2px 6px;">AES-256-GCM Encrypted</span>
+            <span class="badge-chip folder" style="font-size:10px; padding:2px 6px;">${escapeHtml(t("aes_encrypted_badge"))}</span>
           </div>
           <div style="padding: 10px 18px 14px 18px; display:flex; flex-direction:column; gap:8px;">
             ${item.attachments.map((att, idx) => `
@@ -6667,9 +6729,9 @@
                   <div class="attachment-name" title="${escapeHtml(att.name || "attachment")}">${escapeHtml(att.name || "attachment")}</div>
                   <div class="attachment-size">${formatFileSize(att.size || 0)}</div>
                 </div>
-                <button class="btn-primary btn-action-sm" data-detail-action="download-attachment" data-item-id="${safeItemId}" data-att-idx="${idx}" title="Download Decrypted File" aria-label="Download File">
+                <button class="btn-primary btn-action-sm" data-detail-action="download-attachment" data-item-id="${safeItemId}" data-att-idx="${idx}" title="${escapeHtml(t("download_decrypted_file"))}" aria-label="${escapeHtml(t("download"))}">
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-                  <span class="action-text">Download</span>
+                  <span class="action-text">${escapeHtml(t("download"))}</span>
                 </button>
               </div>
             `).join("")}
@@ -6682,19 +6744,19 @@
     if (item.notes && item.type !== "note") {
       notesSectionHtml = `
         <div class="fields-section" style="margin-top: 14px; padding: 14px 18px;">
-          <div style="font-size:11px; font-weight:700; color:var(--text-dim); text-transform:uppercase; margin-bottom:8px;">Secure Notes / Recovery Codes</div>
+          <div style="font-size:11px; font-weight:700; color:var(--text-dim); text-transform:uppercase; margin-bottom:8px;">${escapeHtml(t("notes_recovery_label"))}</div>
           <div style="font-size:12.5px; line-height:1.6; white-space:pre-wrap; word-break:break-word; color:var(--text-main);">${escapeHtml(item.notes)}</div>
         </div>
       `;
     }
 
     const starColor = item.favorite ? "#eab308" : "var(--text-muted)";
-    const archiveLabel = item.archived ? "Unarchive" : "Archive";
+    const archiveLabel = t(item.archived ? "unarchive" : "archive");
 
     pane.innerHTML = `
       <button class="btn-secondary mobile-back-btn" data-detail-action="close-mobile">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="15 18 9 12 15 6"/></svg>
-        <span>Back to Items</span>
+        <span>${escapeHtml(t("back_to_items"))}</span>
       </button>
 
       ${trashBannerHtml}
@@ -6703,29 +6765,29 @@
         <div class="hero-title-group">
           <div class="hero-avatar">${typeSvg}</div>
           <div class="hero-info">
-            <h2>${escapeHtml(item.title || "Untitled")}</h2>
+            <h2>${escapeHtml(item.title || t("untitled"))}</h2>
             <p>${escapeHtml(item.username || item.user || item.rpId || item.category || "")}</p>
           </div>
         </div>
         <div class="hero-actions">
-          <button class="btn-icon" data-detail-action="toggle-favorite" data-item-id="${safeItemId}" title="Favorite" aria-label="Favorite">
+          <button class="btn-icon" data-detail-action="toggle-favorite" data-item-id="${safeItemId}" title="${escapeHtml(t("favorite"))}" aria-label="${escapeHtml(t("favorite"))}">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="${item.favorite ? "#eab308" : "none"}" stroke="${starColor}" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
           </button>
-          <button class="btn-secondary btn-responsive-action" data-detail-action="toggle-archive" data-item-id="${safeItemId}" title="${archiveLabel}" aria-label="${archiveLabel}">
+          <button class="btn-secondary btn-responsive-action" data-detail-action="toggle-archive" data-item-id="${safeItemId}" title="${escapeHtml(archiveLabel)}" aria-label="${escapeHtml(archiveLabel)}">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></svg>
-            <span class="action-text">${archiveLabel}</span>
+            <span class="action-text">${escapeHtml(archiveLabel)}</span>
           </button>
-          <button class="btn-secondary btn-responsive-action" data-detail-action="edit-item" data-item-id="${safeItemId}" title="Edit Item" aria-label="Edit Item">
+          <button class="btn-secondary btn-responsive-action" data-detail-action="edit-item" data-item-id="${safeItemId}" title="${escapeHtml(t("edit"))}" aria-label="${escapeHtml(t("edit"))}">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
-            <span class="action-text">Edit</span>
+            <span class="action-text">${escapeHtml(t("edit"))}</span>
           </button>
-          <button class="btn-secondary btn-responsive-action" data-detail-action="open-send" data-item-id="${safeItemId}" title="Share One-Time Link (Au1Send)" aria-label="Share One-Time Link">
+          <button class="btn-secondary btn-responsive-action" data-detail-action="open-send" data-item-id="${safeItemId}" title="${escapeHtml(t("share_link_title"))}" aria-label="${escapeHtml(t("share_link_title"))}">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
-            <span class="action-text">Share Link</span>
+            <span class="action-text">${escapeHtml(t("share_link"))}</span>
           </button>
-          <button class="btn-secondary btn-responsive-action" style="color:var(--rose);" data-detail-action="soft-delete" data-item-id="${safeItemId}" title="Delete Item" aria-label="Delete Item">
+          <button class="btn-secondary btn-responsive-action" style="color:var(--rose);" data-detail-action="soft-delete" data-item-id="${safeItemId}" title="${escapeHtml(t("delete"))}" aria-label="${escapeHtml(t("delete"))}">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>
-            <span class="action-text">Delete</span>
+            <span class="action-text">${escapeHtml(t("delete"))}</span>
           </button>
         </div>
       </div>

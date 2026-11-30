@@ -461,7 +461,7 @@ function createPopupHarness({ localStorageInitial = {} } = {}) {
   };
 }
 
-function createAutofillHarness({ origin = "http://localhost:8765", href = "http://localhost:8765/login" } = {}) {
+function createAutofillHarness({ origin = "http://localhost:8765", href = "http://localhost:8765/login", hostname = null } = {}) {
   const byId = new Map();
   const appendedToBody = [];
   const sentMessages = [];
@@ -501,7 +501,7 @@ function createAutofillHarness({ origin = "http://localhost:8765", href = "http:
 
   const windowMock = {
     location: {
-      hostname: new URL(href).hostname,
+      hostname: hostname ?? new URL(href).hostname,
       port: new URL(href).port,
       protocol: new URL(href).protocol,
       origin,
@@ -577,11 +577,12 @@ function createAutofillHarness({ origin = "http://localhost:8765", href = "http:
   };
 
   const code = fs.readFileSync(path.join(repoRoot, "extension/scripts/autofill.js"), "utf8");
-  const wrapped = code.replace(/\}\)\(\);\s*$/, "  window.__testExports = { showSmartSaveBanner, toggleDropdown, showInlineToast };\n})();");
+  const wrapped = code.replace(/\}\)\(\);\s*$/, "  window.__testExports = { showSmartSaveBanner, toggleDropdown, showInlineToast, AU1_AF_I18N };\n})();");
   vm.runInNewContext(wrapped, sandbox, { filename: "extension/scripts/autofill.js" });
 
   return {
     exports: windowMock.__testExports,
+    windowMock,
     byId,
     appendedToBody,
     sentMessages,
@@ -2541,6 +2542,212 @@ async function main() {
     const enBanner = af.byId.get("au1-save-banner");
     assert.ok(enBanner.innerHTML.includes("Save Password to Au1Password?"));
     assert.ok(enBanner.innerHTML.includes("Never"));
+  });
+
+  await test("autofill: dropdown localizes th/en strings, escapes hostile host, and keeps AU1_AF_I18N parity", async () => {
+    const hostileHost = 'evil"><img src=x onerror=alert(1)>.example';
+    const af = createAutofillHarness({
+      origin: "https://shop.example",
+      href: "https://shop.example/login",
+      hostname: hostileHost
+    });
+
+    const afDict = af.exports.AU1_AF_I18N;
+    assert.deepEqual(
+      Object.keys(afDict.en).sort(),
+      Object.keys(afDict.th).sort(),
+      "AU1_AF_I18N.en and AU1_AF_I18N.th must have 100% key parity"
+    );
+
+    const openDropdownFresh = () => {
+      af.exports.toggleDropdown(makeMockElement("input"), makeMockElement("div"));
+      const dd = af.appendedToBody[af.appendedToBody.length - 1];
+      // Close activeDropdown so next toggleDropdown opens a fresh one
+      af.exports.toggleDropdown(makeMockElement("input"), makeMockElement("div"));
+      return dd;
+    };
+
+    af.chromeMock.storage.local.set({ extLang: "th" });
+
+    // 1. Locked / offline state in Thai
+    af.setRuntimeLastError(null);
+    af.setSendMessageResponder((_msg, cb) => cb({ success: false }));
+    const ddLockedTh = openDropdownFresh();
+    assert.equal(ddLockedTh.innerHTML.includes("Vault Locked or Offline"), false, "Locked title must be localized in th");
+    assert.equal(ddLockedTh.innerHTML.includes("Open Au1Password extension icon"), false, "Locked detail must be localized in th");
+    assert.ok(ddLockedTh.innerHTML.includes("คลังถูกล็อกหรือออฟไลน์"), `Expected Thai locked title, got: ${ddLockedTh.innerHTML}`);
+    assert.ok(ddLockedTh.innerHTML.includes("เปิดไอคอนส่วนขยาย Au1Password"), `Expected Thai unlock hint, got: ${ddLockedTh.innerHTML}`);
+
+    // 2. Runtime connection error in Thai with escaped error message
+    af.setRuntimeLastError({ message: "<svg onload=alert(1)>" });
+    af.setSendMessageResponder((_msg, cb) => cb(undefined));
+    const ddConnErrTh = openDropdownFresh();
+    assert.equal(ddConnErrTh.innerHTML.includes("Extension Connection Error"), false, "Connection error title must be localized in th");
+    assert.ok(ddConnErrTh.innerHTML.includes("&lt;svg onload=alert(1)&gt;"));
+    assert.equal(ddConnErrTh.innerHTML.includes("<svg onload"), false);
+
+    // 3. Empty matched items in Thai with hostile host escaped
+    af.setRuntimeLastError(null);
+    af.setSendMessageResponder((_msg, cb) => cb({ success: true, matched: [] }));
+    const ddEmptyTh = openDropdownFresh();
+    assert.equal(ddEmptyTh.innerHTML.includes("No logins for"), false, "Empty logins header must be localized in th");
+    assert.equal(ddEmptyTh.innerHTML.includes("Add an item in Au1Password with URL"), false, "Empty logins hint must be localized in th");
+    assert.equal(ddEmptyTh.innerHTML.includes("<img src=x"), false, "Host must be HTML-escaped in dd.innerHTML");
+    assert.ok(ddEmptyTh.innerHTML.includes("&lt;img src=x onerror=alert(1)&gt;.example"), "Escaped host expected in empty dropdown");
+    assert.ok(ddEmptyTh.innerHTML.includes("ไม่พบข้อมูลเข้าสู่ระบบสำหรับ"), `Expected Thai no-logins heading, got: ${ddEmptyTh.innerHTML}`);
+
+    // 4. Matched items list header, Untitled, No username in Thai
+    af.setSendMessageResponder((_msg, cb) => cb({
+      success: true,
+      matched: [
+        { id: "af-1", title: "", username: "" },
+        { id: "af-2", title: "KBank", username: "alice" }
+      ]
+    }));
+    const ddListTh = openDropdownFresh();
+    assert.equal(ddListTh.innerHTML.includes("Au1Password Logins (2)"), false, "Dropdown header must be localized in th");
+    assert.ok(ddListTh.innerHTML.includes("บัญชี Au1Password (2)"), `Expected Thai logins header, got: ${ddListTh.innerHTML}`);
+    const thRowsHtml = ddListTh.children.map(c => c.innerHTML).join("\n");
+    assert.equal(thRowsHtml.includes("Untitled"), false, "Untitled fallback must be localized in th");
+    assert.equal(thRowsHtml.includes("No username"), false, "No username fallback must be localized in th");
+    assert.ok(thRowsHtml.includes("ไม่มีชื่อรายการ"), "Expected Thai untitled fallback");
+    assert.ok(thRowsHtml.includes("ไม่มีชื่อผู้ใช้"), "Expected Thai no-username fallback");
+
+    // 5. Switch back to English and verify escaped host & English strings
+    af.chromeMock.storage.local.set({ extLang: "en" });
+    af.setSendMessageResponder((_msg, cb) => cb({ success: true, matched: [] }));
+    const ddEmptyEn = openDropdownFresh();
+    assert.ok(ddEmptyEn.innerHTML.includes("No logins for evil&quot;&gt;&lt;img src=x onerror=alert(1)&gt;.example"));
+    assert.ok(ddEmptyEn.innerHTML.includes("Add an item in Au1Password with URL containing this domain."));
+  });
+
+  await test("popup & web i18n: auto-lock options, status toasts, drawer copy labels & 100% key parity across AU1_AF_I18N, EXT_I18N, and Web I18N", async () => {
+    const pop = createPopupHarness();
+    const autoLockSel = pop.getEl("settingAutoLockMins");
+    autoLockSel.options = ["5", "15", "30", "60", "0"].map(v => {
+      const opt = makeMockElement("option");
+      opt.value = v;
+      opt.textContent = v;
+      return opt;
+    });
+
+    // Check 100% key parity across all three i18n dictionaries
+    const afHarness = createAutofillHarness({ origin: "https://shop.example", href: "https://shop.example/login" });
+    const afDict = afHarness.exports.AU1_AF_I18N;
+    const extDict = vm.runInContext("EXT_I18N", pop.sandbox);
+    const indexHtml = fs.readFileSync(path.join(repoRoot, "app/index.html"), "utf8");
+    const webMatch = indexHtml.match(/const I18N = (\{[\s\S]*?\n  \});\n\n  function t\(/);
+    assert.ok(webMatch, "Could not locate const I18N in app/index.html");
+    const webCtx = {};
+    vm.runInNewContext(`this.__WEB_I18N = ${webMatch[1]};`, webCtx);
+    const webDict = webCtx.__WEB_I18N;
+
+    for (const [name, dict] of [["AU1_AF_I18N", afDict], ["EXT_I18N", extDict], ["Web I18N", webDict]]) {
+      const enKeys = Object.keys(dict.en).sort();
+      const thKeys = Object.keys(dict.th).sort();
+      assert.deepEqual(enKeys, thKeys, `${name} en/th key mismatch`);
+      for (const k of enKeys) {
+        assert.ok(typeof dict.en[k] === "string" && dict.en[k].length > 0, `${name}.en.${k} must be non-empty string`);
+        assert.ok(typeof dict.th[k] === "string" && dict.th[k].length > 0, `${name}.th.${k} must be non-empty string`);
+      }
+    }
+
+    // 1. Auto-lock select options switch cleanly between th and en
+    pop.sandbox.setPopupLanguage("th");
+    assert.ok(autoLockSel.options[0].textContent.includes("5 นาที"), `Expected Thai 5-min option, got: ${autoLockSel.options[0].textContent}`);
+    assert.ok(autoLockSel.options[1].textContent.includes("15 นาที"), `Expected Thai 15-min default option, got: ${autoLockSel.options[1].textContent}`);
+    assert.ok(autoLockSel.options[4].textContent.includes("เบราว์เซอร์"), `Expected Thai restart option, got: ${autoLockSel.options[4].textContent}`);
+
+    pop.sandbox.setPopupLanguage("en");
+    assert.equal(autoLockSel.options[0].textContent, "5 minutes");
+    assert.equal(autoLockSel.options[1].textContent, "15 minutes (Default)");
+    assert.equal(autoLockSel.options[4].textContent, "On browser restart (Never timeout)");
+
+    // 2. Auto-lock, server-URL, session-expired error & drawer copy/generator toasts in Thai
+    pop.sandbox.setPopupLanguage("th");
+    const toastEl = pop.getEl("toast");
+
+    pop.setSendMessageResponder((msg, cb) => {
+      if (msg.action === "setAutoLockMins") return cb({ success: true, autoLockMins: msg.autoLockMins });
+      if (msg.action === "setServerUrl") return cb({ success: true, serverUrl: msg.serverUrl });
+      if (msg.action === "getStatus") return cb({ success: true, data: { unlocked: true, mode: "multi_user", user_count: 1 } });
+      if (msg.action === "getItems") return cb({ success: false });
+      return cb({ success: false });
+    });
+
+    autoLockSel.value = "30";
+    autoLockSel.dispatchEvent({ type: "change" });
+    assert.ok(toastEl.textContent.includes("30 นาที"), `Expected Thai auto-lock 30m toast, got: ${toastEl.textContent}`);
+
+    autoLockSel.value = "0";
+    autoLockSel.dispatchEvent({ type: "change" });
+    assert.ok(toastEl.textContent.includes("เบราว์เซอร์"), `Expected Thai auto-lock restart toast, got: ${toastEl.textContent}`);
+
+    pop.getEl("btnPresetCloud").click();
+    assert.ok(toastEl.textContent.includes("Render"), `Expected Thai cloud preset toast, got: ${toastEl.textContent}`);
+    assert.equal(toastEl.textContent.includes("Switched to Render Cloud Server"), false);
+
+    pop.getEl("btnPresetLocal").click();
+    assert.ok(toastEl.textContent.includes("8765"), `Expected Thai local preset toast, got: ${toastEl.textContent}`);
+    assert.equal(toastEl.textContent.includes("Switched to Local Daemon"), false);
+
+    pop.getEl("settingServerUrl").value = "https://vault.example.th";
+    pop.getEl("btnSaveServerUrl").click();
+    assert.ok(toastEl.textContent.includes("https://vault.example.th") && !toastEl.textContent.includes("Server updated:"), `Expected Thai server updated toast, got: ${toastEl.textContent}`);
+
+    // Failure variants in Thai
+    pop.setSendMessageResponder((msg, cb) => {
+      if (msg.action === "setAutoLockMins") return cb({ success: false });
+      if (msg.action === "setServerUrl") return cb({ success: false });
+      if (msg.action === "getStatus") return cb({ success: true, data: { unlocked: true, mode: "multi_user", user_count: 1 } });
+      if (msg.action === "getItems") return cb({ success: false });
+      return cb({ success: false });
+    });
+    autoLockSel.value = "15";
+    autoLockSel.dispatchEvent({ type: "change" });
+    assert.equal(toastEl.textContent.includes("Failed to update auto-lock timeout"), false, "Auto-lock error toast must be localized in th");
+
+    pop.getEl("settingServerUrl").value = "https://bad.example.th";
+    pop.getEl("btnSaveServerUrl").click();
+    assert.equal(toastEl.textContent.includes("Invalid server URL"), false, "Server URL error toast must be localized in th");
+
+    pop.sandbox.loadVaultData();
+    assert.equal(pop.getEl("popupUnlockError").textContent.includes("Vault session expired"), false, "Session expired error must be localized in th");
+
+    // Edit drawer copy arguments & Thai mnemonic toast
+    pop.getEl("editUsername").value = "";
+    pop.getEl("btnCopyEditUser").click();
+    assert.ok(toastEl.textContent.includes("ชื่อผู้ใช้"), `Expected Thai Username empty-copy label, got: ${toastEl.textContent}`);
+
+    pop.getEl("editUsername").value = "alice";
+    pop.getEl("btnCopyEditUser").click();
+    await new Promise(r => setTimeout(r, 10));
+    assert.ok(toastEl.textContent.includes("ชื่อผู้ใช้"), `Expected Thai Username copied toast, got: ${toastEl.textContent}`);
+
+    pop.getEl("editPassword").value = "";
+    pop.getEl("btnCopyEditPass").click();
+    assert.ok(toastEl.textContent.includes("รหัสผ่าน"), `Expected Thai Password empty-copy label, got: ${toastEl.textContent}`);
+
+    pop.getEl("editTotp").value = "JBSWY3DPEHPK3PXP";
+    pop.getEl("btnCopyEditTotp").click();
+    await new Promise(r => setTimeout(r, 10));
+    assert.ok(toastEl.textContent.includes("รหัส 2FA"), `Expected Thai 2FA Code copied toast, got: ${toastEl.textContent}`);
+
+    pop.getEl("btnGenInlinePass").click();
+    assert.equal(toastEl.textContent.includes("Generated Thai Mnemonic Password!"), false, "Inline generator toast must be localized in th");
+
+    // Recovery Key copy label in Thai
+    pop.setSendMessageResponder((msg, cb) => {
+      if (msg.action === "generateRecoveryKeyPair") return cb({ success: true, recoveryKeyString: "au1rk1_testkey12345" });
+      return cb({ success: false });
+    });
+    const recChk = pop.getEl("popupRegWithRecoveryChk");
+    recChk.checked = true;
+    recChk.dispatchEvent({ type: "change", target: recChk });
+    await new Promise(r => setTimeout(r, 20));
+    pop.getEl("btnCopyPopupRegRecKey").click();
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(toastEl.textContent.includes("Recovery Key"), false, `Expected localized Recovery Key copy label in th, got: ${toastEl.textContent}`);
   });
 
   console.log(`\nExtension Runtime QA Summary: ${passed} passed, ${failed} failed`);

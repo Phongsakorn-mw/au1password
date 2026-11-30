@@ -40,6 +40,13 @@
       err_site_changed: "Active website changed before autofill",
       err_no_fields: "No login fields found on page",
       err_autofill_failed: "Autofill failed on page",
+      err_ext_conn: "Extension Connection Error",
+      vault_locked_offline: "Vault Locked or Offline",
+      unlock_dropdown_hint: "Open Au1Password extension icon to unlock with Master Password.",
+      no_logins_for_host: "No logins for {host}",
+      add_item_domain_hint: "Add an item in Au1Password with URL containing this domain.",
+      dropdown_logins_header: "Au1Password Logins ({count})",
+      untitled: "Untitled",
       gen_password_btn: "⚡ Generate Password",
       gen_user_btn: "👤 User",
       gen_pw_filled: "Generated Strong Password & Filled",
@@ -63,6 +70,13 @@
       err_site_changed: "เว็บไซต์เปลี่ยนแปลงก่อนทำการกรอกอัตโนมัติ",
       err_no_fields: "ไม่พบช่องเข้าสู่ระบบบนหน้าเว็บนี้",
       err_autofill_failed: "ไม่สามารถกรอกข้อมูลบนหน้านี้ได้",
+      err_ext_conn: "การเชื่อมต่อส่วนขยายขัดข้อง",
+      vault_locked_offline: "คลังถูกล็อกหรือออฟไลน์",
+      unlock_dropdown_hint: "เปิดไอคอนส่วนขยาย Au1Password เพื่อปลดล็อกด้วยรหัสผ่านหลัก",
+      no_logins_for_host: "ไม่พบข้อมูลเข้าสู่ระบบสำหรับ {host}",
+      add_item_domain_hint: "เพิ่มรายการใน Au1Password ที่มี URL ของเว็บไซต์นี้",
+      dropdown_logins_header: "บัญชี Au1Password ({count})",
+      untitled: "ไม่มีชื่อรายการ",
       gen_password_btn: "⚡ สุ่มรหัสผ่าน",
       gen_user_btn: "👤 ชื่อผู้ใช้",
       gen_pw_filled: "สุ่มรหัสผ่านที่ปลอดภัยและกรอกแล้ว",
@@ -396,14 +410,14 @@
       dd.addEventListener("click", (e) => e.stopPropagation());
 
       if (runtimeErr || !res || !res.success) {
-        const errTitle = runtimeErr ? "Extension Connection Error" : "Vault Locked or Offline";
+        const errTitle = runtimeErr ? afT("err_ext_conn") : afT("vault_locked_offline");
         const errDetail = runtimeErr?.message
-          ? escapeHtml(runtimeErr.message)
-          : (res?.error ? escapeHtml(res.error) : "Open Au1Password extension icon to unlock with Master Password.");
+          ? runtimeErr.message
+          : (res?.error ? res.error : afT("unlock_dropdown_hint"));
         dd.innerHTML = `
           <div style="padding: 12px; text-align: center; color: #94a3b8;">
-            <div style="font-weight: 600; color: #f43f5e; margin-bottom: 4px;">${errTitle}</div>
-            <div style="font-size: 11px;">${errDetail}</div>
+            <div style="font-weight: 600; color: #f43f5e; margin-bottom: 4px;">${escapeHtml(errTitle)}</div>
+            <div style="font-size: 11px;">${escapeHtml(errDetail)}</div>
           </div>
         `;
         appendGeneratorControls(dd, input);
@@ -415,18 +429,18 @@
       if (items.length === 0) {
         dd.innerHTML = `
           <div style="padding: 12px; text-align: center; color: #94a3b8;">
-            <div style="font-weight: 500; margin-bottom: 4px;">No logins for ${host}</div>
-            <div style="font-size: 11px;">Add an item in Au1Password with URL containing this domain.</div>
+            <div style="font-weight: 500; margin-bottom: 4px;">${escapeHtml(afT("no_logins_for_host", { host }))}</div>
+            <div style="font-size: 11px;">${escapeHtml(afT("add_item_domain_hint"))}</div>
           </div>
         `;
         appendGeneratorControls(dd, input);
-      document.body.appendChild(dd);
+        document.body.appendChild(dd);
         return;
       }
 
       dd.innerHTML = `
         <div style="padding: 4px 8px 6px; font-size: 11px; font-weight: 600; color: #64748b; text-transform: uppercase; border-bottom: 1px solid #1e293b;">
-          Au1Password Logins (${items.length})
+          ${escapeHtml(afT("dropdown_logins_header", { count: Number(items.length) || 0 }))}
         </div>
       `;
 
@@ -449,7 +463,7 @@
           itemRow.style.background = "transparent";
         });
 
-        const sub = it.username || it.user || "No username";
+        const sub = it.username || it.user || afT("no_username");
         const hasTotp = !!it.totp;
 
         itemRow.innerHTML = `
@@ -462,7 +476,7 @@
             </svg>
           </div>
           <div style="flex: 1; min-width: 0;">
-            <div style="font-weight: 600; color: #f1f5f9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(it.title || "Untitled")}</div>
+            <div style="font-weight: 600; color: #f1f5f9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(it.title || afT("untitled"))}</div>
             <div style="font-size: 11.5px; color: #94a3b8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(sub)}</div>
           </div>
           ${hasTotp ? `<span style="font-size: 9px; padding: 2px 5px; background: rgba(59,130,246,0.18); color: #60a5fa; border-radius: 4px; font-weight: 700;">2FA</span>` : ""}

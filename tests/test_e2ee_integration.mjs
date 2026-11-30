@@ -1366,6 +1366,128 @@ with sqlite3.connect(${JSON.stringify(dbPath)}) as conn:
     assert.ok(enUi.detailHtml.includes("Copy"), "Expected English Copy button in detail pane");
     assert.equal(enUi.toastText, "Vault Locked");
   });
+
+  await test("Web Client QA Polish (Chromium): 100% I18N parity & TH/EN localization of health headers, badges, trash banner, card CVV, attachments, and zero inline onclick", async () => {
+    const { cdp } = browser;
+    const parity = await cdp.eval(`(() => {
+      const enKeys = Object.keys(I18N.en).sort();
+      const thKeys = Object.keys(I18N.th).sort();
+      return {
+        enOnly: enKeys.filter(k => !(k in I18N.th)),
+        thOnly: thKeys.filter(k => !(k in I18N.en)),
+        hasHideEn: "hide" in I18N.en
+      };
+    })()`);
+    assert.deepEqual(parity.enOnly, [], `Web I18N.en has keys missing from th: ${parity.enOnly.join(", ")}`);
+    assert.deepEqual(parity.thOnly, [], `Web I18N.th has keys missing from en: ${parity.thOnly.join(", ")}`);
+    assert.equal(parity.hasHideEn, false, "Unused en-only key 'hide' should be removed");
+
+    // Unlock fresh browser session as zk_rec_user1 with restored password
+    await cdp.eval(`
+      switchAuthTab("login");
+      document.getElementById("authUsernameInput").value = "zk_rec_user1";
+      document.getElementById("masterPasswordInput").value = "BrandNewMaster!2026Restored";
+      handleAuthSubmit();
+    `);
+    await cdp.waitFor("!isVaultLocked()");
+
+    // Seed items exercising reused password, duplicate username, weak password, card CVV, attachment, and trashed state
+    await cdp.eval(`
+      (async () => {
+        const nowSec = Math.floor(Date.now() / 1000);
+        vaultItems.push(
+          { id: "qa_dup_1", type: "login", title: "DupOne", username: "shared@user.th", password: "weak", url: "https://a.example", updated_at: nowSec },
+          { id: "qa_dup_2", type: "login", title: "DupTwo", username: "shared@user.th", password: "weak", url: "https://b.example", updated_at: nowSec },
+          {
+            id: "qa_card_1",
+            type: "card",
+            title: "ThaiBankCard",
+            cardholder: "Somchai",
+            cardNumber: "4111111111119999",
+            cardExp: "12/29",
+            cardCvv: "321",
+            attachments: [{ name: "recovery-doc.txt", size: 42, data: "dGVzdA==" }],
+            updated_at: nowSec
+          },
+          {
+            id: "qa_trash_1",
+            type: "login",
+            title: "TrashedLogin",
+            username: "old@user.th",
+            password: "StrongPassword!123",
+            trashed: true,
+            trashed_at: Date.now(),
+            updated_at: nowSec
+          }
+        );
+      })()
+    `);
+
+    // Check Thai rendering
+    await cdp.eval(`
+      (async () => {
+        setLanguage("th");
+        activeCategory = "reused_passwords";
+        renderVaultItems("");
+        window.__qaReusedTh = document.getElementById("vaultItemsContainer")?.innerHTML || "";
+        activeCategory = "duplicate_usernames";
+        renderVaultItems("");
+        window.__qaDupTh = document.getElementById("vaultItemsContainer")?.innerHTML || "";
+        activeCategory = "all";
+        renderVaultItems("");
+        window.__qaListTh = document.getElementById("vaultItemsContainer")?.innerHTML || "";
+        await renderItemDetail("qa_card_1");
+        window.__qaCardTh = document.getElementById("itemDetailPane")?.innerHTML || "";
+        await renderItemDetail("qa_trash_1");
+        window.__qaTrashTh = document.getElementById("itemDetailPane")?.innerHTML || "";
+      })()
+    `);
+    const thSnap = await cdp.eval(`({
+      reused: window.__qaReusedTh,
+      dup: window.__qaDupTh,
+      list: window.__qaListTh,
+      card: window.__qaCardTh,
+      trash: window.__qaTrashTh
+    })`);
+    assert.equal(thSnap.reused.includes("Inspect Groups"), false, "Inspect Groups button must be localized in th");
+    assert.equal(thSnap.reused.includes("accounts share passwords"), false, "Reused header must be localized in th");
+    assert.equal(thSnap.dup.includes("accounts share usernames"), false, "Duplicate usernames header must be localized in th");
+    assert.equal(thSnap.list.includes(">Reused <"), false, "Reused badge must be localized in th");
+    assert.equal(thSnap.list.includes(">Shared <"), false, "Shared badge must be localized in th");
+    assert.equal(thSnap.list.includes(">Weak<"), false, "Weak badge must be localized in th");
+    assert.equal(thSnap.card.includes("Encrypted Attachments (1)"), false, "Attachments header must be localized in th");
+    assert.equal(thSnap.card.includes("Copy Cardholder"), false, "Cardholder copy title must be localized in th");
+    assert.equal(thSnap.card.includes("Reveal CVV"), false, "CVV reveal title must be localized in th");
+    assert.equal(thSnap.trash.includes("Item in Trash:"), false, "Trash banner must be localized in th");
+    assert.equal(thSnap.trash.includes("Soft-deleted on"), false, "Trash soft-deleted text must be localized in th");
+
+    for (const htmlChunk of [thSnap.reused, thSnap.dup, thSnap.list, thSnap.card, thSnap.trash]) {
+      assert.equal(/\sonclick\s*=/i.test(htmlChunk), false, "Dynamically rendered Web DOM must have zero inline onclick");
+    }
+
+    // Check English rendering
+    await cdp.eval(`
+      (async () => {
+        setLanguage("en");
+        activeCategory = "reused_passwords";
+        renderVaultItems("");
+        window.__qaReusedEn = document.getElementById("vaultItemsContainer")?.innerHTML || "";
+        await renderItemDetail("qa_card_1");
+        window.__qaCardEn = document.getElementById("itemDetailPane")?.innerHTML || "";
+        await renderItemDetail("qa_trash_1");
+        window.__qaTrashEn = document.getElementById("itemDetailPane")?.innerHTML || "";
+      })()
+    `);
+    const enSnap = await cdp.eval(`({
+      reused: window.__qaReusedEn,
+      card: window.__qaCardEn,
+      trash: window.__qaTrashEn
+    })`);
+    assert.ok(enSnap.reused.includes("Inspect Groups"));
+    assert.ok(enSnap.reused.includes("accounts share passwords"));
+    assert.ok(enSnap.card.includes("Encrypted Attachments (1)"));
+    assert.ok(enSnap.trash.includes("Item in Trash:"));
+  });
 } finally {
   if (browser) await browser.cleanup();
   if (proxy) await proxy.close();

@@ -139,6 +139,25 @@ const EXT_I18N = {
     field_note_label: "Note",
     field_2fa_label: "2FA Code",
     field_bak_label: "Backup Codes",
+    field_username_label: "Username",
+    field_recovery_key_label: "Recovery Key",
+    field_gen_pw_label: "Generated Password",
+    err_session_expired: "Vault session expired. Please unlock again.",
+    autolock_opt_5: "5 minutes",
+    autolock_opt_15: "15 minutes (Default)",
+    autolock_opt_30: "30 minutes",
+    autolock_opt_60: "60 minutes",
+    autolock_opt_0: "On browser restart (Never timeout)",
+    autolock_update_failed: "Failed to update auto-lock timeout",
+    autolock_restart_toast: "Auto-lock: on browser restart",
+    autolock_set_toast: "Auto-lock set to {mins} min",
+    invalid_server_url: "Invalid server URL",
+    server_updated_toast: "Server updated: {url}",
+    switched_cloud_toast: "Switched to Render Cloud Server",
+    switched_local_toast: "Switched to Local Daemon (port 8765)",
+    err_http_url_only: "Only http:// and https:// URLs can be opened",
+    err_invalid_url: "Invalid URL",
+    gen_thai_pw_toast: "Generated Thai Mnemonic Password!",
     sync_card_title: "Cloud Auto-Sync",
     sync_checking_sub: "Checking cloud status…",
     sync_checking_badge: "Checking",
@@ -332,6 +351,25 @@ const EXT_I18N = {
     field_note_label: "บันทึก",
     field_2fa_label: "รหัส 2FA",
     field_bak_label: "รหัสสำรอง",
+    field_username_label: "ชื่อผู้ใช้",
+    field_recovery_key_label: "กุญแจกู้คืน",
+    field_gen_pw_label: "รหัสผ่านที่สุ่ม",
+    err_session_expired: "เซสชันคลังหมดอายุ กรุณาปลดล็อกใหม่อีกครั้ง",
+    autolock_opt_5: "5 นาที",
+    autolock_opt_15: "15 นาที (ค่าเริ่มต้น)",
+    autolock_opt_30: "30 นาที",
+    autolock_opt_60: "60 นาที",
+    autolock_opt_0: "เมื่อรีสตาร์ทเบราว์เซอร์ (ไม่หมดเวลา)",
+    autolock_update_failed: "อัปเดตระยะเวลาล็อกอัตโนมัติไม่สำเร็จ",
+    autolock_restart_toast: "ล็อกอัตโนมัติ: เมื่อรีสตาร์ทเบราว์เซอร์",
+    autolock_set_toast: "ตั้งค่าล็อกอัตโนมัติเป็น {mins} นาที",
+    invalid_server_url: "URL เซิร์ฟเวอร์ไม่ถูกต้อง",
+    server_updated_toast: "อัปเดตเซิร์ฟเวอร์แล้ว: {url}",
+    switched_cloud_toast: "สลับไปยังเซิร์ฟเวอร์คลาวด์ Render แล้ว",
+    switched_local_toast: "สลับไปยังเซิร์ฟเวอร์ในเครื่อง (พอร์ต 8765) แล้ว",
+    err_http_url_only: "สามารถเปิดได้เฉพาะลิงก์ http:// และ https:// เท่านั้น",
+    err_invalid_url: "URL ไม่ถูกต้อง",
+    gen_thai_pw_toast: "สุ่มรหัสผ่านช่วยจำภาษาไทยแล้ว!",
     sync_card_title: "ซิงค์ข้อมูลขึ้นคลาวด์อัตโนมัติ",
     sync_checking_sub: "กำลังตรวจสอบสถานะคลาวด์…",
     sync_checking_badge: "กำลังตรวจสอบ",
@@ -504,6 +542,19 @@ function applyPopupI18n() {
   setTxt("btnPresetLocal", "preset_local");
   setTxt("settingsAutoLockTitle", "settings_autolock_title");
   setTxt("settingsAutoLockLabel", "settings_autolock_label");
+  const autoLockSel = document.getElementById("settingAutoLockMins");
+  if (autoLockSel) {
+    const autoLockOptMap = {
+      "5": "autolock_opt_5",
+      "15": "autolock_opt_15",
+      "30": "autolock_opt_30",
+      "60": "autolock_opt_60",
+      "0": "autolock_opt_0"
+    };
+    Array.from(autoLockSel.options || []).forEach(opt => {
+      if (autoLockOptMap[opt.value]) opt.textContent = extT(autoLockOptMap[opt.value]);
+    });
+  }
   setTxt("popupSettingsRecWarn", "rec_warn_settings");
   setTxt("popupSettingsRecSavedText", "rec_saved_confirm");
   setTxt("btnCopyPopupSettingsRec", "copy");
@@ -2435,7 +2486,7 @@ function loadVaultData() {
           updateHealthMetrics();
           loadSyncStatus(true);
         } else {
-          showUnlockError(itemRes?.error || "Vault session expired. Please unlock again.");
+          showUnlockError(itemRes?.error || extT("err_session_expired"));
           setExtensionLockedState(true);
         }
       });
@@ -2519,7 +2570,7 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   document.getElementById("btnTogglePopupRegRecReveal")?.addEventListener("click", () => togglePopupInputReveal("popupRegRecoveryDisplay", "btnTogglePopupRegRecReveal"));
   document.getElementById("btnCopyPopupRegRecKey")?.addEventListener("click", () => {
-    if (popupPendingRegRecoveryKey) copyToClipboard(popupPendingRegRecoveryKey, "Recovery Key");
+    if (popupPendingRegRecoveryKey) copyToClipboard(popupPendingRegRecoveryKey, extT("field_recovery_key_label"));
   });
 
   document.getElementById("btnTogglePopup2faMode")?.addEventListener("click", togglePopup2faMode);
@@ -2562,7 +2613,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btnTogglePopupRecReveal")?.addEventListener("click", () => togglePopupInputReveal("popupRecKeyInput", "btnTogglePopupRecReveal"));
   document.getElementById("btnTogglePopupRecNewReveal")?.addEventListener("click", () => togglePopupInputReveal("popupRecNewKeyDisplay", "btnTogglePopupRecNewReveal"));
   document.getElementById("btnCopyPopupRecNewKey")?.addEventListener("click", () => {
-    if (popupRecStep2KeyString) copyToClipboard(popupRecStep2KeyString, "Recovery Key");
+    if (popupRecStep2KeyString) copyToClipboard(popupRecStep2KeyString, extT("field_recovery_key_label"));
   });
   document.getElementById("btnPopupRecVerify")?.addEventListener("click", () => {
     const errEl = document.getElementById("popupRecError");
@@ -2658,7 +2709,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btnPopupRotateRec")?.addEventListener("click", () => startPopupRecSettingsFlow("rotate"));
   document.getElementById("btnTogglePopupSettingsRecReveal")?.addEventListener("click", () => togglePopupInputReveal("popupSettingsRecDisplay", "btnTogglePopupSettingsRecReveal"));
   document.getElementById("btnCopyPopupSettingsRec")?.addEventListener("click", () => {
-    if (popupSettingsRecKeyString) copyToClipboard(popupSettingsRecKeyString, "Recovery Key");
+    if (popupSettingsRecKeyString) copyToClipboard(popupSettingsRecKeyString, extT("field_recovery_key_label"));
   });
   document.getElementById("btnCancelPopupSettingsRec")?.addEventListener("click", () => {
     popupSettingsRecMode = null;
@@ -2861,11 +2912,11 @@ document.addEventListener("DOMContentLoaded", () => {
       chrome.runtime.sendMessage({ action: "setAutoLockMins", autoLockMins: val }, (res) => {
         const runtimeErr = chrome.runtime.lastError;
         if (runtimeErr || !res || !res.success) {
-          showToast(res?.error || runtimeErr?.message || "Failed to update auto-lock timeout", true);
+          showToast(res?.error || runtimeErr?.message || extT("autolock_update_failed"), true);
           loadAutoLockSetting();
           return;
         }
-        showToast(val === 0 ? "Auto-lock: on browser restart" : `Auto-lock set to ${val} min`);
+        showToast(val === 0 ? extT("autolock_restart_toast") : extT("autolock_set_toast", { mins: val }));
       });
     });
   }
@@ -2886,17 +2937,17 @@ document.addEventListener("DOMContentLoaded", () => {
       chrome.runtime.sendMessage({ action: "setServerUrl", serverUrl: val }, (res) => {
         const runtimeErr = chrome.runtime.lastError;
         if (runtimeErr || !res || !res.success) {
-          showToast(res?.error || runtimeErr?.message || "Invalid server URL", true);
+          showToast(res?.error || runtimeErr?.message || extT("invalid_server_url"), true);
           loadVaultData();
           return;
         }
         updateServerUrlUI(res.serverUrl);
-        showToast(successMsg || `Server updated: ${res.serverUrl}`);
+        showToast(successMsg || extT("server_updated_toast", { url: res.serverUrl }));
         loadVaultData();
       });
     } else {
       updateServerUrlUI(val);
-      showToast(successMsg || `Server updated: ${val}`);
+      showToast(successMsg || extT("server_updated_toast", { url: val }));
     }
   }
 
@@ -2915,7 +2966,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const val = "https://au1password.onrender.com";
       const inp = document.getElementById("settingServerUrl");
       if (inp) inp.value = val;
-      applyServerUrlSetting(val, "Switched to Render Cloud Server");
+      applyServerUrlSetting(val, extT("switched_cloud_toast"));
     });
   }
 
@@ -2925,7 +2976,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const val = "http://127.0.0.1:8765";
       const inp = document.getElementById("settingServerUrl");
       if (inp) inp.value = val;
-      applyServerUrlSetting(val, "Switched to Local Daemon (port 8765)");
+      applyServerUrlSetting(val, extT("switched_local_toast"));
     });
   }
 
@@ -3032,11 +3083,11 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Copy buttons in Drawer
   document.getElementById("btnCopyEditUser").addEventListener("click", () => {
-    copyToClipboard(document.getElementById("editUsername").value, "Username");
+    copyToClipboard(document.getElementById("editUsername").value, extT("field_username_label"));
   });
 
   document.getElementById("btnCopyEditPass").addEventListener("click", () => {
-    copyToClipboard(document.getElementById("editPassword").value, "Password");
+    copyToClipboard(document.getElementById("editPassword").value, extT("field_pw_label"));
   });
 
   document.getElementById("btnOpenEditUrl").addEventListener("click", () => {
@@ -3047,19 +3098,19 @@ document.addEventListener("DOMContentLoaded", () => {
       const hasScheme = !isHostPort && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw);
       const parsed = new URL(hasScheme ? raw : `https://${raw}`);
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-        showToast("Only http:// and https:// URLs can be opened", true);
+        showToast(extT("err_http_url_only"), true);
         return;
       }
       window.open(parsed.href, "_blank", "noopener,noreferrer");
     } catch (e) {
-      showToast("Invalid URL", true);
+      showToast(extT("err_invalid_url"), true);
     }
   });
 
   document.getElementById("btnCopyEditTotp").addEventListener("click", async () => {
     const secret = document.getElementById("editTotp").value;
     const td = await getTotp(secret);
-    if (td) copyToClipboard(td.otp, "2FA Code");
+    if (td) copyToClipboard(td.otp, extT("field_2fa_label"));
   });
 
   // Inline Password Generator in Drawer
@@ -3068,7 +3119,7 @@ document.addEventListener("DOMContentLoaded", () => {
     document.getElementById("editPassword").value = newPass;
     document.getElementById("editPassword").type = "text";
     isPasswordVisible = true;
-    showToast("Generated Thai Mnemonic Password!");
+    showToast(extT("gen_thai_pw_toast"));
   });
 
   // Drawer TOTP reveal & live listener
@@ -3152,7 +3203,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   document.getElementById("btnGenCopy").addEventListener("click", () => {
     const val = document.getElementById("genResultOutput").value;
-    copyToClipboard(val, "Generated Password");
+    copyToClipboard(val, extT("field_gen_pw_label"));
   });
 
   // Shortcut from Generator -> Create Item

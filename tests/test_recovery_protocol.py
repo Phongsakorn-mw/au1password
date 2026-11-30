@@ -1192,6 +1192,163 @@ def run_tests():
             )
             assert dup_st == 409, f"Case-variant duplicate registration unexpectedly succeeded ({dup_st})"
 
+        def test_unified_pending_2fa_failure_budget():
+            def _setup_2fa_and_backup_account(tag):
+                acc = _new_account(base_url, username=f"Unified2fa_{tag}_{secrets.token_hex(4)}")
+                codes = []
+                for _ in range(10):
+                    priv = ec.generate_private_key(ec.SECP256R1())
+                    codes.append({"code_id": str(uuid.uuid4()), "priv": priv, "public_key_base64url": _public_key(priv)})
+                set_id = str(uuid.uuid4())
+                st_s, s_res = _http_json(
+                    f"{base_url}/api/backup-codes/stage",
+                    "POST",
+                    {
+                        "account_id": acc["account_id"],
+                        "expected_version": acc["version"],
+                        "expected_etag": acc["etag"],
+                        "set_id": set_id,
+                        "codes": [{"code_id": c["code_id"], "public_key_base64url": c["public_key_base64url"]} for c in codes],
+                    },
+                    acc["headers"],
+                )
+                assert st_s == 200
+                acc["version"], acc["etag"] = s_res["account_version"], s_res["account_etag"]
+                act_ch = _challenge(base_url, acc, "backup_activate", acc["headers"], set_id=set_id, code_id=codes[0]["code_id"])
+                st_a, a_res = _http_json(
+                    f"{base_url}/api/backup-codes/activate",
+                    "POST",
+                    _signature_body(act_ch, codes[0]["priv"], {"set_id": set_id, "code_id": codes[0]["code_id"], "expected_version": acc["version"], "expected_etag": acc["etag"]}),
+                    acc["headers"],
+                )
+                assert st_a == 200
+                acc["version"], acc["etag"] = a_res["account_version"], a_res["account_etag"]
+                totp_sec = "JBSWY3DPEHPK3PXP"
+                with sqlite3.connect(Path(temp_dir) / "au1password.db") as conn:
+                    conn.execute("UPDATE users SET totp_secret = ?, totp_enabled = 1 WHERE account_id = ?", (totp_sec, acc["account_id"]))
+                    conn.commit()
+                return acc, codes, totp_sec
+
+            def _zk_login_pending(acc):
+                st, body = _http_json(
+                    f"{base_url}/api/auth/zk/login",
+                    "POST",
+                    {"username": acc["username"], "auth_proof_base64": base64.b64encode(acc["auth_proof"]).decode("ascii")},
+                )
+                assert st == 200 and body.get("requires_2fa") and body.get("temp_token")
+                return body["temp_token"], {"Authorization": f"Bearer {body['temp_token']}"}
+
+            # Direction 1: 3 bad TOTP + 2 bad backup-code attempts on one temp_token -> 5th triggers 429 & invalidates temp_token
+            acc1, codes1, _ = _setup_2fa_and_backup_account("u1")
+            tok1, hdr1 = _zk_login_pending(acc1)
+            for i in range(3):
+                st, _ = _http_json(f"{base_url}/api/auth/2fa/verify", "POST", {"temp_token": tok1, "totp_code": "000000"})
+                assert st == 401, f"Expected 401 on bad TOTP #{i+1}, got {st}"
+
+            ch4 = _challenge(base_url, acc1, "backup_use", hdr1, code_id=codes1[1]["code_id"])
+            st4, _ = _http_json(
+                f"{base_url}/api/backup-codes/use",
+                "POST",
+                {
+                    "account_id": acc1["account_id"],
+                    "expected_version": acc1["version"],
+                    "expected_etag": acc1["etag"],
+                    "code_id": codes1[1]["code_id"],
+                    "challenge_id": ch4["challenge_id"],
+                    "signature_base64url": _b64u(os.urandom(64)),
+                },
+                hdr1,
+            )
+            assert st4 == 401, f"Expected 401 on 4th combined failure, got {st4}"
+
+            ch5 = _challenge(base_url, acc1, "backup_use", hdr1, code_id=codes1[1]["code_id"])
+            st5, _ = _http_json(
+                f"{base_url}/api/backup-codes/use",
+                "POST",
+                {
+                    "account_id": acc1["account_id"],
+                    "expected_version": acc1["version"],
+                    "expected_etag": acc1["etag"],
+                    "code_id": codes1[1]["code_id"],
+                    "challenge_id": ch5["challenge_id"],
+                    "signature_base64url": _b64u(os.urandom(64)),
+                },
+                hdr1,
+            )
+            assert st5 == 429, f"Expected 429 on 5th combined failure (3 TOTP + 2 backup), got {st5}"
+
+            # Invalidated temp_token must fail everywhere
+            st_after_state, _ = _http_json(f"{base_url}/api/recovery/state?account_id={urllib.parse.quote(acc1['account_id'])}", headers=hdr1)
+            assert st_after_state == 401, f"temp_token remained usable on /api/recovery/state ({st_after_state})"
+            st_after_totp, _ = _http_json(f"{base_url}/api/auth/2fa/verify", "POST", {"temp_token": tok1, "totp_code": "000000"})
+            assert st_after_totp == 401, f"temp_token remained usable on /api/auth/2fa/verify ({st_after_totp})"
+
+            # Per-key 2fa:<user> rate limit must still be intact (3 prior TOTP + 2 more on fresh token = 429)
+            tok1b, _ = _zk_login_pending(acc1)
+            st1b_1, _ = _http_json(f"{base_url}/api/auth/2fa/verify", "POST", {"temp_token": tok1b, "totp_code": "000000"})
+            st1b_2, _ = _http_json(f"{base_url}/api/auth/2fa/verify", "POST", {"temp_token": tok1b, "totp_code": "000000"})
+            assert st1b_1 == 401 and st1b_2 == 429, f"Expected per-key 2fa:<user> limit at 3+2 failures, got {(st1b_1, st1b_2)}"
+
+            # Direction 2: 3 bad backup-code + 2 bad TOTP attempts on one temp_token -> 5th triggers 429 & invalidates temp_token
+            acc2, codes2, _ = _setup_2fa_and_backup_account("u2")
+            tok2, hdr2 = _zk_login_pending(acc2)
+            for i in range(3):
+                ch = _challenge(base_url, acc2, "backup_use", hdr2, code_id=codes2[1]["code_id"])
+                st, _ = _http_json(
+                    f"{base_url}/api/backup-codes/use",
+                    "POST",
+                    {
+                        "account_id": acc2["account_id"],
+                        "expected_version": acc2["version"],
+                        "expected_etag": acc2["etag"],
+                        "code_id": codes2[1]["code_id"],
+                        "challenge_id": ch["challenge_id"],
+                        "signature_base64url": _b64u(os.urandom(64)),
+                    },
+                    hdr2,
+                )
+                assert st == 401, f"Expected 401 on bad backup #{i+1}, got {st}"
+
+            st2_4, _ = _http_json(f"{base_url}/api/auth/2fa/verify", "POST", {"temp_token": tok2, "totp_code": "000000"})
+            assert st2_4 == 401, f"Expected 401 on 4th combined failure, got {st2_4}"
+            st2_5, _ = _http_json(f"{base_url}/api/auth/2fa/verify", "POST", {"temp_token": tok2, "totp_code": "000000"})
+            assert st2_5 == 429, f"Expected 429 on 5th combined failure (3 backup + 2 TOTP), got {st2_5}"
+
+            st2_after, _ = _http_json(f"{base_url}/api/recovery/state?account_id={urllib.parse.quote(acc2['account_id'])}", headers=hdr2)
+            assert st2_after == 401, f"temp_token remained usable after 5th combined failure ({st2_after})"
+
+            # DB recovery_rate_limits must still be intact (3 prior backup + 2 more on fresh token = 429)
+            tok2b, hdr2b = _zk_login_pending(acc2)
+            ch2b_4 = _challenge(base_url, acc2, "backup_use", hdr2b, code_id=codes2[1]["code_id"])
+            st2b_4, _ = _http_json(
+                f"{base_url}/api/backup-codes/use",
+                "POST",
+                {
+                    "account_id": acc2["account_id"],
+                    "expected_version": acc2["version"],
+                    "expected_etag": acc2["etag"],
+                    "code_id": codes2[1]["code_id"],
+                    "challenge_id": ch2b_4["challenge_id"],
+                    "signature_base64url": _b64u(os.urandom(64)),
+                },
+                hdr2b,
+            )
+            ch2b_5 = _challenge(base_url, acc2, "backup_use", hdr2b, code_id=codes2[1]["code_id"])
+            st2b_5, _ = _http_json(
+                f"{base_url}/api/backup-codes/use",
+                "POST",
+                {
+                    "account_id": acc2["account_id"],
+                    "expected_version": acc2["version"],
+                    "expected_etag": acc2["etag"],
+                    "code_id": codes2[1]["code_id"],
+                    "challenge_id": ch2b_5["challenge_id"],
+                    "signature_base64url": _b64u(os.urandom(64)),
+                },
+                hdr2b,
+            )
+            assert st2b_4 == 401 and st2b_5 == 429, f"Expected DB recovery_rate_limits intact at 3+2 failures, got {(st2b_4, st2b_5)}"
+
         for case_name, case_fn in (
             ("registration, signature verification, and recovery-scoped material access", test_registration_has_uuid_and_recovery_crypto_binding),
             ("cross-account binding and recovery challenge replay", test_cross_account_signature_and_replay_rejected),
@@ -1205,6 +1362,7 @@ def run_tests():
             ("standalone recovery rotation, revocation, and re-enrollment", test_standalone_rotate_revoke_and_reenroll),
             ("backup stage cancel, pending 2FA state/rate-limit, and log redaction", test_backup_cancel_pending_2fa_rate_limit_and_log_redaction),
             ("username recovery challenge anti-enumeration parity and end-to-end verify", test_username_recovery_challenge_parity_and_verify),
+            ("unified pending-2FA failure budget across TOTP and backup codes", test_unified_pending_2fa_failure_budget),
         ):
             case_passed, case_failed, case_errors = _run_case(case_name, case_fn)
             passed += case_passed

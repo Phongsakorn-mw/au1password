@@ -2439,9 +2439,12 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 session = active_sessions.get(token)
                 if session is None and allow_pending:
                     candidate = temp_2fa_sessions.get(token)
-                    if candidate and candidate.get("expires_at", 0) >= time.time():
-                        session = candidate
-                        is_pending = True
+                    if candidate:
+                        if candidate.get("expires_at", 0) < time.time() or candidate.get("failed_attempts", 0) >= 5:
+                            temp_2fa_sessions.pop(token, None)
+                        else:
+                            session = candidate
+                            is_pending = True
         if not session or session.get("zk_only") is not True or session.get("account_id") != account_id:
             self._send_recovery_error(401, origin)
             return None, False
@@ -3641,9 +3644,17 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                             failures = _record_recovery_failure(conn, account_id, ip_hash, now)
                             failure_status = 429 if failures >= RECOVERY_RATE_LIMIT else 401
         if not result_state:
-            if is_pending and failure_status == 429:
+            if is_pending:
+                pending_token = self._extract_token()
                 with state_lock:
-                    temp_2fa_sessions.pop(self._extract_token(), None)
+                    pending_sess = temp_2fa_sessions.get(pending_token)
+                    if not pending_sess:
+                        failure_status = 429
+                    else:
+                        pending_sess["failed_attempts"] = pending_sess.get("failed_attempts", 0) + 1
+                        if pending_sess["failed_attempts"] >= 5 or failure_status == 429:
+                            temp_2fa_sessions.pop(pending_token, None)
+                            failure_status = 429
             self._send_recovery_error(failure_status, origin)
             return
         response = {
@@ -3653,6 +3664,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             **result_state,
         }
         if is_pending:
+            pending_token = self._extract_token()
             session_token = secrets.token_hex(32)
             new_session = {
                 "username": account_username,
@@ -3666,9 +3678,16 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 "token_created_at": time.time(),
                 "master_password": None,
             }
+            promoted_ok = False
             with state_lock:
-                active_sessions[session_token] = new_session
-                temp_2fa_sessions.pop(self._extract_token(), None)
+                if temp_2fa_sessions.pop(pending_token, None) is not None:
+                    active_sessions[session_token] = new_session
+                    if account_username:
+                        per_key_rate_limiter.pop(f"2fa:{account_username.lower()}", None)
+                    promoted_ok = True
+            if not promoted_ok:
+                self._send_recovery_error(401, origin)
+                return
             response["token"] = session_token
             response["session_token"] = session_token
             response["username"] = account_username
@@ -5759,7 +5778,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             response_status = 200
             with state_lock:
                 sess_2fa = temp_2fa_sessions.get(temp_token)
-                if not sess_2fa or sess_2fa.get("expires_at", 0) < now:
+                if not sess_2fa or sess_2fa.get("expires_at", 0) < now or sess_2fa.get("failed_attempts", 0) >= 5:
                     temp_2fa_sessions.pop(temp_token, None)
                     response_payload = {"error": "2FA session expired. Please sign in again."}
                     response_status = 401
