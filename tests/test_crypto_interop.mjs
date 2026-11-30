@@ -465,6 +465,172 @@ await test("Tamper & policy rejections: wrong password, flipped ciphertext/tag/I
   await assert.rejects(() => Au1Crypto.decryptVaultEnvelope(highIter, password), /iterations/i);
 });
 
+await test("Recovery P-256 Key & Backup Codes: WebCrypto <-> Python app/recovery.py signature and wrapper interop", async () => {
+  const accountId = Au1Crypto.randomUuid();
+  const challengeId = Au1Crypto.randomUuid();
+  const nonceB64u = Au1Crypto.bytesToBase64Url(Au1Crypto.randomBytes(32));
+
+  // 1. Generate recovery keypair & verify string roundtrip + Python signature verification
+  const kp = await Au1Crypto.generateRecoveryKeyPair();
+  assert.ok(kp.recoveryKeyString.startsWith("au1rk1_"));
+  assert.equal(Au1Crypto.base64UrlToBytes(kp.publicKeyB64u).length, 65);
+  assert.equal(kp.scalarBytes.length, 32);
+
+  const imported = await Au1Crypto.parseRecoveryKeyString(kp.recoveryKeyString);
+  assert.equal(imported.publicKeyB64u, kp.publicKeyB64u);
+  assert.equal(Buffer.compare(imported.scalarBytes, kp.scalarBytes), 0);
+
+  // Corrupted checksum must reject
+  const lastChar = kp.recoveryKeyString.slice(-1);
+  const badKeyStr = kp.recoveryKeyString.slice(0, -1) + (lastChar === "A" ? "B" : "A");
+  await assert.rejects(() => Au1Crypto.parseRecoveryKeyString(badKeyStr), /checksum|invalid/i);
+
+  const msgInfo = execFileSync("python3", [
+    "-c",
+    `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(repoRoot)})
+from app.recovery import challenge_message, encode_base64url
+p = json.loads(sys.stdin.read())
+msg = challenge_message("recovery-proof", p["account_id"], 1, p["challenge_id"], p["nonce"])
+print(json.dumps({"message_b64u": encode_base64url(msg)}))
+`
+  ], {
+    input: JSON.stringify({ account_id: accountId, challenge_id: challengeId, nonce: nonceB64u }),
+    encoding: "utf8"
+  });
+  const { message_b64u: msgB64u } = JSON.parse(msgInfo);
+  const sigB64u = await Au1Crypto.signChallengeBase64Url(imported.privateKey, msgB64u);
+  assert.equal(Au1Crypto.base64UrlToBytes(sigB64u).length, 64);
+
+  // 2. Wrap K_vault in JS -> validate & unwrap in Python
+  const password = "RecoveryInteropPassword!2026";
+  const created = await Au1Crypto.createEmptyEncryptedVault(password, 100000);
+  const wrapper = await Au1Crypto.wrapVaultKeyWithRecovery({
+    scalarBytes: imported.scalarBytes,
+    accountId,
+    generation: 1,
+    rawVaultKeyB64: created.rawKeyB64
+  });
+
+  const pyCheck = JSON.parse(execFileSync("python3", [
+    "-c",
+    `
+import base64, json, sys
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+sys.path.insert(0, ${JSON.stringify(repoRoot)})
+from app.recovery import challenge_message, decode_base64url, validate_p256_public_key, validate_recovery_wrapper, verify_p256_signature
+
+p = json.loads(sys.stdin.read())
+pub = validate_p256_public_key(p["public_key_b64u"])
+msg = challenge_message("recovery-proof", p["account_id"], 1, p["challenge_id"], p["nonce"])
+sig_ok = verify_p256_signature(pub, p["signature_b64u"], msg)
+w = validate_recovery_wrapper(p["wrapper"], 1)
+scalar = decode_base64url(p["scalar_b64u"], "scalar", 32)
+info = b"\\x00".join([b"au1password/recovery-wrap/v1", p["account_id"].encode("ascii"), w["vault_key_id"].encode("ascii"), b"1"])
+wrap_key = HKDF(algorithm=hashes.SHA256(), length=32, salt=decode_base64url(w["salt_base64"], "salt", 32), info=info).derive(scalar)
+aad = json.dumps({
+    "format": w["format"], "version": 1, "account_id": p["account_id"], "key_id": w["key_id"],
+    "generation": w["generation"], "vault_key_id": w["vault_key_id"], "vault_format": w["vault_format"],
+    "kdf_algorithm": w["kdf_algorithm"], "wrap_algorithm": w["wrap_algorithm"],
+    "salt_base64": w["salt_base64"], "iv_base64": w["iv_base64"],
+}, separators=(",", ":"), sort_keys=False).encode("utf-8")
+k_vault = AESGCM(wrap_key).decrypt(decode_base64url(w["iv_base64"], "iv", 12), decode_base64url(w["ciphertext_base64"], "ct", 48), aad)
+print(json.dumps({"sig_ok": sig_ok, "k_vault_b64": base64.b64encode(k_vault).decode("ascii")}))
+`
+  ], {
+    input: JSON.stringify({
+      public_key_b64u: imported.publicKeyB64u,
+      account_id: accountId,
+      challenge_id: challengeId,
+      nonce: nonceB64u,
+      signature_b64u: sigB64u,
+      wrapper,
+      scalar_b64u: Au1Crypto.bytesToBase64Url(imported.scalarBytes)
+    }),
+    encoding: "utf8"
+  }));
+  assert.equal(pyCheck.sig_ok, true);
+  assert.equal(pyCheck.k_vault_b64, created.rawKeyB64);
+
+  // 3. Unwrap in JS and reject tampered wrapper fields
+  const unwrapped = await Au1Crypto.unwrapVaultKeyWithRecovery({
+    scalarBytes: imported.scalarBytes,
+    accountId,
+    wrapper
+  });
+  assert.equal(unwrapped.rawVaultKeyB64, created.rawKeyB64);
+  const dec = await Au1Crypto.decryptVaultEnvelope(created.envelope, unwrapped.vaultKey);
+  assert.equal(dec.vault.version, 1);
+
+  await assert.rejects(() => Au1Crypto.unwrapVaultKeyWithRecovery({
+    scalarBytes: imported.scalarBytes,
+    accountId: Au1Crypto.randomUuid(),
+    wrapper
+  }));
+  await assert.rejects(() => Au1Crypto.unwrapVaultKeyWithRecovery({
+    scalarBytes: imported.scalarBytes,
+    accountId,
+    wrapper: { ...wrapper, generation: 2 }
+  }));
+
+  // 4. Backup codes set (10 codes) + Python backup-use verification
+  const backupSet = await Au1Crypto.generateBackupCodeSet(10);
+  assert.equal(backupSet.codes.length, 10);
+  const uniqueIds = new Set(backupSet.codes.map(c => c.codeId));
+  assert.equal(uniqueIds.size, 10);
+  const parsedCode = await Au1Crypto.parseBackupCodeString(backupSet.codes[3].codeString);
+  assert.equal(parsedCode.codeId, backupSet.codes[3].codeId);
+  assert.equal(parsedCode.publicKeyB64u, backupSet.codes[3].publicKeyB64u);
+
+  const backupMsgInfo = JSON.parse(execFileSync("python3", [
+    "-c",
+    `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(repoRoot)})
+from app.recovery import challenge_message, encode_base64url
+p = json.loads(sys.stdin.read())
+msg = challenge_message("backup-use", p["account_id"], 1, p["challenge_id"], p["nonce"], p["set_id"], p["code_id"])
+print(json.dumps({"message_b64u": encode_base64url(msg)}))
+`
+  ], {
+    input: JSON.stringify({
+      account_id: accountId,
+      challenge_id: challengeId,
+      nonce: nonceB64u,
+      set_id: backupSet.setId,
+      code_id: parsedCode.codeId
+    }),
+    encoding: "utf8"
+  }));
+  const backupSig = await Au1Crypto.signChallengeBase64Url(parsedCode.privateKey, backupMsgInfo.message_b64u);
+  const backupVerify = JSON.parse(execFileSync("python3", [
+    "-c",
+    `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(repoRoot)})
+from app.recovery import challenge_message, verify_p256_signature
+p = json.loads(sys.stdin.read())
+msg = challenge_message("backup-use", p["account_id"], 1, p["challenge_id"], p["nonce"], p["set_id"], p["code_id"])
+print(json.dumps({"ok": verify_p256_signature(p["pub"], p["sig"], msg)}))
+`
+  ], {
+    input: JSON.stringify({
+      account_id: accountId,
+      challenge_id: challengeId,
+      nonce: nonceB64u,
+      set_id: backupSet.setId,
+      code_id: parsedCode.codeId,
+      pub: parsedCode.publicKeyB64u,
+      sig: backupSig
+    }),
+    encoding: "utf8"
+  }));
+  assert.equal(backupVerify.ok, true);
+});
+
 console.log(`\nCrypto Interop Summary: ${passed} passed, ${failed} failed`);
 if (failed > 0) {
   process.exit(1);

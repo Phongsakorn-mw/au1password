@@ -8,18 +8,29 @@
 
   const CURRENT_FORMAT_ID = "au1password-vault-v1";
   const LEGACY_FORMAT_ID = "otter-vault-v1";
+  const RECOVERY_WRAP_FORMAT = "au1password-recovery-wrap-v1";
+  const RECOVERY_KEY_PREFIX = "au1rk1_";
+  const BACKUP_CODE_PREFIX = "au1bc1_";
   const DEFAULT_KDF_ITERATIONS = 600000;
   const LEGACY_KDF_ITERATIONS = 250000;
   const MIN_KDF_ITERATIONS = 100000;
   const MAX_KDF_ITERATIONS = 5000000;
 
   const KDF_ALGORITHM = "PBKDF2-HMAC-SHA256";
+  const HKDF_ALGORITHM = "HKDF-SHA256";
   const CIPHER_ALGORITHM = "AES-256-GCM";
   const GCM_IV_BYTES = 12;
   const GCM_TAG_BYTES = 16;
   const MIN_SALT_BYTES = 16;
   const BASE64_CHUNK_SIZE = 0x8000;
   const RANDOM_CHUNK_SIZE = 0x10000;
+  const UUID_LOWER_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+  const P256_P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffffn;
+  const P256_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
+  const P256_B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604bn;
+  const P256_GX = 0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296n;
+  const P256_GY = 0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5n;
 
   function isValidStrictBase64(b64) {
     if (typeof b64 !== "string" || b64.length % 4 !== 0) {
@@ -487,22 +498,532 @@
     };
   }
 
+  function bytesToBase64Url(bytes) {
+    return bytesToBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  }
+
+  function base64UrlToBytes(b64u, expectedLength = null) {
+    if (typeof b64u !== "string" || b64u.length === 0) {
+      throw new Error("Invalid Base64URL string");
+    }
+    for (let i = 0; i < b64u.length; i += 1) {
+      const c = b64u.charCodeAt(i);
+      const valid =
+        (c >= 65 && c <= 90) ||
+        (c >= 97 && c <= 122) ||
+        (c >= 48 && c <= 57) ||
+        c === 45 ||
+        c === 95;
+      if (!valid) {
+        throw new Error("Invalid Base64URL string");
+      }
+    }
+    const padLen = (4 - (b64u.length % 4)) % 4;
+    if (padLen === 3) {
+      throw new Error("Invalid Base64URL string");
+    }
+    const stdB64 = b64u.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat(padLen);
+    const raw = base64ToBytes(stdB64);
+    if (expectedLength !== null && raw.length !== expectedLength) {
+      throw new Error(`Invalid Base64URL byte length (${raw.length}): expected ${expectedLength}`);
+    }
+    if (bytesToBase64Url(raw) !== b64u) {
+      throw new Error("Non-canonical Base64URL string");
+    }
+    return raw;
+  }
+
+  function concatBytes(...chunks) {
+    let total = 0;
+    const views = chunks.map(c => {
+      const v = toUint8Array(c);
+      total += v.length;
+      return v;
+    });
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const v of views) {
+      out.set(v, offset);
+      offset += v.length;
+    }
+    return out;
+  }
+
+  function bytesToUuid(bytes16) {
+    const view = toUint8Array(bytes16);
+    if (view.length !== 16) {
+      throw new Error("UUID must be 16 bytes");
+    }
+    let hex = "";
+    for (let i = 0; i < 16; i += 1) {
+      hex += view[i].toString(16).padStart(2, "0");
+    }
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+
+  function uuidToBytes(uuidStr) {
+    if (typeof uuidStr !== "string" || !UUID_LOWER_RE.test(uuidStr)) {
+      throw new Error("Invalid canonical UUID string");
+    }
+    const hex = uuidStr.replace(/-/g, "");
+    const out = new Uint8Array(16);
+    for (let i = 0; i < 16; i += 1) {
+      out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    }
+    return out;
+  }
+
+  function randomUuid() {
+    const bytes = randomBytes(16);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    return bytesToUuid(bytes);
+  }
+
+  function assertCanonicalUuid(value, label = "UUID") {
+    if (typeof value !== "string" || !UUID_LOWER_RE.test(value)) {
+      throw new Error(`Invalid ${label}`);
+    }
+    return value;
+  }
+
+  function constantTimeEqual(a, b) {
+    const va = toUint8Array(a);
+    const vb = toUint8Array(b);
+    if (va.length !== vb.length) return false;
+    let diff = 0;
+    for (let i = 0; i < va.length; i += 1) {
+      diff |= va[i] ^ vb[i];
+    }
+    return diff === 0;
+  }
+
+  async function computeCheckTag(domain, payloadBytes) {
+    const webCrypto = getWebCrypto();
+    const input = concatBytes(new TextEncoder().encode(domain), payloadBytes);
+    const digest = new Uint8Array(await webCrypto.subtle.digest("SHA-256", input));
+    return digest.subarray(0, 2);
+  }
+
+  function p256Mod(x, m = P256_P) {
+    const r = x % m;
+    return r >= 0n ? r : r + m;
+  }
+
+  function p256ModPow(base, exp, mod) {
+    let result = 1n;
+    let cur = p256Mod(base, mod);
+    let e = exp;
+    while (e > 0n) {
+      if ((e & 1n) === 1n) {
+        result = (result * cur) % mod;
+      }
+      cur = (cur * cur) % mod;
+      e >>= 1n;
+    }
+    return result;
+  }
+
+  function p256Double(pt) {
+    const [X1, Y1, Z1] = pt;
+    if (Z1 === 0n || Y1 === 0n) return [0n, 1n, 0n];
+    const Z1_2 = (Z1 * Z1) % P256_P;
+    const M = p256Mod(3n * (X1 - Z1_2) * (X1 + Z1_2));
+    const Y1_2 = (Y1 * Y1) % P256_P;
+    const S = (4n * X1 * Y1_2) % P256_P;
+    const X3 = p256Mod(M * M - 2n * S);
+    const Y3 = p256Mod(M * (S - X3) - 8n * Y1_2 * Y1_2);
+    const Z3 = (2n * Y1 * Z1) % P256_P;
+    return [X3, Y3, Z3];
+  }
+
+  function p256Add(p1, p2) {
+    const [X1, Y1, Z1] = p1;
+    const [X2, Y2, Z2] = p2;
+    if (Z1 === 0n) return p2;
+    if (Z2 === 0n) return p1;
+    const Z1_2 = (Z1 * Z1) % P256_P;
+    const Z2_2 = (Z2 * Z2) % P256_P;
+    const U1 = (X1 * Z2_2) % P256_P;
+    const U2 = (X2 * Z1_2) % P256_P;
+    const S1 = (Y1 * Z2 * Z2_2) % P256_P;
+    const S2 = (Y2 * Z1 * Z1_2) % P256_P;
+    if (U1 === U2) {
+      if (S1 !== S2) return [0n, 1n, 0n];
+      return p256Double(p1);
+    }
+    const H = p256Mod(U2 - U1);
+    const R = p256Mod(S2 - S1);
+    const H2 = (H * H) % P256_P;
+    const H3 = (H * H2) % P256_P;
+    const U1H2 = (U1 * H2) % P256_P;
+    const X3 = p256Mod(R * R - H3 - 2n * U1H2);
+    const Y3 = p256Mod(R * (U1H2 - X3) - S1 * H3);
+    const Z3 = (H * Z1 * Z2) % P256_P;
+    return [X3, Y3, Z3];
+  }
+
+  function bytesToBigInt(bytes) {
+    let val = 0n;
+    for (let i = 0; i < bytes.length; i += 1) {
+      val = (val << 8n) | BigInt(bytes[i]);
+    }
+    return val;
+  }
+
+  function bigIntTo32Bytes(val) {
+    const out = new Uint8Array(32);
+    let cur = val;
+    for (let i = 31; i >= 0; i -= 1) {
+      out[i] = Number(cur & 0xffn);
+      cur >>= 8n;
+    }
+    return out;
+  }
+
+  function deriveP256PublicCoords(scalarBytes) {
+    const dBytes = toUint8Array(scalarBytes);
+    if (dBytes.length !== 32) {
+      throw new Error("P-256 private scalar must be 32 bytes");
+    }
+    const d = bytesToBigInt(dBytes);
+    if (d < 1n || d >= P256_N) {
+      throw new Error("P-256 private scalar out of curve order range");
+    }
+    let acc = [0n, 1n, 0n];
+    const base = [P256_GX, P256_GY, 1n];
+    for (let bit = 255; bit >= 0; bit -= 1) {
+      acc = p256Double(acc);
+      if (((d >> BigInt(bit)) & 1n) === 1n) {
+        acc = p256Add(acc, base);
+      }
+    }
+    const [X, Y, Z] = acc;
+    if (Z === 0n) {
+      throw new Error("Invalid P-256 point at infinity");
+    }
+    const zInv = p256ModPow(Z, P256_P - 2n, P256_P);
+    const zInv2 = (zInv * zInv) % P256_P;
+    const x = (X * zInv2) % P256_P;
+    const y = (Y * zInv2 * zInv) % P256_P;
+    const lhs = (y * y) % P256_P;
+    const rhs = p256Mod(x * x * x - 3n * x + P256_B);
+    if (lhs !== rhs) {
+      throw new Error("Derived P-256 point failed curve validation");
+    }
+    const xBytes = bigIntTo32Bytes(x);
+    const yBytes = bigIntTo32Bytes(y);
+    const uncompressed = new Uint8Array(65);
+    uncompressed[0] = 0x04;
+    uncompressed.set(xBytes, 1);
+    uncompressed.set(yBytes, 33);
+    return { dBytes: new Uint8Array(dBytes), xBytes, yBytes, uncompressed };
+  }
+
+  async function importP256PrivateKeyFromScalar(scalarBytes) {
+    const { dBytes, xBytes, yBytes, uncompressed } = deriveP256PublicCoords(scalarBytes);
+    const webCrypto = getWebCrypto();
+    const jwk = {
+      kty: "EC",
+      crv: "P-256",
+      d: bytesToBase64Url(dBytes),
+      x: bytesToBase64Url(xBytes),
+      y: bytesToBase64Url(yBytes),
+      ext: true
+    };
+    const privateKey = await webCrypto.subtle.importKey(
+      "jwk",
+      jwk,
+      { name: "ECDSA", namedCurve: "P-256" },
+      true,
+      ["sign"]
+    );
+    return {
+      privateKey,
+      scalarBytes: dBytes,
+      publicKeyB64u: bytesToBase64Url(uncompressed)
+    };
+  }
+
+  async function generateRecoveryKeyPair() {
+    const webCrypto = getWebCrypto();
+    const kp = await webCrypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" },
+      true,
+      ["sign", "verify"]
+    );
+    const jwk = await webCrypto.subtle.exportKey("jwk", kp.privateKey);
+    const scalarBytes = base64UrlToBytes(jwk.d, 32);
+    const pubRaw = new Uint8Array(await webCrypto.subtle.exportKey("raw", kp.publicKey));
+    const check = await computeCheckTag("au1password/recovery-key/v1", scalarBytes);
+    const recoveryKeyString = RECOVERY_KEY_PREFIX + bytesToBase64Url(concatBytes(scalarBytes, check));
+    return {
+      recoveryKeyString,
+      publicKeyB64u: bytesToBase64Url(pubRaw),
+      privateKey: kp.privateKey,
+      scalarBytes
+    };
+  }
+
+  async function parseRecoveryKeyString(rawKey) {
+    if (typeof rawKey !== "string") {
+      throw new Error("Invalid recovery key");
+    }
+    const normalized = rawKey.replace(/\s+/g, "");
+    if (!normalized.startsWith(RECOVERY_KEY_PREFIX)) {
+      throw new Error("Invalid recovery key format");
+    }
+    const payload = base64UrlToBytes(normalized.slice(RECOVERY_KEY_PREFIX.length), 34);
+    const scalarBytes = payload.subarray(0, 32);
+    const check = payload.subarray(32, 34);
+    const expectedCheck = await computeCheckTag("au1password/recovery-key/v1", scalarBytes);
+    if (!constantTimeEqual(check, expectedCheck)) {
+      throw new Error("Invalid recovery key checksum");
+    }
+    const imported = await importP256PrivateKeyFromScalar(scalarBytes);
+    return {
+      recoveryKeyString: normalized,
+      ...imported
+    };
+  }
+
+  async function generateBackupCodeSet(count = 10) {
+    const webCrypto = getWebCrypto();
+    const setId = randomUuid();
+    const codes = [];
+    for (let i = 0; i < count; i += 1) {
+      const kp = await webCrypto.subtle.generateKey(
+        { name: "ECDSA", namedCurve: "P-256" },
+        true,
+        ["sign", "verify"]
+      );
+      const jwk = await webCrypto.subtle.exportKey("jwk", kp.privateKey);
+      const scalarBytes = base64UrlToBytes(jwk.d, 32);
+      const pubRaw = new Uint8Array(await webCrypto.subtle.exportKey("raw", kp.publicKey));
+      const codeId = randomUuid();
+      const idBytes = uuidToBytes(codeId);
+      const bodyBytes = concatBytes(idBytes, scalarBytes);
+      const check = await computeCheckTag("au1password/backup-code/v1", bodyBytes);
+      const codeString = BACKUP_CODE_PREFIX + bytesToBase64Url(concatBytes(bodyBytes, check));
+      codes.push({
+        codeId,
+        codeString,
+        publicKeyB64u: bytesToBase64Url(pubRaw),
+        privateKey: kp.privateKey
+      });
+    }
+    return { setId, codes };
+  }
+
+  async function parseBackupCodeString(rawCode) {
+    if (typeof rawCode !== "string") {
+      throw new Error("Invalid backup code");
+    }
+    const normalized = rawCode.replace(/\s+/g, "");
+    if (!normalized.startsWith(BACKUP_CODE_PREFIX)) {
+      throw new Error("Invalid backup code format");
+    }
+    const payload = base64UrlToBytes(normalized.slice(BACKUP_CODE_PREFIX.length), 50);
+    const bodyBytes = payload.subarray(0, 48);
+    const check = payload.subarray(48, 50);
+    const expectedCheck = await computeCheckTag("au1password/backup-code/v1", bodyBytes);
+    if (!constantTimeEqual(check, expectedCheck)) {
+      throw new Error("Invalid backup code checksum");
+    }
+    const codeId = bytesToUuid(bodyBytes.subarray(0, 16));
+    const scalarBytes = bodyBytes.subarray(16, 48);
+    const imported = await importP256PrivateKeyFromScalar(scalarBytes);
+    return {
+      codeString: normalized,
+      codeId,
+      ...imported
+    };
+  }
+
+  async function signChallengeBase64Url(privateKey, messageBase64Url) {
+    if (!privateKey || typeof privateKey !== "object") {
+      throw new Error("Expected P-256 CryptoKey for signing");
+    }
+    const webCrypto = getWebCrypto();
+    const msgBytes = base64UrlToBytes(messageBase64Url);
+    const sigBuf = await webCrypto.subtle.sign(
+      { name: "ECDSA", hash: "SHA-256" },
+      privateKey,
+      msgBytes
+    );
+    return bytesToBase64Url(new Uint8Array(sigBuf));
+  }
+
+  function buildRecoveryWrapInfo(accountId, vaultKeyId, generation) {
+    const enc = new TextEncoder();
+    return concatBytes(
+      enc.encode("au1password/recovery-wrap/v1"),
+      new Uint8Array([0]),
+      enc.encode(assertCanonicalUuid(accountId, "account_id")),
+      new Uint8Array([0]),
+      enc.encode(assertCanonicalUuid(vaultKeyId, "vault_key_id")),
+      new Uint8Array([0]),
+      enc.encode(String(generation))
+    );
+  }
+
+  function buildRecoveryWrapAad(accountId, wrapper) {
+    return new TextEncoder().encode(JSON.stringify({
+      format: wrapper.format,
+      version: 1,
+      account_id: assertCanonicalUuid(accountId, "account_id"),
+      key_id: wrapper.key_id,
+      generation: wrapper.generation,
+      vault_key_id: wrapper.vault_key_id,
+      vault_format: wrapper.vault_format,
+      kdf_algorithm: wrapper.kdf_algorithm,
+      wrap_algorithm: wrapper.wrap_algorithm,
+      salt_base64: wrapper.salt_base64,
+      iv_base64: wrapper.iv_base64
+    }));
+  }
+
+  async function deriveRecoveryWrapAesKey(scalarBytes, saltBytes, infoBytes, usage) {
+    const scalar = toUint8Array(scalarBytes);
+    if (scalar.length !== 32) {
+      throw new Error("Recovery scalar must be 32 bytes");
+    }
+    const webCrypto = getWebCrypto();
+    const ikm = await webCrypto.subtle.importKey("raw", scalar, "HKDF", false, ["deriveKey"]);
+    return await webCrypto.subtle.deriveKey(
+      { name: "HKDF", hash: "SHA-256", salt: saltBytes, info: infoBytes },
+      ikm,
+      { name: "AES-GCM", length: 256 },
+      false,
+      [usage]
+    );
+  }
+
+  async function wrapVaultKeyWithRecovery({
+    scalarBytes,
+    accountId,
+    generation,
+    rawVaultKeyB64,
+    keyId = null,
+    vaultKeyId = null
+  }) {
+    if (!Number.isInteger(generation) || generation < 1) {
+      throw new Error("Invalid recovery generation");
+    }
+    const canonAccountId = assertCanonicalUuid(accountId, "account_id");
+    const resolvedKeyId = keyId ? assertCanonicalUuid(keyId, "key_id") : randomUuid();
+    const resolvedVaultKeyId = vaultKeyId ? assertCanonicalUuid(vaultKeyId, "vault_key_id") : randomUuid();
+    const kVaultBytes = base64ToBytes(rawVaultKeyB64);
+    if (kVaultBytes.length !== 32) {
+      kVaultBytes.fill(0);
+      throw new Error("Vault key must be 32 bytes");
+    }
+    const salt = randomBytes(32);
+    const iv = randomBytes(GCM_IV_BYTES);
+    const wrapper = {
+      format: RECOVERY_WRAP_FORMAT,
+      key_id: resolvedKeyId,
+      generation,
+      vault_key_id: resolvedVaultKeyId,
+      vault_format: CURRENT_FORMAT_ID,
+      kdf_algorithm: HKDF_ALGORITHM,
+      wrap_algorithm: CIPHER_ALGORITHM,
+      salt_base64: bytesToBase64Url(salt),
+      iv_base64: bytesToBase64Url(iv),
+      ciphertext_base64: ""
+    };
+    try {
+      const info = buildRecoveryWrapInfo(canonAccountId, resolvedVaultKeyId, generation);
+      const wrapKey = await deriveRecoveryWrapAesKey(scalarBytes, salt, info, "encrypt");
+      const aad = buildRecoveryWrapAad(canonAccountId, wrapper);
+      const ctBuf = await getWebCrypto().subtle.encrypt(
+        { name: "AES-GCM", iv, additionalData: aad, tagLength: 128 },
+        wrapKey,
+        kVaultBytes
+      );
+      wrapper.ciphertext_base64 = bytesToBase64Url(new Uint8Array(ctBuf));
+      return wrapper;
+    } finally {
+      kVaultBytes.fill(0);
+    }
+  }
+
+  async function unwrapVaultKeyWithRecovery({ scalarBytes, accountId, wrapper }) {
+    if (!wrapper || typeof wrapper !== "object" || Array.isArray(wrapper)) {
+      throw new Error("Invalid recovery wrapper");
+    }
+    if (
+      wrapper.format !== RECOVERY_WRAP_FORMAT ||
+      wrapper.vault_format !== CURRENT_FORMAT_ID ||
+      wrapper.kdf_algorithm !== HKDF_ALGORITHM ||
+      wrapper.wrap_algorithm !== CIPHER_ALGORITHM ||
+      !Number.isInteger(wrapper.generation) ||
+      wrapper.generation < 1
+    ) {
+      throw new Error("Unsupported recovery wrapper parameters");
+    }
+    const canonAccountId = assertCanonicalUuid(accountId, "account_id");
+    assertCanonicalUuid(wrapper.key_id, "key_id");
+    assertCanonicalUuid(wrapper.vault_key_id, "vault_key_id");
+    const salt = base64UrlToBytes(wrapper.salt_base64, 32);
+    const iv = base64UrlToBytes(wrapper.iv_base64, GCM_IV_BYTES);
+    const ciphertext = base64UrlToBytes(wrapper.ciphertext_base64, 48);
+    const info = buildRecoveryWrapInfo(canonAccountId, wrapper.vault_key_id, wrapper.generation);
+    const wrapKey = await deriveRecoveryWrapAesKey(scalarBytes, salt, info, "decrypt");
+    const aad = buildRecoveryWrapAad(canonAccountId, wrapper);
+    const ptBuf = await getWebCrypto().subtle.decrypt(
+      { name: "AES-GCM", iv, additionalData: aad, tagLength: 128 },
+      wrapKey,
+      ciphertext
+    );
+    const kVaultBytes = new Uint8Array(ptBuf);
+    try {
+      if (kVaultBytes.length !== 32) {
+        throw new Error("Unwrapped vault key has invalid length");
+      }
+      const rawVaultKeyB64 = bytesToBase64(kVaultBytes);
+      const vaultKey = await getWebCrypto().subtle.importKey(
+        "raw",
+        kVaultBytes,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt", "decrypt"]
+      );
+      return { rawVaultKeyB64, vaultKey };
+    } finally {
+      kVaultBytes.fill(0);
+    }
+  }
+
   const Au1Crypto = {
     CURRENT_FORMAT_ID,
     LEGACY_FORMAT_ID,
+    RECOVERY_WRAP_FORMAT,
+    RECOVERY_KEY_PREFIX,
+    BACKUP_CODE_PREFIX,
     DEFAULT_KDF_ITERATIONS,
     MIN_KDF_ITERATIONS,
     MAX_KDF_ITERATIONS,
     bytesToBase64,
     base64ToBytes,
+    bytesToBase64Url,
+    base64UrlToBytes,
     randomBytes,
+    randomUuid,
     deriveAuthProofBase64,
     deriveVaultKey,
     deriveVaultKeyWithRaw,
     importVaultKeyFromB64,
     decryptVaultEnvelope,
     encryptVaultEnvelope,
-    createEmptyEncryptedVault
+    createEmptyEncryptedVault,
+    generateRecoveryKeyPair,
+    parseRecoveryKeyString,
+    generateBackupCodeSet,
+    parseBackupCodeString,
+    signChallengeBase64Url,
+    wrapVaultKeyWithRecovery,
+    unwrapVaultKeyWithRecovery
   };
 
   root.Au1Crypto = Au1Crypto;

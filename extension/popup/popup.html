@@ -27,6 +27,7 @@
           <span class="dot online"></span>
           <span class="sync-text" id="headerSyncText">Auto-Sync</span>
         </div>
+        <button class="btn-icon" id="btnPopupLangToggle" title="Switch Language (EN / TH)" style="font-size:10px; font-weight:700; width:auto; padding:0 6px;">EN</button>
         <button class="btn-icon" id="btnQuickLock" title="Lock Vault">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
@@ -65,6 +66,9 @@
 
     <!-- In-Popup Master Password Unlock View -->
     <div id="lockedView" class="locked-view" style="display: flex;">
+      <div style="width:100%; display:flex; justify-content:flex-end; margin-bottom:-8px;">
+        <button type="button" id="btnLockedLangToggle" class="btn-text-link" style="font-size:10.5px; font-weight:700;">TH / EN</button>
+      </div>
       <div class="lock-icon-circle">
         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#f43f5e" stroke-width="2">
           <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
@@ -75,6 +79,10 @@
       <p id="unlockSubtitle" style="font-size: 11px; color: var(--muted); margin: 0 0 10px 0;">Enter your master password to unlock.</p>
 
       <div id="popupLockReasonBanner" class="lock-reason-banner" style="display: none;"></div>
+      <div id="popupServerBootBanner" style="display:none; width:100%; margin-bottom:8px; padding:6px 8px; border-radius:6px; background:rgba(59,130,246,0.12); border:1px solid rgba(59,130,246,0.3); font-size:11px; align-items:center; justify-content:space-between; gap:6px;">
+        <span id="popupServerBootText">Connecting…</span>
+        <button type="button" id="btnRetryPopupStatus" class="btn-sm btn-secondary" style="display:none; padding:2px 7px; font-size:10.5px;">Retry</button>
+      </div>
 
       <form id="popupUnlockForm" novalidate style="width: 100%;">
         <!-- Remembered Account Badge (Displayed on subsequent unlocks) -->
@@ -98,9 +106,42 @@
         <div id="confirmPassWrapper" style="display: none; margin-top: 8px;">
           <input type="password" id="popupConfirmPass" placeholder="Confirm Master Password" autocomplete="new-password" style="width: 100%; box-sizing: border-box; padding: 7px 10px; font-size: 12px; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.14); border-radius: 6px; color: #fff;">
         </div>
+
+        <div id="popupSignupPolicyBox" style="display:none; margin-top:8px; text-align:left; font-size:10.5px; line-height:1.4; padding:7px 8px; border-radius:6px; background:rgba(245,158,11,0.1); border:1px solid rgba(245,158,11,0.3); color:#fde68a;">
+          <div style="font-weight:700;" id="popupSignupPolicyTitle">Master Password Policy &amp; Warning</div>
+          <div id="popupSignupPolicyBody">Use at least 12 characters. Forgotten master passwords cannot be recovered without a Recovery Key.</div>
+        </div>
+
+        <div id="popupRegRecoveryBox" style="display:none; margin-top:8px; text-align:left; padding:7px 8px; border-radius:6px; background:rgba(255,255,255,0.04); border:1px solid rgba(255,255,255,0.1);">
+          <label style="display:flex; align-items:center; gap:6px; font-size:11px; color:#fff; cursor:pointer;">
+            <input type="checkbox" id="popupRegWithRecoveryChk">
+            <span id="popupRegWithRecoveryLabel">Set up Recovery Key (Recommended)</span>
+          </label>
+          <div id="popupRegRecoverySetup" style="display:none; margin-top:6px;">
+            <div style="font-size:10px; color:#fbbf24; margin-bottom:4px;" id="popupRegRecoveryWarn">Anyone with this Recovery Key can decrypt your vault and reset your password.</div>
+            <div style="display:flex; gap:4px; align-items:center; margin-bottom:5px;">
+              <input type="password" id="popupRegRecoveryDisplay" readonly style="flex:1; font-family:monospace; font-size:10.5px; padding:5px 6px; background:rgba(0,0,0,0.3); border:1px solid rgba(255,255,255,0.14); border-radius:4px; color:#fff;">
+              <button type="button" id="btnTogglePopupRegRecReveal" class="btn-sm btn-secondary" style="font-size:10px; padding:4px 6px;">Reveal</button>
+              <button type="button" id="btnCopyPopupRegRecKey" class="btn-sm btn-secondary" style="font-size:10px; padding:4px 6px;">Copy</button>
+            </div>
+            <label style="display:flex; align-items:center; gap:5px; font-size:10px; color:var(--muted); margin-bottom:4px; cursor:pointer;">
+              <input type="checkbox" id="popupRegRecoverySavedChk">
+              <span id="popupRegRecoverySavedText">I saved this Recovery Key safely.</span>
+            </label>
+            <input type="password" id="popupRegRecoveryVerifyInput" placeholder="Paste Recovery Key to confirm (au1rk1_...)" autocomplete="off" style="width:100%; box-sizing:border-box; font-family:monospace; font-size:10.5px; padding:5px 6px; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.14); border-radius:4px; color:#fff;">
+          </div>
+        </div>
+
         <div id="popup2faWrapper" style="display: none; margin-top: 8px;">
           <input type="text" id="popup2faCode" placeholder="6-digit 2FA Authenticator Code" maxlength="6" inputmode="numeric" autocomplete="one-time-code" style="width: 100%; box-sizing: border-box; padding: 7px 10px; font-size: 13px; text-align: center; letter-spacing: 3px; font-family: monospace; background: rgba(59,130,246,0.1); border: 1px solid #3b82f6; border-radius: 6px; color: #fff;">
-          <div style="margin-top: 5px; text-align: right;">
+          <div id="popup2faBackupInputWrap" style="display:none; margin-top:6px;">
+            <div style="display:flex; gap:4px; align-items:center;">
+              <input type="password" id="popup2faBackupCode" placeholder="au1bc1_..." autocomplete="off" style="flex:1; padding:6px 8px; font-size:11px; font-family:monospace; background:rgba(59,130,246,0.1); border:1px solid #3b82f6; border-radius:6px; color:#fff;">
+              <button type="button" id="btnTogglePopup2faBackupReveal" class="btn-sm btn-secondary" style="font-size:10px; padding:5px 7px;">Reveal</button>
+            </div>
+          </div>
+          <div style="margin-top: 5px; display:flex; justify-content:space-between; align-items:center;">
+            <button type="button" class="btn-text-link" id="btnTogglePopup2faMode">Use backup code</button>
             <button type="button" class="btn-text-link" id="btnCancel2fa">Cancel 2FA</button>
           </div>
         </div>
@@ -108,11 +149,50 @@
         <div id="legacyUpgradeBox" class="legacy-upgrade-box" style="display: none;">
           <a href="https://au1password.onrender.com" target="_blank" rel="noopener noreferrer" class="btn-secondary legacy-upgrade-link" id="linkLegacyUpgrade">Open Web Vault</a>
         </div>
+        <div id="popupForgotRow" style="margin-top:6px; text-align:center;">
+          <button type="button" class="btn-text-link" id="btnPopupForgotRecovery" style="font-size:10.5px;">Forgot password? Recover with Recovery Key</button>
+        </div>
         <div style="margin-top: 8px; display: flex; justify-content: space-between; align-items: center; font-size: 10.5px; color: var(--muted);">
           <span>Server: <span id="currentServerLabel" style="color: #60a5fa;">https://au1password.onrender.com</span></span>
           <button type="button" class="btn-text-link" id="btnToggleAuthMode">Create Account</button>
         </div>
       </form>
+
+      <!-- Account Recovery Flow Container (Extension Popup) -->
+      <div id="popupRecoveryView" style="display:none; width:100%; text-align:left; margin-top:4px;">
+        <div style="font-size:12px; font-weight:700; color:#fff; margin-bottom:4px;" id="popupRecHeading">Recover Account with Recovery Key</div>
+        <div id="popupRecStep1">
+          <input type="text" id="popupRecUsername" placeholder="Username" autocomplete="username" style="width:100%; box-sizing:border-box; margin-bottom:6px; padding:6px 8px; font-size:11.5px; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.14); border-radius:6px; color:#fff;">
+          <div style="display:flex; gap:4px; align-items:center; margin-bottom:6px;">
+            <input type="password" id="popupRecKeyInput" placeholder="au1rk1_..." autocomplete="off" style="flex:1; font-family:monospace; font-size:11px; padding:6px 8px; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.14); border-radius:6px; color:#fff;">
+            <button type="button" id="btnTogglePopupRecReveal" class="btn-sm btn-secondary" style="font-size:10px; padding:5px 7px;">Reveal</button>
+          </div>
+          <button type="button" id="btnPopupRecVerify" class="btn-primary" style="width:100%; justify-content:center;">Verify Key &amp; Decrypt Locally</button>
+        </div>
+        <div id="popupRecStep2" style="display:none;">
+          <div id="popupRecSummary" style="font-size:10.5px; color:#6ee7b7; background:rgba(16,185,129,0.12); border:1px solid rgba(16,185,129,0.3); border-radius:6px; padding:6px 8px; margin-bottom:6px;"></div>
+          <input type="password" id="popupRecNewPass" placeholder="New Master Password (min 12 chars)" autocomplete="new-password" style="width:100%; box-sizing:border-box; margin-bottom:6px; padding:6px 8px; font-size:11.5px; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.14); border-radius:6px; color:#fff;">
+          <input type="password" id="popupRecConfirmPass" placeholder="Confirm New Master Password" autocomplete="new-password" style="width:100%; box-sizing:border-box; margin-bottom:6px; padding:6px 8px; font-size:11.5px; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.14); border-radius:6px; color:#fff;">
+          <div style="padding:6px 8px; border-radius:6px; background:rgba(255,255,255,0.04); border:1px solid rgba(255,255,255,0.1); margin-bottom:6px;">
+            <div style="font-size:10px; font-weight:700; color:#fbbf24; margin-bottom:4px;" id="popupRecNewKeyTitle">New Replacement Recovery Key (Save Once)</div>
+            <div style="display:flex; gap:4px; align-items:center; margin-bottom:4px;">
+              <input type="password" id="popupRecNewKeyDisplay" readonly style="flex:1; font-family:monospace; font-size:10.5px; padding:4px 6px; background:rgba(0,0,0,0.3); border:1px solid rgba(255,255,255,0.14); border-radius:4px; color:#fff;">
+              <button type="button" id="btnTogglePopupRecNewReveal" class="btn-sm btn-secondary" style="font-size:10px; padding:3px 6px;">Reveal</button>
+              <button type="button" id="btnCopyPopupRecNewKey" class="btn-sm btn-secondary" style="font-size:10px; padding:3px 6px;">Copy</button>
+            </div>
+            <label style="display:flex; align-items:center; gap:5px; font-size:10px; color:var(--muted); margin-bottom:4px; cursor:pointer;">
+              <input type="checkbox" id="popupRecNewKeySavedChk">
+              <span id="popupRecNewKeySavedText">I saved my new Recovery Key safely.</span>
+            </label>
+            <input type="password" id="popupRecNewKeyVerifyInput" placeholder="Paste new Recovery Key (au1rk1_...)" autocomplete="off" style="width:100%; box-sizing:border-box; font-family:monospace; font-size:10.5px; padding:4px 6px; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.14); border-radius:4px; color:#fff;">
+          </div>
+          <button type="button" id="btnPopupRecComplete" class="btn-primary" style="width:100%; justify-content:center;">Re-Encrypt &amp; Restore</button>
+        </div>
+        <div id="popupRecError" class="unlock-error" style="display:none;"></div>
+        <div style="margin-top:8px; text-align:center;">
+          <button type="button" id="btnCancelPopupRecovery" class="btn-text-link">← Back to Sign In</button>
+        </div>
+      </div>
     </div>
 
     <!-- TAB 1: VAULT TAB -->
@@ -341,6 +421,68 @@
             <option value="60">60 minutes</option>
             <option value="0">On browser restart (Never timeout)</option>
           </select>
+          <label for="settingLangSelect" style="font-size: 11px; color: var(--muted); display: block; margin: 10px 0 5px 0;" id="settingLangLabel">Language / ภาษา</label>
+          <select id="settingLangSelect" class="settings-select">
+            <option value="en">English (EN)</option>
+            <option value="th">ภาษาไทย (TH)</option>
+          </select>
+        </div>
+
+        <div class="settings-section-title" style="margin-top: 14px;" id="popupRecSectionTitle">Recovery Key &amp; Backup Codes</div>
+        <div style="background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 10px; margin-bottom: 12px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+            <span style="font-size:11.5px; font-weight:600; color:#fff;" id="popupSettingsRecTitle">Account Recovery Key</span>
+            <span class="badge" id="popupSettingsRecBadge" style="font-size:10px;">Checking…</span>
+          </div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:8px;">
+            <button type="button" class="btn-sm btn-primary" id="btnPopupEnrollRec">Enroll Key</button>
+            <button type="button" class="btn-sm btn-secondary" id="btnPopupRotateRec" style="display:none;">Rotate</button>
+            <button type="button" class="btn-sm btn-secondary" id="btnPopupRevokeRec" style="display:none; color:#f43f5e;">Revoke</button>
+          </div>
+          <div id="popupSettingsRecSetupPanel" style="display:none; margin-top:8px; padding:8px; border-radius:6px; background:rgba(0,0,0,0.25); border:1px solid rgba(255,255,255,0.1);">
+            <div style="font-size:10.5px; font-weight:700; color:#fbbf24; margin-bottom:4px;" id="popupSettingsRecWarn">Save this Recovery Key once; anyone holding it can reset your account.</div>
+            <div style="display:flex; gap:4px; align-items:center; margin-bottom:5px;">
+              <input type="password" id="popupSettingsRecDisplay" readonly style="flex:1; font-family:monospace; font-size:10.5px; padding:4px 6px; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.14); border-radius:4px; color:#fff;">
+              <button type="button" id="btnTogglePopupSettingsRecReveal" class="btn-sm btn-secondary" style="font-size:10px; padding:3px 6px;">Reveal</button>
+              <button type="button" id="btnCopyPopupSettingsRec" class="btn-sm btn-secondary" style="font-size:10px; padding:3px 6px;">Copy</button>
+            </div>
+            <label style="display:flex; align-items:center; gap:5px; font-size:10px; color:var(--muted); margin-bottom:4px; cursor:pointer;">
+              <input type="checkbox" id="popupSettingsRecSavedChk">
+              <span id="popupSettingsRecSavedText">I saved this key safely.</span>
+            </label>
+            <input type="password" id="popupSettingsRecVerifyInput" placeholder="Paste key to verify (au1rk1_...)" autocomplete="off" style="width:100%; box-sizing:border-box; font-family:monospace; font-size:10.5px; padding:4px 6px; margin-bottom:5px; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.14); border-radius:4px; color:#fff;">
+            <div style="display:flex; gap:6px; justify-content:flex-end;">
+              <button type="button" id="btnCancelPopupSettingsRec" class="btn-sm btn-secondary">Cancel</button>
+              <button type="button" id="btnConfirmPopupSettingsRec" class="btn-sm btn-primary">Confirm</button>
+            </div>
+          </div>
+
+          <div style="border-top:1px solid rgba(255,255,255,0.08); margin-top:10px; padding-top:10px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+              <span style="font-size:11.5px; font-weight:600; color:#fff;" id="popupSettingsBakTitle">2FA Backup Codes (10)</span>
+              <span class="badge" id="popupSettingsBakBadge" style="font-size:10px;">None</span>
+            </div>
+            <div id="popupSettingsBak2faHint" style="display:none; font-size:10px; color:var(--muted); margin-top:4px;">Enable 2FA in Web Settings first to generate backup codes.</div>
+            <div style="margin-top:7px;">
+              <button type="button" class="btn-sm btn-secondary" id="btnPopupStageBackupCodes">Generate 10 Backup Codes</button>
+            </div>
+            <div id="popupSettingsBakStagePanel" style="display:none; margin-top:8px; padding:8px; border-radius:6px; background:rgba(0,0,0,0.25); border:1px solid rgba(255,255,255,0.1);">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px;">
+                <span style="font-size:10px; color:#fbbf24; font-weight:700;" id="popupSettingsBakStageTitle">Save once (masked):</span>
+                <div style="display:flex; gap:4px;">
+                  <button type="button" id="btnTogglePopupBakReveal" class="btn-sm btn-secondary" style="font-size:10px; padding:2px 6px;">Reveal</button>
+                  <button type="button" id="btnCopyPopupBakAll" class="btn-sm btn-secondary" style="font-size:10px; padding:2px 6px;">Copy All</button>
+                </div>
+              </div>
+              <div id="popupSettingsBakList" style="display:flex; flex-direction:column; gap:3px; max-height:110px; overflow-y:auto; margin-bottom:6px; font-family:monospace; font-size:10px;"></div>
+              <input type="password" id="popupSettingsBakVerifyInput" placeholder="Enter 1 backup code to activate (au1bc1_...)" autocomplete="off" style="width:100%; box-sizing:border-box; font-family:monospace; font-size:10.5px; padding:4px 6px; margin-bottom:5px; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.14); border-radius:4px; color:#fff;">
+              <div style="display:flex; gap:6px; justify-content:flex-end;">
+                <button type="button" id="btnCancelPopupBakStage" class="btn-sm btn-secondary">Cancel</button>
+                <button type="button" id="btnActivatePopupBakStage" class="btn-sm btn-primary">Activate</button>
+              </div>
+            </div>
+          </div>
+          <div id="popupSettingsRecError" class="unlock-error" style="display:none; margin-top:6px;"></div>
         </div>
 
         <div class="settings-section-title" style="margin-top: 14px;">Quick Actions</div>
@@ -438,16 +580,22 @@
           <input type="text" id="editUrl" placeholder="https://example.com" autocomplete="off" spellcheck="false">
         </div>
 
-        <!-- 2FA TOTP Secret Key with Live Preview -->
+        <!-- 2FA TOTP Secret Key with Live Preview (Masked by Default) -->
         <div class="form-group">
-          <label>2FA Authenticator Key (TOTP Secret)</label>
-          <input type="text" id="editTotp" placeholder="e.g. JBSWY3DPEHPK3PXP" autocomplete="off">
+          <label id="editTotpLabel">2FA Authenticator Key (TOTP Secret)</label>
+          <div class="input-inline-actions">
+            <input type="password" id="editTotp" placeholder="e.g. JBSWY3DPEHPK3PXP" autocomplete="off">
+            <button type="button" class="btn-sm btn-secondary" id="btnToggleEditTotpEye" style="white-space:nowrap;">Reveal</button>
+          </div>
           <div id="editTotpPreview" class="edit-totp-preview" style="display: none;">
             <div class="totp-preview-left">
-              <span class="totp-preview-code" id="editTotpCode">000 000</span>
+              <span class="totp-preview-code" id="editTotpCode">••• •••</span>
               <span class="totp-preview-timer" id="editTotpTimer">30s</span>
             </div>
-            <button type="button" class="btn-sm" id="btnCopyEditTotp">Copy OTP</button>
+            <div style="display:flex; gap:4px;">
+              <button type="button" class="btn-sm btn-secondary" id="btnToggleDrawerTotpCode">Reveal</button>
+              <button type="button" class="btn-sm" id="btnCopyEditTotp">Copy OTP</button>
+            </div>
           </div>
         </div>
 
@@ -470,6 +618,9 @@
           <textarea id="editNotes" rows="2" placeholder="Private notes, recovery codes…"></textarea>
         </div>
 
+        <!-- Inline Action Error / Retry Banner -->
+        <div id="drawerActionError" class="unlock-error" style="display: none; margin-bottom: 8px;"></div>
+
         <!-- Action Buttons -->
         <div class="drawer-action-buttons">
           <button type="submit" class="btn-primary" style="flex: 1;" id="btnDrawerSave">
@@ -487,6 +638,7 @@
     <!-- Notification Toast -->
     <div id="toast" class="toast">Copied!</div>
   </div>
+  <script src="../scripts/crypto.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

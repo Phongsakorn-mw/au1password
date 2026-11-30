@@ -765,7 +765,7 @@ try {
     }
   });
 
-  await test("Legacy Account Migration & Concurrent 409 LWW Merge: Extension fails closed before upgrade, Web upgrades once, then both use pure ZK + LWW merge", async () => {
+  await test("Legacy Account Fail-Closed + Concurrent 409 LWW Merge: legacy fails closed on Extension & Web, ZK uses pure ZK + LWW merge", async () => {
     const legUser = "legacy_web_e2ee";
     const legPass = "LegacyWebPass!2026";
     const legItemTitle = "LegacySecretMigratedTitle";
@@ -783,7 +783,6 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import base64, os
 vault = {"version": 1, "items": [{"id": "leg-1", "title": ${JSON.stringify(legItemTitle)}, "username": "leg@example.com", "password": ${JSON.stringify(legItemPass)}, "updated_at": 1000}], "folders": ["Personal"]}
 env, _, salt = encrypt_vault(vault, password=${JSON.stringify(legPass)}, iterations=250000)
-# Produce historical otter-vault-v1 envelope with otter-vault-v1 AAD
 raw_salt = base64.b64decode(env["kdf"]["salt_base64"])
 key = derive_key(${JSON.stringify(legPass)}, raw_salt, 250000)
 iv = os.urandom(12)
@@ -798,48 +797,65 @@ with sqlite3.connect(${JSON.stringify(dbPath)}) as conn:
 `
     ]);
 
-    // 1. Extension must fail closed with legacy_upgrade_required
-    const extLeg = makeExtensionHarness(proxy.baseUrl);
-    proxy.clear();
-    const extPreRes = await extLeg.send({ action: "unlock", username: legUser, password: legPass });
-    assert.equal(extPreRes.legacy_upgrade_required, true);
-    assert.equal(proxy.captured.some(r => r.url.includes("/api/vault/unlock") || r.url.includes("/api/auth/login")), false);
-    assert.equal(proxy.captured.some(r => r.bodyText.includes(legPass)), false);
-
-    // 2. Web performs explicit one-time migration when prelogin signals legacy_upgrade_required
-    const { cdp } = browser;
-    proxy.clear();
-    await cdp.eval(`
-      document.getElementById("authUsernameInput").value = ${JSON.stringify(legUser)};
-      document.getElementById("masterPasswordInput").value = ${JSON.stringify(legPass)};
-      handleAuthSubmit();
-    `);
-    await cdp.waitFor(`!isVaultLocked() && vaultItems.some(i => i.title === ${JSON.stringify(legItemTitle)})`);
-
-    // 3. Subsequent prelogin must now report mode="zk", and both Web & Extension unlock via pure ZK
-    const preAfter = await (await fetch(`${proxy.baseUrl}/api/auth/zk/prelogin`, {
+    // 1. Legacy account must fail closed (never offer legacy_upgrade_required or accept /api/auth/login)
+    const preLegacy = await (await fetch(`${proxy.baseUrl}/api/auth/zk/prelogin`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ username: legUser })
     })).json();
-    assert.equal(preAfter.mode, "zk");
+    assert.notEqual(preLegacy.mode, "legacy_upgrade_required", "Prelogin must not expose legacy_upgrade_required");
 
+    const extLeg = makeExtensionHarness(proxy.baseUrl);
     proxy.clear();
-    await cdp.eval("logoutUser();");
+    const extLegRes = await extLeg.send({ action: "unlock", username: legUser, password: legPass });
+    assert.equal(extLegRes.success, false, "Legacy account must fail closed in extension");
+    assert.equal(proxy.captured.some(r => r.url.includes("/api/vault/unlock") || r.url.includes("/api/auth/login")), false);
+    assert.equal(proxy.captured.some(r => r.bodyText.includes(legPass)), false);
+
+    const { cdp } = browser;
+    proxy.clear();
+    await cdp.eval(`
+      if (!isVaultLocked()) logoutUser();
+    `);
     await cdp.waitFor("isVaultLocked()");
     await cdp.eval(`
+      switchAuthTab("login");
       document.getElementById("authUsernameInput").value = ${JSON.stringify(legUser)};
       document.getElementById("masterPasswordInput").value = ${JSON.stringify(legPass)};
       handleAuthSubmit();
     `);
-    await cdp.waitFor(`!isVaultLocked() && vaultItems.some(i => i.title === ${JSON.stringify(legItemTitle)})`);
-    assertZeroKnowledgeCapture(proxy.captured, [legPass, legItemTitle, legItemPass], "Post-Migration Pure ZK Web Login");
+    await cdp.waitFor('document.getElementById("unlockError")?.style.display === "flex"');
+    assert.equal(await cdp.eval("isVaultLocked()"), true, "Legacy account must remain locked in Web client");
+    assert.equal(proxy.captured.some(r => r.url.includes("/api/auth/login")), false, "Web client must not call /api/auth/login fallback");
+    assert.equal(proxy.captured.some(r => r.bodyText.includes(legPass)), false, "Legacy fail-closed check must not leak password on wire");
 
-    // 4. Concurrent 409 LWW merge between Extension and Web
+    // 2. Register clean ZK account and run Concurrent 409 LWW merge between Extension and Web
+    const mergeUser = "zk_merge_user";
+    const mergePass = "MergeMasterSecret!2026";
+    const initTitle = "InitialMergeItemTitle";
+    const initPass = "InitMergeVal!555";
     proxy.clear();
-    const extZkRes = await extLeg.send({ action: "unlock", username: legUser, password: legPass });
+    await cdp.eval(`
+      switchAuthTab("register");
+      document.getElementById("authUsernameInput").value = ${JSON.stringify(mergeUser)};
+      document.getElementById("masterPasswordInput").value = ${JSON.stringify(mergePass)};
+      document.getElementById("confirmPasswordInput").value = ${JSON.stringify(mergePass)};
+      handleAuthSubmit();
+    `);
+    await cdp.waitFor("!isVaultLocked()");
+    await cdp.eval(`
+      openNewItemModal("login");
+      document.getElementById("itemTitleInput").value = ${JSON.stringify(initTitle)};
+      document.getElementById("itemUsernameInput").value = "init@example.com";
+      document.getElementById("itemPasswordInput").value = ${JSON.stringify(initPass)};
+      saveItemFromModal();
+    `);
+    await cdp.waitFor(`vaultItems.some(i => i.title === ${JSON.stringify(initTitle)})`);
+
+    const extZkRes = await extLeg.send({ action: "unlock", username: mergeUser, password: mergePass });
     assert.equal(extZkRes.success, true);
 
+    proxy.clear();
     const extConcurrentTitle = "ConcurrentExtItem";
     const webConcurrentTitle = "ConcurrentWebItem";
     const extSaveRes = await extLeg.send({
@@ -859,7 +875,7 @@ with sqlite3.connect(${JSON.stringify(dbPath)}) as conn:
     await cdp.waitFor(`vaultItems.some(i => i.title === ${JSON.stringify(extConcurrentTitle)}) && vaultItems.some(i => i.title === ${JSON.stringify(webConcurrentTitle)})`);
     assert.ok(proxy.captured.some(r => r.method === "PUT" && r.url === "/api/vault/blob" && r.statusCode === 409));
     assert.ok(proxy.captured.some(r => r.method === "PUT" && r.url === "/api/vault/blob" && r.statusCode === 200));
-    assertZeroKnowledgeCapture(proxy.captured, [legPass, legItemTitle, legItemPass, extConcurrentTitle, webConcurrentTitle, "ExtConcPass!1", "WebConcPass!2"], "Concurrent 409 LWW Merge");
+    assertZeroKnowledgeCapture(proxy.captured, [mergePass, initTitle, initPass, extConcurrentTitle, webConcurrentTitle, "ExtConcPass!1", "WebConcPass!2"], "Concurrent 409 LWW Merge");
   });
 
   await test("DOM XSS & URL Sanitization (Chromium): single quotes, javascript: URLs, folder & customFields never execute JS or leak vault key", async () => {
@@ -973,7 +989,7 @@ with sqlite3.connect(${JSON.stringify(dbPath)}) as conn:
     assert.equal(env.format, "au1password-vault-v1");
     assert.equal(env.cipher?.algorithm, "AES-256-GCM");
     assert.equal(env.items, undefined);
-    assert.ok(!downloadedText.includes("LegacySecretMigratedTitle"));
+    assert.ok(!downloadedText.includes("InitialMergeItemTitle"));
     assert.ok(!downloadedText.includes("WebConcPass!2"));
   });
 
@@ -1002,14 +1018,14 @@ with sqlite3.connect(${JSON.stringify(dbPath)}) as conn:
     assert.ok(genCheck.randomValuesCalls >= 24, `Expected CSPRNG calls >= 24, got ${genCheck.randomValuesCalls}`);
     assert.equal(genCheck.mathRandomCalls, 0, "generateStandardPassword must not call Math.random()");
 
-    // 2. Rotate password/KDF remotely on server for legacy_web_e2ee, then trigger saveVaultItems in Chromium
-    const legUser = "legacy_web_e2ee";
-    const curPass = "LegacyWebPass!2026";
+    // 2. Rotate password/KDF remotely on server for zk_merge_user, then trigger saveVaultItems in Chromium
+    const mergeUser = "zk_merge_user";
+    const curPass = "MergeMasterSecret!2026";
     const newPass = "RotatedRemotePass!2026";
     const preCur = await (await fetch(`${proxy.baseUrl}/api/auth/zk/prelogin`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: legUser })
+      body: JSON.stringify({ username: mergeUser })
     })).json();
     const curProof = await Au1Crypto.deriveAuthProofBase64(curPass, preCur.auth_salt_base64, preCur.kdf_iterations);
     const tokFromWeb = await cdp.eval('sessionStorage.getItem("au1_session_token")');
@@ -1051,6 +1067,257 @@ with sqlite3.connect(${JSON.stringify(dbPath)}) as conn:
     assert.equal(domState.badgeAll, "0", "Stale badge count remained after 409 KDF rotation lock");
     assert.equal(domState.vaultKeyB64, null);
     assert.equal(domState.sessionToken, null);
+  });
+
+  await test("Web Client Item #29 (Chromium + Proxy): Signup policy, duplicate-submit guard, optional Recovery Key enrollment, empty vs no-results & TH/EN i18n", async () => {
+    const { cdp } = browser;
+    proxy.clear();
+
+    // 1. Signup policy warning + <12 char rejection + Thai toggle
+    await cdp.eval(`
+      switchAuthTab("register");
+      document.getElementById("authUsernameInput").value = "zk_rec_user1";
+      document.getElementById("masterPasswordInput").value = "shortpw11";
+      document.getElementById("confirmPasswordInput").value = "shortpw11";
+      handleAuthSubmit();
+    `);
+    await cdp.waitFor('document.getElementById("unlockError")?.style.display === "flex"');
+    assert.equal(proxy.captured.some(r => r.url === "/api/auth/zk/register"), false, "<12 char password must block registration request");
+    const policyVisible = await cdp.eval('document.getElementById("authSignupPolicyBox")?.style.display');
+    assert.equal(policyVisible, "block");
+
+    // Toggle Thai/English on locked signup modal
+    await cdp.eval('setLanguage("th");');
+    const thPolicyTitle = await cdp.eval('document.getElementById("authSignupPolicyTitle")?.textContent');
+    assert.ok(thPolicyTitle.includes("นโยบาย"), `Expected Thai policy title, got: ${thPolicyTitle}`);
+    await cdp.eval('setLanguage("en");');
+
+    // 2. Opt in to Recovery Key during ZK signup -> masked by default, verify confirmation required, rapid double-submit fires once
+    await cdp.eval(`
+      (async () => {
+        document.getElementById("regWithRecoveryCheck").checked = true;
+        await onRegRecoveryToggle();
+      })()
+    `);
+    await cdp.waitFor('document.getElementById("regRecoverySetupBox")?.style.display === "block" && (document.getElementById("regRecoveryKeyDisplay")?.value || "").startsWith("au1rk1_")');
+    const regKeyMaskedType = await cdp.eval('document.getElementById("regRecoveryKeyDisplay")?.type');
+    assert.equal(regKeyMaskedType, "password", "Generated recovery key display must be masked by default");
+
+    const regRecKey1 = await cdp.eval('document.getElementById("regRecoveryKeyDisplay")?.value');
+    const recUser1 = "zk_rec_user1";
+    const recPass1 = "RecoverUser1!Master2026";
+    proxy.clear();
+    await cdp.eval(`
+      document.getElementById("authUsernameInput").value = ${JSON.stringify(recUser1)};
+      document.getElementById("masterPasswordInput").value = ${JSON.stringify(recPass1)};
+      document.getElementById("confirmPasswordInput").value = ${JSON.stringify(recPass1)};
+      document.getElementById("regRecoverySavedChk").checked = true;
+      document.getElementById("regRecoveryVerifyInput").value = ${JSON.stringify(regRecKey1)};
+      handleAuthSubmit();
+      handleAuthSubmit();
+    `);
+    await cdp.waitFor("!isVaultLocked()");
+    const regCalls = proxy.captured.filter(r => r.method === "POST" && r.url === "/api/auth/zk/register");
+    assert.equal(regCalls.length, 1, "Rapid double submit must fire exactly 1 ZK register request");
+    assert.ok(proxy.captured.some(r => r.method === "POST" && r.url === "/api/auth/zk/registration-challenge" && r.statusCode === 200));
+    assertZeroKnowledgeCapture(proxy.captured, [recPass1, regRecKey1], "ZK Register with Recovery Key");
+    const storageDumpAfterReg = await cdp.eval('JSON.stringify({ session: Object.entries(sessionStorage), local: Object.entries(localStorage) })');
+    assert.equal(storageDumpAfterReg.includes(regRecKey1), false, "Recovery key must never be stored in web storage");
+
+    // 3. Distinguish empty-vault vs no-results & Thai/English states
+    const emptyStateKind = await cdp.eval('document.querySelector("#vaultItemsContainer [data-empty-state]")?.getAttribute("data-empty-state")');
+    assert.equal(emptyStateKind, "empty-vault");
+    await cdp.eval('document.getElementById("vaultSearchInput").value = "nonexistent_needle_xyz"; handleSearch("nonexistent_needle_xyz");');
+    const searchEmptyKind = await cdp.eval('document.querySelector("#vaultItemsContainer [data-empty-state]")?.getAttribute("data-empty-state")');
+    assert.equal(searchEmptyKind, "no-results");
+    await cdp.eval('setLanguage("th");');
+    const thEmptyTitle = await cdp.eval('document.querySelector("#vaultItemsContainer [data-empty-state] div")?.textContent');
+    assert.ok(thEmptyTitle.includes("ไม่พบ"), `Expected Thai search-empty text, got: ${thEmptyTitle}`);
+    await cdp.eval('setLanguage("en"); document.getElementById("vaultSearchInput").value = ""; handleSearch("");');
+  });
+
+  await test("Web Client Usability & Recovery Complete (Chromium + Wire-Capture): Trustworthy failed save, masked secrets, Settings rotate, and Clean-Browser Restore", async () => {
+    const { cdp } = browser;
+    const itemTitle = "RecoverySecretBankTitle";
+    const itemPass = "TopBankPass!2026";
+    const itemTotp = "JBSWY3DPEHPK3PXP";
+    const itemCard = "4111222233334444";
+    const itemCvv = "789";
+
+    // 1. Trustworthy failed save keeps modal open & preserves unsaved inputs, then retry succeeds
+    await cdp.eval(`
+      openNewItemModal("login");
+      document.getElementById("itemTitleInput").value = ${JSON.stringify(itemTitle)};
+      document.getElementById("itemUsernameInput").value = "recuser@bank.test";
+      document.getElementById("itemPasswordInput").value = ${JSON.stringify(itemPass)};
+      document.getElementById("itemTotpInput").value = ${JSON.stringify(itemTotp)};
+      document.getElementById("itemNotesInput").value = "UnsavedDraftMustPersist";
+      window.__origFetchForTest = window.fetch;
+      window.fetch = async (url, opts) => {
+        if (String(url).includes("/api/vault/blob") && opts?.method === "PUT") {
+          return new Response(JSON.stringify({ error: "Simulated save error 503" }), { status: 503, headers: { "Content-Type": "application/json" } });
+        }
+        return window.__origFetchForTest(url, opts);
+      };
+      saveItemFromModal();
+    `);
+    await cdp.waitFor('document.getElementById("itemModalError")?.style.display === "flex" && !document.getElementById("btnSaveItemModal")?.disabled');
+    const failedSaveState = await cdp.eval(`({
+      modalActive: document.getElementById("itemModal")?.classList.contains("active"),
+      titleVal: document.getElementById("itemTitleInput")?.value,
+      passVal: document.getElementById("itemPasswordInput")?.value,
+      notesVal: document.getElementById("itemNotesInput")?.value,
+      toastText: document.getElementById("toastMsg")?.textContent,
+      itemsLen: vaultItems.length
+    })`);
+    assert.equal(failedSaveState.modalActive, true, "Failed save must NOT close itemModal");
+    assert.equal(failedSaveState.titleVal, itemTitle, "Unsaved title must remain intact on failure");
+    assert.equal(failedSaveState.passVal, itemPass, "Unsaved password must remain intact on failure");
+    assert.equal(failedSaveState.notesVal, "UnsavedDraftMustPersist", "Unsaved notes must remain intact on failure");
+    assert.notEqual(failedSaveState.toastText, "Item saved to vault", "Failed save must not show success toast");
+    assert.equal(failedSaveState.itemsLen, 0, "Failed save must roll back in-memory vaultItems");
+
+    // Restore fetch and retry save
+    await cdp.eval(`
+      window.fetch = window.__origFetchForTest;
+      saveItemFromModal();
+    `);
+    await cdp.waitFor(`!document.getElementById("itemModal")?.classList.contains("active") && vaultItems.some(i => i.title === ${JSON.stringify(itemTitle)})`);
+
+    // 2. Masked secrets by default (password & TOTP + Card number & CVV)
+    await cdp.waitFor('document.getElementById("detailTotpCode") !== null');
+    const maskedLoginCheck = await cdp.eval(`({
+      passText: document.getElementById("passMaskedVal")?.textContent,
+      totpText: document.getElementById("detailTotpCode")?.textContent
+    })`);
+    assert.equal(maskedLoginCheck.passText, "••••••••••••");
+    assert.equal(maskedLoginCheck.totpText, "••• •••");
+    await cdp.eval(`
+      document.querySelector('[data-detail-action="toggle-pass"]')?.click();
+      document.querySelector('#btnToggleDetailTotp')?.click();
+    `);
+    await cdp.waitFor(`document.getElementById("passMaskedVal")?.textContent === ${JSON.stringify(itemPass)} && !document.getElementById("detailTotpCode")?.textContent.includes("•")`);
+
+    await cdp.eval(`
+      openNewItemModal("card");
+      document.getElementById("itemTitleInput").value = "SecretCorpCard";
+      document.getElementById("itemCardholderInput").value = "Rec User";
+      document.getElementById("itemCardNumberInput").value = ${JSON.stringify(itemCard)};
+      document.getElementById("itemCardCvvInput").value = ${JSON.stringify(itemCvv)};
+      saveItemFromModal();
+    `);
+    await cdp.waitFor('document.getElementById("cardNumberMaskedVal") !== null');
+    const maskedCardCheck = await cdp.eval(`({
+      cardNum: document.getElementById("cardNumberMaskedVal")?.textContent,
+      cardCvv: document.getElementById("cardCvvMaskedVal")?.textContent
+    })`);
+    assert.equal(maskedCardCheck.cardNum, "••••••••••••");
+    assert.equal(maskedCardCheck.cardCvv, "•••");
+
+    // 3. Settings: Rotate Recovery Key (R1 -> R2), enable 2FA & stage/cancel + activate 10 Backup Codes
+    const totpSetupRes = await cdp.eval(`
+      (async () => {
+        const res = await fetch("/api/auth/2fa/setup", { method: "POST", headers: getAuthHeaders() });
+        const d = await res.json();
+        const td = await computeTotp(d.secret);
+        await fetch("/api/auth/2fa/enable", { method: "POST", headers: getAuthHeaders(), body: JSON.stringify({ code: td.otp }) });
+        return d.secret;
+      })()
+    `);
+    assert.ok(totpSetupRes);
+
+    await cdp.eval('openSettingsModal();');
+    await cdp.waitFor('document.getElementById("settingsRecoveryBadge")?.textContent.includes("Gen 1")');
+    await cdp.eval('startSettingsRecoveryFlow("rotate");');
+    await cdp.waitFor('(document.getElementById("settingsRecoveryKeyDisplay")?.value || "").startsWith("au1rk1_")');
+    const recKey2 = await cdp.eval('document.getElementById("settingsRecoveryKeyDisplay")?.value');
+    proxy.clear();
+    await cdp.eval(`
+      document.getElementById("settingsRecoverySavedChk").checked = true;
+      document.getElementById("settingsRecoveryVerifyInput").value = ${JSON.stringify(recKey2)};
+      confirmSettingsRecoveryFlow();
+    `);
+    await cdp.waitFor('document.getElementById("settingsRecoveryBadge")?.textContent.includes("Gen 2")');
+
+    // Stage 10 backup codes -> Cancel -> Stage again -> Activate
+    await cdp.eval('startBackupCodesStage();');
+    await cdp.waitFor('stagedBackupSession?.codes?.length === 10 && document.getElementById("settingsBackupStagePanel")?.style.display === "block"');
+    const maskedListHtml = await cdp.eval('document.getElementById("settingsBackupCodesList")?.textContent');
+    assert.ok(maskedListHtml.includes("au1bc1_••"), "Backup codes must be masked by default");
+    await cdp.eval('cancelStagedBackupCodes();');
+    await cdp.waitFor('document.getElementById("settingsBackupStagePanel")?.style.display === "none"');
+
+    await cdp.eval('startBackupCodesStage();');
+    await cdp.waitFor('stagedBackupSession?.codes?.length === 10');
+    const code1 = await cdp.eval('stagedBackupSession.codes[0].codeString');
+    const code2 = await cdp.eval('stagedBackupSession.codes[1].codeString');
+    await cdp.eval(`
+      document.getElementById("backupVerifyCodeInput").value = ${JSON.stringify(code1)};
+      activateStagedBackupCodes();
+    `);
+    await cdp.waitFor('document.getElementById("settingsBackupBadge")?.textContent.includes("10/10")');
+    await cdp.eval('closeModal("settingsModal"); logoutUser();');
+    await cdp.waitFor('isVaultLocked()');
+
+    // 4. Sign in with password + one-time Backup Code #2 during 2FA prompt
+    proxy.clear();
+    await cdp.eval(`
+      switchAuthTab("login");
+      document.getElementById("authUsernameInput").value = "zk_rec_user1";
+      document.getElementById("masterPasswordInput").value = "RecoverUser1!Master2026";
+      handleAuthSubmit();
+    `);
+    await cdp.waitFor('document.getElementById("auth2faPromptContainer")?.style.display === "flex"');
+    await cdp.eval(`
+      toggle2faBackupMode();
+      document.getElementById("auth2faBackupInput").value = ${JSON.stringify(code2)};
+      handle2faSubmit();
+    `);
+    await cdp.waitFor("!isVaultLocked()");
+    assertZeroKnowledgeCapture(proxy.captured, ["RecoverUser1!Master2026", code1, code2, itemTitle, itemPass], "2FA Backup Code Login");
+
+    // 5. Clean-browser Full Local Recovery Restore using R2 -> set New Master Password & R3
+    await browser.cleanup();
+    browser = await launchChromiumPage(`${proxy.baseUrl}/`);
+    const { cdp: freshCdp } = browser;
+    await freshCdp.waitFor('document.getElementById("btnOpenAccountRecovery") !== null');
+    proxy.clear();
+    const restoredPass = "BrandNewMaster!2026Restored";
+    await freshCdp.eval(`
+      openAccountRecoveryView();
+      document.getElementById("recUsernameInput").value = "zk_rec_user1";
+      document.getElementById("recRecoveryKeyInput").value = ${JSON.stringify(recKey2)};
+      handleRecoveryVerifyStep();
+    `);
+    await freshCdp.waitFor('document.getElementById("recStep2Panel")?.style.display === "block" && (document.getElementById("recNewKeyDisplay")?.value || "").startsWith("au1rk1_")');
+    const recSummaryText = await freshCdp.eval('document.getElementById("recDecryptedSummary")?.textContent');
+    assert.ok(recSummaryText.includes("2 item(s)"), `Expected 2 items recovered locally, got: ${recSummaryText}`);
+    const recKey3 = await freshCdp.eval('document.getElementById("recNewKeyDisplay")?.value');
+
+    await freshCdp.eval(`
+      document.getElementById("recNewPasswordInput").value = ${JSON.stringify(restoredPass)};
+      document.getElementById("recConfirmPasswordInput").value = ${JSON.stringify(restoredPass)};
+      document.getElementById("recNewKeySavedChk").checked = true;
+      document.getElementById("recNewKeyVerifyInput").value = ${JSON.stringify(recKey3)};
+      handleRecoveryCompleteStep();
+    `);
+    await freshCdp.waitFor(`!isVaultLocked() && vaultItems.some(i => i.title === ${JSON.stringify(itemTitle)})`);
+    assertZeroKnowledgeCapture(proxy.captured, [restoredPass, "RecoverUser1!Master2026", recKey2, recKey3, itemTitle, itemPass], "Clean-Browser Recovery Complete");
+    assert.ok(proxy.captured.some(r => r.method === "POST" && r.url === "/api/recovery/complete" && r.statusCode === 200));
+
+    // Confirm old password now rejected on prelogin+login
+    const preAfterRec = await (await fetch(`${proxy.baseUrl}/api/auth/zk/prelogin`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "zk_rec_user1" })
+    })).json();
+    const oldProof = await Au1Crypto.deriveAuthProofBase64("RecoverUser1!Master2026", preAfterRec.auth_salt_base64, preAfterRec.kdf_iterations);
+    const oldLoginRes = await fetch(`${proxy.baseUrl}/api/auth/zk/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "zk_rec_user1", auth_proof_base64: oldProof })
+    });
+    assert.equal(oldLoginRes.status, 401, "Old password must be rejected after recovery complete");
   });
 } finally {
   if (browser) await browser.cleanup();

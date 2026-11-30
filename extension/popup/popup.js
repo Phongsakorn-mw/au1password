@@ -7,7 +7,329 @@ let currentFullUrl = "";
 let rootHost = "";
 let activeCategory = "all";
 let isPasswordVisible = false;
+let isTotpSecretVisible = false;
+let isDrawerTotpCodeVisible = false;
+const revealedTotpIds = new Set();
 let isSaving = false;
+let isDeleting = false;
+let currentPopupLang = "en";
+let pending2faAccountId = null;
+let popupUseBackup2fa = false;
+let popupPendingRegRecoveryKey = "";
+let popupSettingsRecMode = null;
+let popupSettingsRecKeyString = "";
+let popupStagedBackup = null;
+let popupBackupRevealed = false;
+let popupTwofaEnabled = false;
+let popupRecoveryState = null;
+
+const EXT_I18N = {
+  en: {
+    locked: "Locked",
+    unlocked: "Unlocked",
+    offline: "Offline",
+    reveal: "Reveal",
+    mask: "Mask",
+    copy: "Copy",
+    copy_all: "Copy All",
+    copied: "Copied!",
+    copy_otp: "Copy OTP",
+    copy_note: "Copy Note",
+    passkey: "Passkey",
+    fill: "Fill",
+    reused: "Reused",
+    vault_tab: "Vault",
+    gen_tab: "Generator",
+    sync_tab: "Auto-Sync",
+    health_tab: "Health",
+    unlock_title: "Unlock",
+    create_zk_title: "Create",
+    unlock_btn: "Unlock",
+    unlocking_btn: "Unlocking…",
+    verifying_btn: "Verifying…",
+    create_btn: "Create Account",
+    creating_btn: "Creating…",
+    back_to_unlock: "Back to Unlock",
+    unlock_sub_multi: "Enter your username and master password.",
+    unlock_sub_remembered: "Enter your master password to unlock.",
+    unlock_sub_single: "Local single-user vault — enter your master password.",
+    unlock_sub_register: "Derived locally — your master password never leaves this device.",
+    lock_auto: "Vault auto-locked due to inactivity",
+    lock_rotated: "Vault locked: encryption key changed remotely",
+    server_connecting: "Connecting to vault server…",
+    server_unreachable: "Server unreachable ({url}). Check connection and retry.",
+    retry: "Retry",
+    signup_policy_title: "Master Password Policy & Warning",
+    signup_policy_body: "Use at least 12 characters. Forgotten master passwords cannot be recovered without a Recovery Key.",
+    pw_min12: "Master password must be at least 12 characters",
+    pw_mismatch: "Master passwords do not match",
+    setup_rec_signup: "Set up Recovery Key (Recommended)",
+    rec_warn_short: "Anyone with this Recovery Key can decrypt your vault and reset your password.",
+    rec_saved_confirm: "I saved this Recovery Key safely.",
+    rec_confirm_err: "Please confirm saving your Recovery Key and paste it into the verification box.",
+    forgot_pw_recovery: "Forgot password? Recover with Recovery Key",
+    use_backup_code: "Use backup code",
+    use_totp_code: "Use 6-digit TOTP",
+    cancel_2fa: "Cancel 2FA",
+    back_signin: "← Back to Sign In",
+    new_item: "New Item",
+    all_vault_items: "All Vault Items",
+    other_vault_items: "Other Vault Items",
+    search_ph: "Search logins, passkeys, 2FA…",
+    empty_vault_title: "Your vault is empty",
+    empty_vault_body: "Add your first credential for this site or import from browser.",
+    empty_add_first: "+ Add First Item",
+    empty_search_title: "No matching items found",
+    empty_search_body: "Try another search keyword or clear active filters.",
+    clear_filters: "Clear Search & Filters",
+    empty_bucket_title: "No items in this category",
+    new_vault_item: "New Vault Item",
+    edit_vault_item: "Edit Vault Item",
+    save: "Save",
+    save_sync: "Save & Auto-Sync",
+    saving: "Saving…",
+    save_failed_retry: "Save failed ({err}). Your edits are preserved—please retry.",
+    saved_synced: "Saved & Auto-Synced to Cloud!",
+    delete_item: "Delete Item",
+    confirm_delete_twice: "Click again to confirm delete",
+    deleting: "Deleting…",
+    deleted_synced: "Item deleted & Auto-Synced!",
+    rec_section_title: "Recovery Key & Backup Codes",
+    rec_key_label: "Account Recovery Key",
+    enroll_key: "Enroll Key",
+    rotate: "Rotate",
+    revoke: "Revoke",
+    rec_enrolled_badge: "Enrolled (Gen {gen})",
+    rec_none_badge: "Not Set",
+    bak_codes_label: "2FA Backup Codes (10)",
+    bak_requires_2fa: "Enable 2FA in Web Settings first to generate backup codes.",
+    gen_bak_codes: "Generate 10 Backup Codes",
+    regen_bak_codes: "Regenerate 10 Backup Codes",
+    bak_active_badge: "{count}/10 Left",
+    bak_none_badge: "None",
+    activate: "Activate",
+    cancel: "Cancel",
+    confirm: "Confirm",
+    rec_heading: "Recover Account with Recovery Key",
+    rec_verify_btn: "Verify Key & Decrypt Locally",
+    rec_complete_btn: "Re-Encrypt & Restore",
+    rec_decrypted_summary: "Vault decrypted locally ({count} item(s)). Set a new master password and save your new Recovery Key.",
+    rec_success: "Account restored & vault unlocked!"
+  },
+  th: {
+    locked: "ล็อกอยู่",
+    unlocked: "ปลดล็อกแล้ว",
+    offline: "ออฟไลน์",
+    reveal: "แสดง",
+    mask: "ซ่อน",
+    copy: "คัดลอก",
+    copy_all: "คัดลอกทั้งหมด",
+    copied: "คัดลอกแล้ว!",
+    copy_otp: "คัดลอก OTP",
+    copy_note: "คัดลอกบันทึก",
+    passkey: "พาสคีย์",
+    fill: "กรอก",
+    reused: "ซ้ำ",
+    vault_tab: "คลังข้อมูล",
+    gen_tab: "สุ่มรหัสผ่าน",
+    sync_tab: "ซิงค์คลาวด์",
+    health_tab: "ความปลอดภัย",
+    unlock_title: "ปลดล็อก",
+    create_zk_title: "สร้างบัญชี",
+    unlock_btn: "ปลดล็อก",
+    unlocking_btn: "กำลังปลดล็อก…",
+    verifying_btn: "กำลังตรวจสอบ…",
+    create_btn: "สร้างบัญชี",
+    creating_btn: "กำลังสร้าง…",
+    back_to_unlock: "กลับไปปลดล็อก",
+    unlock_sub_multi: "กรอกชื่อผู้ใช้และรหัสผ่านหลักของคุณ",
+    unlock_sub_remembered: "กรอกรหัสผ่านหลักเพื่อปลดล็อก",
+    unlock_sub_single: "คลังในเครื่อง — กรอกรหัสผ่านหลัก",
+    unlock_sub_register: "เข้ารหัสในเครื่อง — รหัสผ่านหลักจะไม่ถูกส่งออกจากอุปกรณ์นี้",
+    lock_auto: "คลังถูกล็อกอัตโนมัติเนื่องจากไม่มีการใช้งาน",
+    lock_rotated: "คลังถูกล็อก: คีย์เข้ารหัสถูกเปลี่ยนจากภายนอก",
+    server_connecting: "กำลังเชื่อมต่อเซิร์ฟเวอร์คลังข้อมูล…",
+    server_unreachable: "ติดต่อเซิร์ฟเวอร์ไม่ได้ ({url}) กรุณาตรวจสอบและลองใหม่",
+    retry: "ลองใหม่",
+    signup_policy_title: "นโยบายรหัสผ่านหลักและคำเตือน",
+    signup_policy_body: "ต้องใช้รหัสผ่านอย่างน้อย 12 ตัวอักษร หากลืมรหัสผ่านหลักจะไม่สามารถกู้คืนได้หากไม่มี Recovery Key",
+    pw_min12: "รหัสผ่านหลักต้องมีความยาวอย่างน้อย 12 ตัวอักษร",
+    pw_mismatch: "รหัสผ่านทั้งสองช่องไม่ตรงกัน",
+    setup_rec_signup: "ตั้งค่า Recovery Key ตอนสมัคร (แนะนำ)",
+    rec_warn_short: "ผู้ที่ถือ Recovery Key นี้สามารถถอดรหัสคลังและรีเซ็ตรหัสผ่านของคุณได้",
+    rec_saved_confirm: "ฉันได้บันทึก Recovery Key นี้ไว้อย่างปลอดภัยแล้ว",
+    rec_confirm_err: "กรุณายืนยันว่าได้บันทึก Recovery Key และวางคีย์ลงในช่องตรวจสอบ",
+    forgot_pw_recovery: "ลืมรหัสผ่านหลัก? กู้คืนด้วย Recovery Key",
+    use_backup_code: "ใช้รหัสสำรองแทน",
+    use_totp_code: "ใช้รหัส Authenticator 6 หลัก",
+    cancel_2fa: "ยกเลิก 2FA",
+    back_signin: "← กลับไปหน้าเข้าสู่ระบบ",
+    new_item: "เพิ่มรายการ",
+    all_vault_items: "รายการในคลังทั้งหมด",
+    other_vault_items: "รายการอื่นในคลัง",
+    search_ph: "ค้นหาบัญชี, พาสคีย์, 2FA…",
+    empty_vault_title: "คลังรหัสผ่านของคุณยังว่างอยู่",
+    empty_vault_body: "เริ่มต้นเพิ่มบัญชีแรกสำหรับเว็บไซต์นี้หรือสร้างรายการใหม่",
+    empty_add_first: "+ เพิ่มรายการแรก",
+    empty_search_title: "ไม่พบรายการที่ตรงกับการค้นหา",
+    empty_search_body: "ลองคำค้นหาอื่น หรือล้างตัวกรองการค้นหา",
+    clear_filters: "ล้างการค้นหาและตัวกรอง",
+    empty_bucket_title: "ยังไม่มีรายการในหมวดหมู่นี้",
+    new_vault_item: "เพิ่มรายการในคลัง",
+    edit_vault_item: "แก้ไขรายการในคลัง",
+    save: "บันทึก",
+    save_sync: "บันทึกและซิงค์",
+    saving: "กำลังบันทึก…",
+    save_failed_retry: "บันทึกไม่สำเร็จ ({err}) ข้อมูลที่แก้ไขยังคงอยู่ กรุณาลองใหม่",
+    saved_synced: "บันทึกและซิงค์ขึ้นคลาวด์แล้ว!",
+    delete_item: "ลบรายการ",
+    confirm_delete_twice: "คลิกอีกครั้งเพื่อยืนยันการลบ",
+    deleting: "กำลังลบ…",
+    deleted_synced: "ลบรายการและซิงค์แล้ว!",
+    rec_section_title: "กุญแจกู้คืนบัญชี & รหัสสำรอง 2FA",
+    rec_key_label: "กุญแจกู้คืนบัญชี (Recovery Key)",
+    enroll_key: "สร้าง Recovery Key",
+    rotate: "เปลี่ยนคีย์",
+    revoke: "เพิกถอน",
+    rec_enrolled_badge: "เปิดใช้งาน (รุ่น {gen})",
+    rec_none_badge: "ยังไม่ได้ตั้งค่า",
+    bak_codes_label: "รหัสสำรอง 2FA (10 รหัส)",
+    bak_requires_2fa: "เปิดใช้ 2FA ในหน้าเว็บตั้งค่าก่อนสร้างรหัสสำรอง",
+    gen_bak_codes: "สร้างรหัสสำรอง 10 รหัส",
+    regen_bak_codes: "สร้างรหัสสำรองใหม่ 10 รหัส",
+    bak_active_badge: "เหลือ {count}/10",
+    bak_none_badge: "ยังไม่มี",
+    activate: "เปิดใช้งาน",
+    cancel: "ยกเลิก",
+    confirm: "ยืนยัน",
+    rec_heading: "กู้คืนบัญชีด้วย Recovery Key",
+    rec_verify_btn: "ตรวจสอบคีย์และถอดรหัสคลัง",
+    rec_complete_btn: "เข้ารหัสใหม่และกู้คืนบัญชี",
+    rec_decrypted_summary: "ถอดรหัสคลังสำเร็จ ({count} รายการ) ตั้งรหัสผ่านใหม่และบันทึก Recovery Key ชุดใหม่ด้านล่าง",
+    rec_success: "กู้คืนบัญชีและปลดล็อกคลังเรียบร้อยแล้ว!"
+  }
+};
+
+function extT(key, vars = {}) {
+  const dict = EXT_I18N[currentPopupLang] || EXT_I18N.en;
+  let s = dict[key] || EXT_I18N.en[key] || key;
+  for (const [k, v] of Object.entries(vars)) {
+    s = s.replaceAll(`{${k}}`, String(v));
+  }
+  return s;
+}
+
+function applyPopupI18n() {
+  if (document.documentElement) document.documentElement.lang = currentPopupLang;
+  const setTxt = (id, key) => { const el = document.getElementById(id); if (el) el.textContent = extT(key); };
+  const langBtn = document.getElementById("btnPopupLangToggle");
+  if (langBtn) langBtn.textContent = currentPopupLang.toUpperCase();
+  const lockedLangBtn = document.getElementById("btnLockedLangToggle");
+  if (lockedLangBtn) lockedLangBtn.textContent = currentPopupLang === "th" ? "EN / ไทย" : "TH / EN";
+  const langSel = document.getElementById("settingLangSelect");
+  if (langSel) langSel.value = currentPopupLang;
+  const searchEl = document.getElementById("searchInput");
+  if (searchEl) searchEl.placeholder = extT("search_ph");
+
+  const tabMap = { vault: "vault_tab", gen: "gen_tab", sync: "sync_tab", settings: "health_tab" };
+  document.querySelectorAll(".tab-btn").forEach(btn => {
+    const k = tabMap[btn.dataset.tab];
+    const sp = btn.querySelector("span");
+    if (k && sp) sp.textContent = extT(k);
+  });
+
+  setTxt("popupSignupPolicyTitle", "signup_policy_title");
+  setTxt("popupSignupPolicyBody", "signup_policy_body");
+  setTxt("popupRegWithRecoveryLabel", "setup_rec_signup");
+  setTxt("popupRegRecoveryWarn", "rec_warn_short");
+  setTxt("popupRegRecoverySavedText", "rec_saved_confirm");
+  setTxt("btnPopupForgotRecovery", "forgot_pw_recovery");
+  setTxt("btnTogglePopup2faMode", popupUseBackup2fa ? "use_totp_code" : "use_backup_code");
+  setTxt("btnCancel2fa", "cancel_2fa");
+  setTxt("btnCancelPopupRecovery", "back_signin");
+  setTxt("popupRecHeading", "rec_heading");
+  setTxt("btnPopupRecVerify", "rec_verify_btn");
+  setTxt("btnPopupRecComplete", "rec_complete_btn");
+  setTxt("popupRecSectionTitle", "rec_section_title");
+  setTxt("popupSettingsRecTitle", "rec_key_label");
+  setTxt("btnPopupEnrollRec", "enroll_key");
+  setTxt("btnPopupRotateRec", "rotate");
+  setTxt("btnPopupRevokeRec", "revoke");
+  setTxt("popupSettingsBakTitle", "bak_codes_label");
+  setTxt("popupSettingsBak2faHint", "bak_requires_2fa");
+  setTxt("btnActivatePopupBakStage", "activate");
+  setTxt("btnCancelPopupBakStage", "cancel");
+  setTxt("btnConfirmPopupSettingsRec", "confirm");
+  setTxt("btnCancelPopupSettingsRec", "cancel");
+
+  const newItemSpan = document.querySelector("#btnNewItem span");
+  if (newItemSpan) newItemSpan.textContent = extT("new_item");
+  const drawerTopSave = document.getElementById("btnDrawerSaveTop");
+  if (drawerTopSave && !isSaving) drawerTopSave.textContent = extT("save");
+
+  const badge = document.getElementById("vaultStatusBadge");
+  if (badge) badge.textContent = popupVaultLocked ? extT("locked") : extT("unlocked");
+
+  const btnUnlock = document.getElementById("btnPopupUnlock");
+  const btnToggle = document.getElementById("btnToggleAuthMode");
+  if (btnUnlock && !popupAuthInFlight) {
+    btnUnlock.textContent = authMode === "register" ? extT("create_btn") : extT("unlock_btn");
+  }
+  if (btnToggle) {
+    btnToggle.textContent = authMode === "register" ? extT("back_to_unlock") : extT("create_btn");
+  }
+  const subTitle = document.getElementById("unlockSubtitle");
+  if (subTitle) {
+    if (authMode === "register") subTitle.textContent = extT("unlock_sub_register");
+    else if (isSingleUserServer) subTitle.textContent = extT("unlock_sub_single");
+    else {
+      const hasRemembered = Boolean(document.getElementById("displayUsername")?.textContent?.trim());
+      subTitle.textContent = extT(hasRemembered ? "unlock_sub_remembered" : "unlock_sub_multi");
+    }
+  }
+
+  if (typeof renderPopupRecoveryBadges === "function") renderPopupRecoveryBadges();
+}
+
+function setPopupLanguage(lang) {
+  currentPopupLang = lang === "th" ? "th" : "en";
+  if (typeof localStorage !== "undefined") {
+    try { localStorage.setItem("au1_ext_lang", currentPopupLang); } catch (_) {}
+  }
+  if (window.chrome?.storage?.local) {
+    chrome.storage.local.set({ extLang: currentPopupLang });
+  }
+  applyPopupI18n();
+  if (!popupVaultLocked && typeof renderAllItems === "function") {
+    renderAllItems(document.getElementById("searchInput")?.value || "");
+  }
+}
+
+function initPopupLanguage() {
+  let saved = "";
+  if (typeof localStorage !== "undefined") {
+    try { saved = localStorage.getItem("au1_ext_lang") || ""; } catch (_) {}
+  }
+  if (saved === "th" || saved === "en") {
+    currentPopupLang = saved;
+  } else if (typeof navigator !== "undefined" && typeof navigator.language === "string" && navigator.language.toLowerCase().startsWith("th")) {
+    currentPopupLang = "th";
+  } else {
+    currentPopupLang = "en";
+  }
+  applyPopupI18n();
+  if (window.chrome?.storage?.local) {
+    chrome.storage.local.get("extLang", (data) => {
+      if (data && (data.extLang === "th" || data.extLang === "en") && data.extLang !== currentPopupLang) {
+        currentPopupLang = data.extLang;
+        applyPopupI18n();
+        if (!popupVaultLocked && typeof renderAllItems === "function") {
+          renderAllItems(document.getElementById("searchInput")?.value || "");
+        }
+      }
+    });
+  }
+}
 
 // Thai Mnemonic Pattern Constants
 const THAI_DAYS = ["อา", "จ", "อ", "พ", "พฤ", "ศ", "ส"];
@@ -259,6 +581,7 @@ function switchTab(tabName) {
   } else if (tabName === "settings") {
     updateHealthMetrics();
     loadAutoLockSetting();
+    if (typeof loadExtensionRecoverySettings === "function") loadExtensionRecoverySettings();
   }
 }
 
@@ -273,7 +596,11 @@ async function updateAllTotpTimers() {
     if (!td) continue;
     const codeEl = card.querySelector(".totp-code");
     const timerEl = card.querySelector(".totp-timer");
-    if (codeEl) codeEl.textContent = `${td.otp.slice(0, 3)} ${td.otp.slice(3)}`;
+    if (codeEl) {
+      codeEl.textContent = revealedTotpIds.has(id)
+        ? `${td.otp.slice(0, 3)} ${td.otp.slice(3)}`
+        : "••• •••";
+    }
     if (timerEl) timerEl.textContent = `${td.secondsLeft}s`;
   }
 }
@@ -288,12 +615,14 @@ async function createItemCard(it, isSuggested = false, reusedSet = null) {
   if (it.totp) {
     const totpData = await getTotp(it.totp);
     if (totpData) {
-      const fmtCode = `${totpData.otp.slice(0, 3)} ${totpData.otp.slice(3)}`;
+      const isRevealed = revealedTotpIds.has(it.id);
+      const dispCode = isRevealed ? `${totpData.otp.slice(0, 3)} ${totpData.otp.slice(3)}` : "••• •••";
       totpHtml = `
-        <div class="totp-row" onclick="event.stopPropagation()">
-          <span class="totp-code">${fmtCode}</span>
+        <div class="totp-row">
+          <span class="totp-code">${dispCode}</span>
           <span class="totp-timer">${totpData.secondsLeft}s</span>
-          <button class="btn-sm btn-copy-totp" style="margin-left: auto;">Copy OTP</button>
+          <button type="button" class="btn-sm btn-toggle-totp" style="margin-left: auto;">${escapeHtml(extT(isRevealed ? "mask" : "reveal"))}</button>
+          <button type="button" class="btn-sm btn-copy-totp">${escapeHtml(extT("copy_otp"))}</button>
         </div>
       `;
     }
@@ -411,6 +740,31 @@ async function createItemCard(it, isSuggested = false, reusedSet = null) {
     });
   }
 
+  const totpRow = card.querySelector(".totp-row");
+  if (totpRow) {
+    totpRow.addEventListener("click", (e) => e.stopPropagation());
+  }
+
+  const btnToggleTotp = card.querySelector(".btn-toggle-totp");
+  if (btnToggleTotp) {
+    btnToggleTotp.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      if (revealedTotpIds.has(it.id)) {
+        revealedTotpIds.delete(it.id);
+      } else {
+        revealedTotpIds.add(it.id);
+      }
+      const td = await getTotp(it.totp);
+      const codeEl = card.querySelector(".totp-code");
+      if (codeEl) {
+        codeEl.textContent = (revealedTotpIds.has(it.id) && td)
+          ? `${td.otp.slice(0, 3)} ${td.otp.slice(3)}`
+          : "••• •••";
+      }
+      btnToggleTotp.textContent = extT(revealedTotpIds.has(it.id) ? "mask" : "reveal");
+    });
+  }
+
   const btnCopyTotp = card.querySelector(".btn-copy-totp");
   if (btnCopyTotp) {
     btnCopyTotp.addEventListener("click", async (e) => {
@@ -505,17 +859,68 @@ async function renderAllItems(query = "") {
 
   // Render All Section
   if (finalAll.length > 0) {
-    allSectionTitle.textContent = finalMatched.length > 0 ? "Other Vault Items" : "All Vault Items";
+    allSectionTitle.textContent = finalMatched.length > 0 ? extT("other_vault_items") : extT("all_vault_items");
     for (const it of finalAll) {
       const card = await createItemCard(it, false, reusedSet);
       allContainer.appendChild(card);
     }
   } else if (finalMatched.length === 0) {
-    allContainer.innerHTML = `<div style="text-align: center; color: var(--muted); padding: 24px 10px; font-size: 12px;">No matching items found</div>`;
+    const hasAnyActive = allItems.some(it => !it.trashed && !it.archived);
+    const hasFilter = Boolean(q) || activeCategory !== "all";
+    const emptyEl = document.createElement("div");
+    emptyEl.style.textAlign = "center";
+    emptyEl.style.color = "var(--muted)";
+    emptyEl.style.padding = "24px 10px";
+    emptyEl.style.fontSize = "12px";
+
+    if (!hasAnyActive && !q && activeCategory === "all") {
+      emptyEl.dataset.emptyState = "empty-vault";
+      emptyEl.innerHTML = `<div style="font-weight:700;color:#fff;margin-bottom:4px;">${escapeHtml(extT("empty_vault_title"))}</div><div style="font-size:11px;margin-bottom:10px;">${escapeHtml(extT("empty_vault_body"))}</div>`;
+      const addBtn = document.createElement("button");
+      addBtn.type = "button";
+      addBtn.className = "btn-sm btn-primary";
+      addBtn.style.margin = "0 auto";
+      addBtn.textContent = extT("empty_add_first");
+      addBtn.addEventListener("click", () => openItemEditor(null));
+      emptyEl.appendChild(addBtn);
+    } else if (hasFilter) {
+      emptyEl.dataset.emptyState = "no-results";
+      emptyEl.innerHTML = `<div style="font-weight:700;color:#fff;margin-bottom:4px;">${escapeHtml(extT("empty_search_title"))}</div><div style="font-size:11px;margin-bottom:10px;">${escapeHtml(extT("empty_search_body"))}</div>`;
+      const clrBtn = document.createElement("button");
+      clrBtn.type = "button";
+      clrBtn.className = "btn-sm btn-secondary";
+      clrBtn.style.margin = "0 auto";
+      clrBtn.textContent = extT("clear_filters");
+      clrBtn.addEventListener("click", () => {
+        const sInp = document.getElementById("searchInput");
+        const clr = document.getElementById("btnClearSearch");
+        if (sInp) sInp.value = "";
+        if (clr) clr.style.display = "none";
+        activeCategory = "all";
+        renderAllItems("");
+      });
+      emptyEl.appendChild(clrBtn);
+    } else {
+      emptyEl.dataset.emptyState = "empty-bucket";
+      emptyEl.textContent = extT("empty_bucket_title");
+    }
+    allContainer.appendChild(emptyEl);
   }
 }
 
 // ITEM EDITOR DRAWER (CREATE & EDIT)
+function showDrawerError(msg) {
+  const errEl = document.getElementById("drawerActionError");
+  if (!errEl) return;
+  if (!msg) {
+    errEl.style.display = "none";
+    errEl.textContent = "";
+    return;
+  }
+  errEl.textContent = msg;
+  errEl.style.display = "block";
+}
+
 function openItemEditor(item = null) {
   if (document.body.classList.contains("vault-locked")) return;
   const drawer = document.getElementById("itemEditDrawer");
@@ -523,10 +928,22 @@ function openItemEditor(item = null) {
   const btnDelete = document.getElementById("btnDrawerDelete");
   const btnOpenUrl = document.getElementById("btnOpenEditUrl");
   const previewTotp = document.getElementById("editTotpPreview");
+  const totpInput = document.getElementById("editTotp");
+  const totpEyeBtn = document.getElementById("btnToggleEditTotpEye");
+  const totpCodeBtn = document.getElementById("btnToggleDrawerTotpCode");
+
+  showDrawerError("");
+  isPasswordVisible = false;
+  isTotpSecretVisible = false;
+  isDrawerTotpCodeVisible = false;
+  document.getElementById("editPassword").type = "password";
+  if (totpInput) totpInput.type = "password";
+  if (totpEyeBtn) totpEyeBtn.textContent = extT("reveal");
+  if (totpCodeBtn) totpCodeBtn.textContent = extT("reveal");
 
   if (!item) {
     // NEW ITEM
-    drawerTitle.textContent = "New Vault Item";
+    drawerTitle.textContent = extT("new_vault_item");
     btnDelete.style.display = "none";
     document.getElementById("editItemId").value = "";
     document.getElementById("editType").value = "login";
@@ -548,7 +965,7 @@ function openItemEditor(item = null) {
     previewTotp.style.display = "none";
   } else {
     // EDIT EXISTING ITEM
-    drawerTitle.textContent = "Edit Vault Item";
+    drawerTitle.textContent = extT("edit_vault_item");
     btnDelete.style.display = "inline-flex";
     document.getElementById("editItemId").value = item.id || "";
     document.getElementById("editType").value = item.type || "login";
@@ -564,9 +981,6 @@ function openItemEditor(item = null) {
     updateDrawerTotpPreview(item.totp);
   }
 
-  isPasswordVisible = false;
-  document.getElementById("editPassword").type = "password";
-
   drawer.style.display = "flex";
   document.getElementById("editTitle").focus();
 }
@@ -576,7 +990,8 @@ function resetDeleteBtnState() {
   const btn = document.getElementById("btnDrawerDelete");
   if (btn) {
     delete btn.dataset.confirming;
-    btn.textContent = "Delete Item";
+    btn.disabled = false;
+    btn.textContent = extT("delete_item");
     btn.style.background = "";
     btn.style.color = "";
     btn.style.borderColor = "";
@@ -589,14 +1004,18 @@ function resetDeleteBtnState() {
 
 function closeItemEditor() {
   resetDeleteBtnState();
+  showDrawerError("");
+  isTotpSecretVisible = false;
+  isDrawerTotpCodeVisible = false;
   document.getElementById("itemEditDrawer").style.display = "none";
 }
 
-// Live TOTP preview in drawer
+// Live TOTP preview in drawer (masked by default until user clicks Reveal)
 async function updateDrawerTotpPreview(secret) {
   const previewBox = document.getElementById("editTotpPreview");
   const codeEl = document.getElementById("editTotpCode");
   const timerEl = document.getElementById("editTotpTimer");
+  const toggleBtn = document.getElementById("btnToggleDrawerTotpCode");
 
   if (!secret) {
     previewBox.style.display = "none";
@@ -606,8 +1025,9 @@ async function updateDrawerTotpPreview(secret) {
   const td = await getTotp(secret);
   if (td) {
     previewBox.style.display = "flex";
-    codeEl.textContent = `${td.otp.slice(0, 3)} ${td.otp.slice(3)}`;
+    codeEl.textContent = isDrawerTotpCodeVisible ? `${td.otp.slice(0, 3)} ${td.otp.slice(3)}` : "••• •••";
     timerEl.textContent = `${td.secondsLeft}s`;
+    if (toggleBtn) toggleBtn.textContent = extT(isDrawerTotpCodeVisible ? "mask" : "reveal");
   } else {
     previewBox.style.display = "none";
   }
@@ -617,11 +1037,14 @@ async function updateDrawerTotpPreview(secret) {
 function handleSaveItem(e) {
   if (e) e.preventDefault();
   if (isSaving) return;
+  showDrawerError("");
 
   const id = document.getElementById("editItemId").value;
   const title = document.getElementById("editTitle").value.trim();
   if (!title) {
-    showToast("Title is required");
+    const msg = currentPopupLang === "th" ? "กรุณากรอกชื่อรายการ" : "Title is required";
+    showDrawerError(msg);
+    showToast(msg, true);
     return;
   }
 
@@ -647,25 +1070,35 @@ function handleSaveItem(e) {
   };
 
   const btnSave = document.getElementById("btnDrawerSave");
-  btnSave.textContent = "Saving…";
+  const btnSaveTop = document.getElementById("btnDrawerSaveTop");
+  btnSave.textContent = extT("saving");
   btnSave.disabled = true;
+  if (btnSaveTop) { btnSaveTop.textContent = extT("saving"); btnSaveTop.disabled = true; }
   isSaving = true;
 
   const urlParams = new URLSearchParams(window.location.search);
   const isPreview = urlParams.get("preview") === "1" || !window.chrome?.runtime?.sendMessage;
 
+  const restoreSaveButtons = () => {
+    btnSave.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg> ${escapeHtml(extT("save_sync"))}`;
+    btnSave.disabled = false;
+    if (btnSaveTop) { btnSaveTop.textContent = extT("save"); btnSaveTop.disabled = false; }
+    isSaving = false;
+  };
+
   if (window.chrome?.runtime?.sendMessage && !isPreview) {
     chrome.runtime.sendMessage({ action: "saveItem", item: itemData }, (res) => {
-      btnSave.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg> Save &amp; Auto-Sync`;
-      btnSave.disabled = false;
-      isSaving = false;
+      const runtimeErr = chrome.runtime.lastError;
+      restoreSaveButtons();
 
-      if (res && res.success) {
-        showToast("Saved & Auto-Synced to Cloud!");
+      if (!runtimeErr && res && res.success) {
+        showToast(extT("saved_synced"));
         closeItemEditor();
         loadVaultData();
       } else {
-        showToast("Error saving: " + (res?.error || "Unknown"));
+        const errMsg = extT("save_failed_retry", { err: runtimeErr?.message || res?.error || "Unknown" });
+        showDrawerError(errMsg);
+        showToast(errMsg, true);
       }
     });
   } else {
@@ -676,10 +1109,8 @@ function handleSaveItem(e) {
     } else {
       allItems.unshift(itemData);
     }
-    btnSave.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg> Save &amp; Auto-Sync`;
-    btnSave.disabled = false;
-    isSaving = false;
-    showToast("Saved & Auto-Synced to Cloud!");
+    restoreSaveButtons();
+    showToast(extT("saved_synced"));
     closeItemEditor();
     renderAllItems(document.getElementById("searchInput").value);
     updateHealthMetrics();
@@ -688,13 +1119,14 @@ function handleSaveItem(e) {
 
 // DELETE ITEM HANDLER (Safe 2-Step Inline Confirmation without window.confirm focus loss)
 function handleDeleteItem() {
+  if (isDeleting) return;
   const btn = document.getElementById("btnDrawerDelete");
   const id = document.getElementById("editItemId").value;
   if (!id) return;
 
   if (!btn.dataset.confirming) {
     btn.dataset.confirming = "true";
-    btn.textContent = "Click again to confirm delete";
+    btn.textContent = extT("confirm_delete_twice");
     btn.style.background = "rgba(239, 68, 68, 0.2)";
     btn.style.color = "#ef4444";
     btn.style.borderColor = "#ef4444";
@@ -704,23 +1136,31 @@ function handleDeleteItem() {
   }
 
   resetDeleteBtnState();
+  showDrawerError("");
 
   const urlParams = new URLSearchParams(window.location.search);
   const isPreview = urlParams.get("preview") === "1" || !window.chrome?.runtime?.sendMessage;
 
   if (window.chrome?.runtime?.sendMessage && !isPreview) {
+    isDeleting = true;
+    if (btn) { btn.disabled = true; btn.textContent = extT("deleting"); }
     chrome.runtime.sendMessage({ action: "deleteItem", id, permanent: false }, (res) => {
-      if (res && res.success) {
-        showToast("Item deleted & Auto-Synced!");
+      const runtimeErr = chrome.runtime.lastError;
+      isDeleting = false;
+      resetDeleteBtnState();
+      if (!runtimeErr && res && res.success) {
+        showToast(extT("deleted_synced"));
         closeItemEditor();
         loadVaultData();
       } else {
-        showToast("Error deleting: " + (res?.error || "Unknown"));
+        const msg = runtimeErr?.message || res?.error || "Unknown";
+        showDrawerError(msg);
+        showToast(msg, true);
       }
     });
   } else {
     allItems = allItems.filter(it => it.id !== id);
-    showToast("Item deleted!");
+    showToast(extT("deleted_synced"));
     closeItemEditor();
     renderAllItems(document.getElementById("searchInput").value);
     updateHealthMetrics();
@@ -787,8 +1227,10 @@ function loadSyncStatus(autoPullIfConfigured = false) {
           timestampEl.textContent = providerData.last_sync || "Just now";
           if (targetFolderEl) targetFolderEl.textContent = providerData.target_folder || providerData.repo || providerData.project_id || providerData.endpoint_url || "Cloud";
           if (headerIndicator) {
-            headerIndicator.querySelector(".dot").className = "dot online";
-            headerIndicator.querySelector(".sync-text").textContent = "Auto-Sync";
+            const dot = headerIndicator.querySelector(".dot");
+            const syncTxt = headerIndicator.querySelector(".sync-text");
+            if (dot) dot.className = "dot online";
+            if (syncTxt) syncTxt.textContent = "Auto-Sync";
           }
 
           if (autoPullIfConfigured && !window._hasAutoPulled) {
@@ -801,8 +1243,10 @@ function loadSyncStatus(autoPullIfConfigured = false) {
           subtitle.textContent = `Provider: ${providerName} (Configure in App)`;
           timestampEl.textContent = providerData?.last_sync || "Local only";
           if (headerIndicator) {
-            headerIndicator.querySelector(".dot").className = "dot";
-            headerIndicator.querySelector(".sync-text").textContent = "Local";
+            const dot = headerIndicator.querySelector(".dot");
+            const syncTxt = headerIndicator.querySelector(".sync-text");
+            if (dot) dot.className = "dot";
+            if (syncTxt) syncTxt.textContent = "Local";
           }
         }
       } else {
@@ -929,17 +1373,64 @@ function isSafeHttpUrl(urlStr) {
   }
 }
 
+function resetPopupRegRecoveryUi() {
+  popupPendingRegRecoveryKey = "";
+  const chk = document.getElementById("popupRegWithRecoveryChk");
+  const setup = document.getElementById("popupRegRecoverySetup");
+  const disp = document.getElementById("popupRegRecoveryDisplay");
+  const saved = document.getElementById("popupRegRecoverySavedChk");
+  const verify = document.getElementById("popupRegRecoveryVerifyInput");
+  const revBtn = document.getElementById("btnTogglePopupRegRecReveal");
+  if (chk) chk.checked = false;
+  if (setup) setup.style.display = "none";
+  if (disp) { disp.value = ""; disp.type = "password"; }
+  if (saved) saved.checked = false;
+  if (verify) { verify.value = ""; verify.type = "password"; }
+  if (revBtn) revBtn.textContent = extT("reveal");
+}
+
 function clearSensitiveAuthInputs() {
   pending2faTempToken = null;
   pending2faUsername = "";
+  pending2faAccountId = null;
+  popupUseBackup2fa = false;
+  resetPopupRegRecoveryUi();
   const passInput = document.getElementById("popupMasterPass");
   const confirmInput = document.getElementById("popupConfirmPass");
   const totpInput = document.getElementById("popup2faCode");
+  const backupInput = document.getElementById("popup2faBackupCode");
   const totpWrap = document.getElementById("popup2faWrapper");
+  const backupWrap = document.getElementById("popup2faBackupInputWrap");
   if (passInput) passInput.value = "";
   if (confirmInput) confirmInput.value = "";
-  if (totpInput) totpInput.value = "";
+  if (totpInput) { totpInput.value = ""; totpInput.style.display = "block"; }
+  if (backupInput) { backupInput.value = ""; backupInput.type = "password"; }
+  if (backupWrap) backupWrap.style.display = "none";
   if (totpWrap) totpWrap.style.display = "none";
+}
+
+function setPopupBootBanner(mode, msg = "") {
+  const banner = document.getElementById("popupServerBootBanner");
+  const txt = document.getElementById("popupServerBootText");
+  const retryBtn = document.getElementById("btnRetryPopupStatus");
+  if (!banner) return;
+  if (mode === "hidden") {
+    banner.style.display = "none";
+    if (retryBtn) retryBtn.style.display = "none";
+    return;
+  }
+  banner.style.display = "flex";
+  if (mode === "error") {
+    banner.style.background = "rgba(244,63,94,0.12)";
+    banner.style.borderColor = "rgba(244,63,94,0.35)";
+    if (txt) txt.textContent = msg;
+    if (retryBtn) { retryBtn.textContent = extT("retry"); retryBtn.style.display = "inline-flex"; }
+  } else {
+    banner.style.background = "rgba(59,130,246,0.12)";
+    banner.style.borderColor = "rgba(59,130,246,0.3)";
+    if (txt) txt.textContent = msg || extT("server_connecting");
+    if (retryBtn) retryBtn.style.display = "none";
+  }
 }
 
 function showUnlockError(message, { legacyServerUrl = null } = {}) {
@@ -978,6 +1469,9 @@ function setAuthMode(mode) {
   const heading = document.getElementById("unlockHeading");
   const subTitle = document.getElementById("unlockSubtitle");
   const confirmWrap = document.getElementById("confirmPassWrapper");
+  const policyBox = document.getElementById("popupSignupPolicyBox");
+  const regRecBox = document.getElementById("popupRegRecoveryBox");
+  const forgotRow = document.getElementById("popupForgotRow");
   const btnUnlock = document.getElementById("btnPopupUnlock");
   const btnToggle = document.getElementById("btnToggleAuthMode");
   const acctBox = document.getElementById("rememberedAccountBox");
@@ -985,11 +1479,14 @@ function setAuthMode(mode) {
   const userInp = document.getElementById("popupUsername");
 
   if (authMode === "register") {
-    if (heading) heading.innerHTML = `Create <span style="color:#3B82F6;">ZK</span> Account`;
-    if (subTitle) subTitle.textContent = "Derived locally — your master password never leaves this device.";
+    if (heading) heading.innerHTML = `${escapeHtml(extT("create_zk_title"))} <span style="color:#3B82F6;">ZK</span> Account`;
+    if (subTitle) subTitle.textContent = extT("unlock_sub_register");
     if (confirmWrap) confirmWrap.style.display = "block";
-    if (btnUnlock) btnUnlock.textContent = "Create Account";
-    if (btnToggle) btnToggle.textContent = "Back to Unlock";
+    if (policyBox) policyBox.style.display = "block";
+    if (regRecBox) regRecBox.style.display = "block";
+    if (forgotRow) forgotRow.style.display = "none";
+    if (btnUnlock) btnUnlock.textContent = extT("create_btn");
+    if (btnToggle) btnToggle.textContent = extT("back_to_unlock");
     if (acctBox) acctBox.style.display = "none";
     if (inputWrap) inputWrap.style.display = "block";
     if (userInp) userInp.value = "";
@@ -997,15 +1494,18 @@ function setAuthMode(mode) {
     return;
   }
 
-  if (heading) heading.innerHTML = `Unlock <span style="color:#3B82F6;">Au1</span>Password`;
+  if (heading) heading.innerHTML = `${escapeHtml(extT("unlock_title"))} <span style="color:#3B82F6;">Au1</span>Password`;
   if (confirmWrap) confirmWrap.style.display = "none";
-  if (btnUnlock) btnUnlock.textContent = "Unlock";
-  if (btnToggle) btnToggle.textContent = "Create Account";
+  if (policyBox) policyBox.style.display = "none";
+  if (regRecBox) regRecBox.style.display = "none";
+  if (forgotRow) forgotRow.style.display = "block";
+  if (btnUnlock) btnUnlock.textContent = extT("unlock_btn");
+  if (btnToggle) btnToggle.textContent = extT("create_btn");
 
   if (isSingleUserServer) {
     if (acctBox) acctBox.style.display = "none";
     if (inputWrap) inputWrap.style.display = "none";
-    if (subTitle) subTitle.textContent = "Local single-user vault — enter your master password.";
+    if (subTitle) subTitle.textContent = extT("unlock_sub_single");
   } else if (window.chrome?.storage?.local) {
     chrome.storage.local.get("lastUsername", (data) => {
       if (typeof window.updateAccountUI === "function") {
@@ -1030,7 +1530,15 @@ function setExtensionLockedState(locked) {
   popupVaultLocked = Boolean(locked);
   vaultStateVersion += 1;
 
-  if (locked) allItems = [];
+  if (locked) {
+    allItems = [];
+    revealedTotpIds.clear();
+    popupRecoveryState = null;
+    popupSettingsRecMode = null;
+    popupSettingsRecKeyString = "";
+    popupStagedBackup = null;
+    popupBackupRevealed = false;
+  }
 
   const badge = document.getElementById("vaultStatusBadge");
   const matchedList = document.getElementById("matchedList");
@@ -1051,7 +1559,7 @@ function setExtensionLockedState(locked) {
     if (allItemsList) allItemsList.innerHTML = "";
     document.body.classList.add("vault-locked");
     if (badge) {
-      badge.textContent = "Locked";
+      badge.textContent = extT("locked");
       badge.className = "badge locked";
     }
     unauthenticatedInertEls.forEach(el => {
@@ -1132,8 +1640,29 @@ function completeAuthUnlockSuccess(username) {
 }
 
 // UNLOCK / REGISTER / 2FA HANDLER
+let popupAuthInFlight = false;
+
+function togglePopup2faMode() {
+  popupUseBackup2fa = !popupUseBackup2fa;
+  const totpInput = document.getElementById("popup2faCode");
+  const backupWrap = document.getElementById("popup2faBackupInputWrap");
+  const backupInput = document.getElementById("popup2faBackupCode");
+  const modeBtn = document.getElementById("btnTogglePopup2faMode");
+  if (totpInput) totpInput.style.display = popupUseBackup2fa ? "none" : "block";
+  if (backupWrap) backupWrap.style.display = popupUseBackup2fa ? "block" : "none";
+  if (modeBtn) modeBtn.textContent = extT(popupUseBackup2fa ? "use_totp_code" : "use_backup_code");
+  if (popupUseBackup2fa) {
+    if (backupInput) { backupInput.type = "password"; backupInput.focus(); }
+    const revBtn = document.getElementById("btnTogglePopup2faBackupReveal");
+    if (revBtn) revBtn.textContent = extT("reveal");
+  } else if (totpInput) {
+    totpInput.focus();
+  }
+}
+
 function handlePopupUnlock(e) {
   if (e) e.preventDefault();
+  if (popupAuthInFlight) return;
   const userInput = document.getElementById("popupUsername");
   let username = (userInput ? userInput.value : "").trim();
   if (!username && !isSingleUserServer && authMode === "unlock") {
@@ -1144,16 +1673,11 @@ function handlePopupUnlock(e) {
   const confirmInput = document.getElementById("popupConfirmPass");
   const totpWrap = document.getElementById("popup2faWrapper");
   const totpInput = document.getElementById("popup2faCode");
+  const backupInput = document.getElementById("popup2faBackupCode");
   const btnUnlock = document.getElementById("btnPopupUnlock");
 
-  // Step 2: 2FA Verification + Local Decryption
+  // Step 2: 2FA Verification (TOTP or One-Time Backup Code) + Local Decryption
   if (pending2faTempToken) {
-    const code = (totpInput ? totpInput.value : "").trim();
-    if (!code) {
-      showUnlockError("Please enter the 6-digit 2FA code");
-      totpInput?.focus();
-      return;
-    }
     const password = passInput ? passInput.value : "";
     if (!password) {
       clearSensitiveAuthInputs();
@@ -1161,7 +1685,55 @@ function handlePopupUnlock(e) {
       return;
     }
 
-    btnUnlock.textContent = "Verifying…";
+    if (popupUseBackup2fa) {
+      const backupCode = (backupInput ? backupInput.value : "").trim();
+      if (!backupCode) {
+        showUnlockError("Please enter an unused 2FA backup code");
+        backupInput?.focus();
+        return;
+      }
+      popupAuthInFlight = true;
+      btnUnlock.textContent = extT("verifying_btn");
+      btnUnlock.disabled = true;
+      hideUnlockNotices();
+      chrome.runtime.sendMessage({
+        action: "useBackupCodeAndDecrypt",
+        temp_token: pending2faTempToken,
+        account_id: pending2faAccountId,
+        backup_code: backupCode,
+        password,
+        username: pending2faUsername || username
+      }, (res) => {
+        popupAuthInFlight = false;
+        btnUnlock.textContent = extT("unlock_btn");
+        btnUnlock.disabled = false;
+        const runtimeErr = chrome.runtime.lastError;
+        if (!runtimeErr && res && res.success) {
+          completeAuthUnlockSuccess(res.data?.username || pending2faUsername || username);
+          showToast(currentPopupLang === "th"
+            ? `ยืนยันด้วยรหัสสำรองแล้ว (เหลือ ${res.remaining_count ?? "?"} รหัส)`
+            : `Signed in with backup code (${res.remaining_count ?? "?"} remaining)`);
+        } else {
+          const msg = runtimeErr?.message || res?.error || "Invalid backup code";
+          if (/expired|password/i.test(msg)) {
+            clearSensitiveAuthInputs();
+          }
+          showUnlockError(msg);
+          backupInput?.focus();
+        }
+      });
+      return;
+    }
+
+    const code = (totpInput ? totpInput.value : "").trim();
+    if (!code) {
+      showUnlockError("Please enter the 6-digit 2FA code");
+      totpInput?.focus();
+      return;
+    }
+
+    popupAuthInFlight = true;
+    btnUnlock.textContent = extT("verifying_btn");
     btnUnlock.disabled = true;
     hideUnlockNotices();
 
@@ -1170,9 +1742,11 @@ function handlePopupUnlock(e) {
       temp_token: pending2faTempToken,
       totp_code: code,
       password,
-      username: pending2faUsername || username
+      username: pending2faUsername || username,
+      account_id: pending2faAccountId || undefined
     }, (res) => {
-      btnUnlock.textContent = "Unlock";
+      popupAuthInFlight = false;
+      btnUnlock.textContent = extT("unlock_btn");
       btnUnlock.disabled = false;
       const runtimeErr = chrome.runtime.lastError;
       if (!runtimeErr && res && res.success) {
@@ -1210,43 +1784,75 @@ function handlePopupUnlock(e) {
       passInput?.focus();
       return;
     }
+    if (password.length < 12) {
+      showUnlockError(extT("pw_min12"));
+      passInput?.classList.add("input-error");
+      passInput?.focus();
+      return;
+    }
     if (password !== confirmPass) {
-      showUnlockError("Master passwords do not match");
+      showUnlockError(extT("pw_mismatch"));
       confirmInput?.classList.add("input-error");
       confirmInput?.focus();
       return;
     }
 
-    btnUnlock.textContent = "Creating…";
+    const wantsRec = Boolean(document.getElementById("popupRegWithRecoveryChk")?.checked);
+    let recKeyPayload = undefined;
+    if (wantsRec) {
+      const savedChk = Boolean(document.getElementById("popupRegRecoverySavedChk")?.checked);
+      const typedVerify = (document.getElementById("popupRegRecoveryVerifyInput")?.value || "").replace(/\s+/g, "");
+      if (!popupPendingRegRecoveryKey || !savedChk || typedVerify !== popupPendingRegRecoveryKey) {
+        showUnlockError(extT("rec_confirm_err"));
+        document.getElementById("popupRegRecoveryVerifyInput")?.focus();
+        return;
+      }
+      recKeyPayload = popupPendingRegRecoveryKey;
+    }
+
+    popupAuthInFlight = true;
+    btnUnlock.textContent = extT("creating_btn");
     btnUnlock.disabled = true;
 
     if (window.chrome?.runtime?.sendMessage) {
-      chrome.runtime.sendMessage({
+      const regMsg = {
         action: "register",
         username,
         password,
         confirmPassword: confirmPass
-      }, (res) => {
-        btnUnlock.textContent = "Create Account";
+      };
+      if (recKeyPayload) regMsg.recoveryKeyString = recKeyPayload;
+      chrome.runtime.sendMessage(regMsg, (res) => {
+        popupAuthInFlight = false;
+        btnUnlock.textContent = extT("create_btn");
         btnUnlock.disabled = false;
         if (passInput) passInput.value = "";
         if (confirmInput) confirmInput.value = "";
 
         const runtimeErr = chrome.runtime.lastError;
         if (!runtimeErr && res && res.success) {
+          resetPopupRegRecoveryUi();
           authMode = "unlock";
           const confirmWrap = document.getElementById("confirmPassWrapper");
+          const policyBox = document.getElementById("popupSignupPolicyBox");
+          const regRecBox = document.getElementById("popupRegRecoveryBox");
+          const forgotRow = document.getElementById("popupForgotRow");
           const btnToggle = document.getElementById("btnToggleAuthMode");
           const heading = document.getElementById("unlockHeading");
           if (confirmWrap) confirmWrap.style.display = "none";
-          if (btnToggle) btnToggle.textContent = "Create Account";
-          if (heading) heading.innerHTML = `Unlock <span style="color:#3B82F6;">Au1</span>Password`;
-          btnUnlock.textContent = "Unlock";
+          if (policyBox) policyBox.style.display = "none";
+          if (regRecBox) regRecBox.style.display = "none";
+          if (forgotRow) forgotRow.style.display = "block";
+          if (btnToggle) btnToggle.textContent = extT("create_btn");
+          if (heading) heading.innerHTML = `${escapeHtml(extT("unlock_title"))} <span style="color:#3B82F6;">Au1</span>Password`;
+          btnUnlock.textContent = extT("unlock_btn");
           completeAuthUnlockSuccess(res.data?.username || username);
         } else {
           showUnlockError(runtimeErr?.message || res?.error || "Account creation failed");
         }
       });
+    } else {
+      popupAuthInFlight = false;
     }
     return;
   }
@@ -1266,23 +1872,32 @@ function handlePopupUnlock(e) {
     return;
   }
 
-  btnUnlock.textContent = "Unlocking…";
+  popupAuthInFlight = true;
+  btnUnlock.textContent = extT("unlocking_btn");
   btnUnlock.disabled = true;
 
   if (window.chrome?.runtime?.sendMessage) {
     chrome.runtime.sendMessage({ action: "unlock", username, password }, (res) => {
-      btnUnlock.textContent = "Unlock";
+      popupAuthInFlight = false;
+      btnUnlock.textContent = extT("unlock_btn");
       btnUnlock.disabled = false;
       const runtimeErr = chrome.runtime.lastError;
 
       if (!runtimeErr && res && res.requires_2fa) {
         pending2faTempToken = res.temp_token;
         pending2faUsername = res.username || username;
+        pending2faAccountId = res.account_id || null;
+        popupUseBackup2fa = false;
         if (totpWrap) totpWrap.style.display = "block";
         if (totpInput) {
+          totpInput.style.display = "block";
           totpInput.value = "";
           totpInput.focus();
         }
+        const backupWrap = document.getElementById("popup2faBackupInputWrap");
+        const modeBtn = document.getElementById("btnTogglePopup2faMode");
+        if (backupWrap) backupWrap.style.display = "none";
+        if (modeBtn) modeBtn.textContent = extT("use_backup_code");
         showUnlockError("2FA enabled: enter your 6-digit Authenticator code and press Unlock.");
         return;
       }
@@ -1304,12 +1919,96 @@ function handlePopupUnlock(e) {
       }
     });
   } else {
-    btnUnlock.textContent = "Unlock";
+    popupAuthInFlight = false;
+    btnUnlock.textContent = extT("unlock_btn");
     btnUnlock.disabled = false;
     window._isExplicitlyLocked = false;
     setExtensionLockedState(false);
     renderAllItems();
   }
+}
+
+function renderPopupRecoveryBadges() {
+  const recBadge = document.getElementById("popupSettingsRecBadge");
+  const btnEnroll = document.getElementById("btnPopupEnrollRec");
+  const btnRotate = document.getElementById("btnPopupRotateRec");
+  const btnRevoke = document.getElementById("btnPopupRevokeRec");
+  const bakBadge = document.getElementById("popupSettingsBakBadge");
+  const btnBak = document.getElementById("btnPopupStageBackupCodes");
+  const hint2fa = document.getElementById("popupSettingsBak2faHint");
+
+  if (!popupRecoveryState) {
+    if (btnBak) btnBak.disabled = !popupTwofaEnabled;
+    if (hint2fa) hint2fa.style.display = popupTwofaEnabled ? "none" : "block";
+    return;
+  }
+
+  const enrolled = Boolean(popupRecoveryState.recovery_enrolled);
+  const gen = Number(popupRecoveryState.recovery_generation) || 0;
+  if (recBadge) {
+    recBadge.textContent = enrolled ? extT("rec_enrolled_badge", { gen }) : extT("rec_none_badge");
+  }
+  if (btnEnroll) btnEnroll.style.display = enrolled ? "none" : "inline-flex";
+  if (btnRotate) btnRotate.style.display = enrolled ? "inline-flex" : "none";
+  if (btnRevoke) btnRevoke.style.display = enrolled ? "inline-flex" : "none";
+
+  const bakActive = Boolean(popupRecoveryState.backup_active);
+  const bakRem = Number(popupRecoveryState.backup_remaining_count) || 0;
+  if (bakBadge) {
+    bakBadge.textContent = bakActive ? extT("bak_active_badge", { count: bakRem }) : extT("bak_none_badge");
+  }
+  if (btnBak) {
+    btnBak.disabled = !popupTwofaEnabled;
+    btnBak.textContent = extT(bakActive ? "regen_bak_codes" : "gen_bak_codes");
+  }
+  if (hint2fa) {
+    hint2fa.style.display = popupTwofaEnabled ? "none" : "block";
+  }
+}
+
+function loadExtensionRecoverySettings() {
+  if (!window.chrome?.runtime?.sendMessage) return;
+  chrome.runtime.sendMessage({ action: "getRecoveryState" }, (res) => {
+    const errEl = document.getElementById("popupSettingsRecError");
+    if (chrome.runtime.lastError || !res || !res.success) {
+      if (errEl && res?.error) {
+        errEl.textContent = res.error;
+        errEl.style.display = "block";
+      }
+      return;
+    }
+    if (errEl) errEl.style.display = "none";
+    popupRecoveryState = res.state || null;
+    popupTwofaEnabled = Boolean(res.twofa_enabled);
+    renderPopupRecoveryBadges();
+  });
+}
+
+function renderPopupBackupCodesList() {
+  const listEl = document.getElementById("popupSettingsBakList");
+  const toggleBtn = document.getElementById("btnTogglePopupBakReveal");
+  if (toggleBtn) toggleBtn.textContent = extT(popupBackupRevealed ? "mask" : "reveal");
+  if (!listEl) return;
+  listEl.innerHTML = "";
+  if (!popupStagedBackup || !Array.isArray(popupStagedBackup.codes)) return;
+  popupStagedBackup.codes.forEach((c, idx) => {
+    const row = document.createElement("div");
+    row.style.display = "flex";
+    row.style.justifyContent = "space-between";
+    row.style.gap = "6px";
+    const span = document.createElement("span");
+    span.textContent = `${idx + 1}. ${popupBackupRevealed ? c.codeString : "au1bc1_••••••••••••"}`;
+    const cpBtn = document.createElement("button");
+    cpBtn.type = "button";
+    cpBtn.className = "btn-sm btn-secondary";
+    cpBtn.style.fontSize = "9.5px";
+    cpBtn.style.padding = "1px 5px";
+    cpBtn.textContent = extT("copy");
+    cpBtn.addEventListener("click", () => copyToClipboard(c.codeString, `Backup #${idx + 1}`));
+    row.appendChild(span);
+    row.appendChild(cpBtn);
+    listEl.appendChild(row);
+  });
 }
 
 // LOAD VAULT STATUS & ITEMS
@@ -1388,24 +2087,34 @@ function loadVaultData() {
 
   // Real Chrome Extension Runtime Call
   const statusRequestVersion = vaultStateVersion;
+  let statusDone = false;
+  const bootTimer = setTimeout(() => {
+    if (!statusDone) setPopupBootBanner("connecting", extT("server_connecting"));
+  }, 500);
+
   chrome.runtime.sendMessage({ action: "getStatus" }, (res) => {
+    statusDone = true;
+    clearTimeout(bootTimer);
     if (statusRequestVersion !== vaultStateVersion) return;
 
     if (!res || !res.success) {
       if (statusBadge) {
-        statusBadge.textContent = "Offline";
+        statusBadge.textContent = extT("offline");
         statusBadge.className = "badge locked";
       }
+      const sUrl = res?.serverUrl || "https://au1password.onrender.com";
+      const offlineMsg = extT("server_unreachable", { url: sUrl });
+      setPopupBootBanner("error", offlineMsg);
       const errEl = document.getElementById("popupUnlockError");
       if (errEl) {
-        const sUrl = res?.serverUrl || "https://au1password.onrender.com";
-        errEl.textContent = `Server unreachable (${sUrl}). Check connection or change server in Settings.`;
+        errEl.textContent = offlineMsg;
         errEl.style.display = "block";
       }
       setExtensionLockedState(true);
       return;
     }
 
+    setPopupBootBanner("hidden");
     const st = res.data;
     if (st && st.unlocked) {
       isSingleUserServer = Boolean(st.mode === "single_user" && st.user_count === 0);
@@ -1432,10 +2141,10 @@ function loadVaultData() {
       const bannerEl = document.getElementById("popupLockReasonBanner");
       if (bannerEl) {
         if (st?.lastLockReason === "auto_locked") {
-          bannerEl.textContent = "Vault auto-locked due to inactivity";
+          bannerEl.textContent = extT("lock_auto");
           bannerEl.style.display = "block";
         } else if (st?.lastLockReason === "key_rotated") {
-          bannerEl.textContent = "Vault locked: encryption key changed remotely";
+          bannerEl.textContent = extT("lock_rotated");
           bannerEl.style.display = "block";
         } else {
           bannerEl.style.display = "none";
@@ -1448,7 +2157,7 @@ function loadVaultData() {
         const subTitle = document.getElementById("unlockSubtitle");
         if (acctBox) acctBox.style.display = "none";
         if (inputWrap) inputWrap.style.display = "none";
-        if (subTitle) subTitle.textContent = "Local single-user vault — enter your master password.";
+        if (subTitle) subTitle.textContent = extT("unlock_sub_single");
       }
     }
   });
@@ -1457,6 +2166,301 @@ function loadVaultData() {
 // INITIALIZE EXTENSION POPUP
 document.addEventListener("DOMContentLoaded", () => {
   const urlParams = new URLSearchParams(window.location.search);
+  initPopupLanguage();
+
+  const handleLangFlip = () => setPopupLanguage(currentPopupLang === "en" ? "th" : "en");
+  document.getElementById("btnPopupLangToggle")?.addEventListener("click", handleLangFlip);
+  document.getElementById("btnLockedLangToggle")?.addEventListener("click", handleLangFlip);
+  document.getElementById("settingLangSelect")?.addEventListener("change", (e) => setPopupLanguage(e.target.value));
+  document.getElementById("btnRetryPopupStatus")?.addEventListener("click", () => {
+    setPopupBootBanner("connecting", extT("server_connecting"));
+    loadVaultData();
+  });
+
+  function togglePopupInputReveal(inputId, btnId) {
+    const inp = document.getElementById(inputId);
+    const btn = document.getElementById(btnId);
+    if (!inp) return;
+    const isPw = inp.type === "password";
+    inp.type = isPw ? "text" : "password";
+    if (btn) btn.textContent = extT(isPw ? "mask" : "reveal");
+  }
+
+  document.getElementById("popupRegWithRecoveryChk")?.addEventListener("change", async (e) => {
+    const setup = document.getElementById("popupRegRecoverySetup");
+    const disp = document.getElementById("popupRegRecoveryDisplay");
+    if (!e.target.checked) {
+      resetPopupRegRecoveryUi();
+      return;
+    }
+    try {
+      if (typeof Au1Crypto !== "undefined" && typeof Au1Crypto.generateRecoveryKeyPair === "function") {
+        const kp = await Au1Crypto.generateRecoveryKeyPair();
+        if (kp.scalarBytes) kp.scalarBytes.fill(0);
+        popupPendingRegRecoveryKey = kp.recoveryKeyString;
+      } else if (window.chrome?.runtime?.sendMessage) {
+        const kpRes = await new Promise((resolve) => {
+          chrome.runtime.sendMessage({ action: "generateRecoveryKeyPair" }, resolve);
+        });
+        if (!kpRes?.success || !kpRes.recoveryKeyString) throw new Error(kpRes?.error || "Failed to generate recovery key");
+        popupPendingRegRecoveryKey = kpRes.recoveryKeyString;
+      }
+      if (disp) { disp.value = popupPendingRegRecoveryKey; disp.type = "password"; }
+      if (setup) setup.style.display = "block";
+    } catch (err) {
+      e.target.checked = false;
+      showUnlockError(err.message || "Failed to generate recovery key");
+    }
+  });
+  document.getElementById("btnTogglePopupRegRecReveal")?.addEventListener("click", () => togglePopupInputReveal("popupRegRecoveryDisplay", "btnTogglePopupRegRecReveal"));
+  document.getElementById("btnCopyPopupRegRecKey")?.addEventListener("click", () => {
+    if (popupPendingRegRecoveryKey) copyToClipboard(popupPendingRegRecoveryKey, "Recovery Key");
+  });
+
+  document.getElementById("btnTogglePopup2faMode")?.addEventListener("click", togglePopup2faMode);
+  document.getElementById("btnTogglePopup2faBackupReveal")?.addEventListener("click", () => togglePopupInputReveal("popup2faBackupCode", "btnTogglePopup2faBackupReveal"));
+
+  // Popup Account Recovery Flow
+  let popupRecStep2KeyString = "";
+  const resetPopupRecViewState = () => {
+    popupRecStep2KeyString = "";
+    ["popupRecUsername", "popupRecKeyInput", "popupRecNewPass", "popupRecConfirmPass", "popupRecNewKeyDisplay", "popupRecNewKeyVerifyInput"].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.value = "";
+    });
+    const chk = document.getElementById("popupRecNewKeySavedChk");
+    if (chk) chk.checked = false;
+    const s1 = document.getElementById("popupRecStep1");
+    const s2 = document.getElementById("popupRecStep2");
+    const err = document.getElementById("popupRecError");
+    if (s1) s1.style.display = "block";
+    if (s2) s2.style.display = "none";
+    if (err) { err.style.display = "none"; err.textContent = ""; }
+  };
+
+  document.getElementById("btnPopupForgotRecovery")?.addEventListener("click", () => {
+    resetPopupRecViewState();
+    const formEl = document.getElementById("popupUnlockForm");
+    const recView = document.getElementById("popupRecoveryView");
+    const uVal = (document.getElementById("popupUsername")?.value || document.getElementById("displayUsername")?.textContent || "").trim();
+    const recUser = document.getElementById("popupRecUsername");
+    if (recUser && uVal) recUser.value = uVal;
+    if (formEl) formEl.style.display = "none";
+    if (recView) recView.style.display = "block";
+  });
+  document.getElementById("btnCancelPopupRecovery")?.addEventListener("click", () => {
+    resetPopupRecViewState();
+    if (window.chrome?.runtime?.sendMessage) chrome.runtime.sendMessage({ action: "cancelRecoveryRestore" }, () => {});
+    document.getElementById("popupRecoveryView").style.display = "none";
+    document.getElementById("popupUnlockForm").style.display = "block";
+  });
+  document.getElementById("btnTogglePopupRecReveal")?.addEventListener("click", () => togglePopupInputReveal("popupRecKeyInput", "btnTogglePopupRecReveal"));
+  document.getElementById("btnTogglePopupRecNewReveal")?.addEventListener("click", () => togglePopupInputReveal("popupRecNewKeyDisplay", "btnTogglePopupRecNewReveal"));
+  document.getElementById("btnCopyPopupRecNewKey")?.addEventListener("click", () => {
+    if (popupRecStep2KeyString) copyToClipboard(popupRecStep2KeyString, "Recovery Key");
+  });
+  document.getElementById("btnPopupRecVerify")?.addEventListener("click", () => {
+    const errEl = document.getElementById("popupRecError");
+    if (errEl) errEl.style.display = "none";
+    const uname = (document.getElementById("popupRecUsername")?.value || "").trim();
+    const rkey = (document.getElementById("popupRecKeyInput")?.value || "").trim();
+    const btn = document.getElementById("btnPopupRecVerify");
+    if (!uname || !rkey) {
+      if (errEl) { errEl.textContent = "Enter username and Recovery Key"; errEl.style.display = "block"; }
+      return;
+    }
+    btn.disabled = true;
+    chrome.runtime.sendMessage({ action: "startRecoveryRestore", username: uname, recoveryKeyString: rkey }, (res) => {
+      btn.disabled = false;
+      const rErr = chrome.runtime.lastError;
+      if (rErr || !res?.success) {
+        if (errEl) { errEl.textContent = rErr?.message || res?.error || "Verification failed"; errEl.style.display = "block"; }
+        return;
+      }
+      document.getElementById("popupRecKeyInput").value = "";
+      popupRecStep2KeyString = res.replacementRecoveryKeyString;
+      const sumEl = document.getElementById("popupRecSummary");
+      if (sumEl) sumEl.textContent = extT("rec_decrypted_summary", { count: res.item_count || 0 });
+      const disp = document.getElementById("popupRecNewKeyDisplay");
+      if (disp) { disp.value = popupRecStep2KeyString; disp.type = "password"; }
+      document.getElementById("popupRecStep1").style.display = "none";
+      document.getElementById("popupRecStep2").style.display = "block";
+    });
+  });
+  document.getElementById("btnPopupRecComplete")?.addEventListener("click", () => {
+    const errEl = document.getElementById("popupRecError");
+    if (errEl) errEl.style.display = "none";
+    const newPassword = document.getElementById("popupRecNewPass")?.value || "";
+    const confirmPass = document.getElementById("popupRecConfirmPass")?.value || "";
+    const saved = Boolean(document.getElementById("popupRecNewKeySavedChk")?.checked);
+    const verifyTyped = (document.getElementById("popupRecNewKeyVerifyInput")?.value || "").replace(/\s+/g, "");
+    if (newPassword.length < 12) {
+      if (errEl) { errEl.textContent = extT("pw_min12"); errEl.style.display = "block"; }
+      return;
+    }
+    if (newPassword !== confirmPass) {
+      if (errEl) { errEl.textContent = extT("pw_mismatch"); errEl.style.display = "block"; }
+      return;
+    }
+    if (!saved || verifyTyped !== popupRecStep2KeyString) {
+      if (errEl) { errEl.textContent = extT("rec_confirm_err"); errEl.style.display = "block"; }
+      return;
+    }
+    const btn = document.getElementById("btnPopupRecComplete");
+    btn.disabled = true;
+    chrome.runtime.sendMessage({ action: "completeRecoveryRestore", newPassword, replacementVerifyString: verifyTyped }, (res) => {
+      btn.disabled = false;
+      const rErr = chrome.runtime.lastError;
+      if (rErr || !res?.success) {
+        if (errEl) { errEl.textContent = rErr?.message || res?.error || "Restore failed"; errEl.style.display = "block"; }
+        return;
+      }
+      resetPopupRecViewState();
+      document.getElementById("popupRecoveryView").style.display = "none";
+      document.getElementById("popupUnlockForm").style.display = "block";
+      showToast(extT("rec_success"));
+      if (res.unlocked) {
+        completeAuthUnlockSuccess(res.data?.username || "");
+      }
+    });
+  });
+
+  // Extension Settings: Recovery Key & Backup Codes Handlers
+  const startPopupRecSettingsFlow = async (mode) => {
+    const errEl = document.getElementById("popupSettingsRecError");
+    if (errEl) errEl.style.display = "none";
+    popupSettingsRecMode = mode;
+    try {
+      if (typeof Au1Crypto !== "undefined" && typeof Au1Crypto.generateRecoveryKeyPair === "function") {
+        const kp = await Au1Crypto.generateRecoveryKeyPair();
+        if (kp.scalarBytes) kp.scalarBytes.fill(0);
+        popupSettingsRecKeyString = kp.recoveryKeyString;
+      } else {
+        const kpRes = await new Promise((resolve) => chrome.runtime.sendMessage({ action: "generateRecoveryKeyPair" }, resolve));
+        if (!kpRes?.success) throw new Error(kpRes?.error || "Failed to generate recovery key");
+        popupSettingsRecKeyString = kpRes.recoveryKeyString;
+      }
+      const disp = document.getElementById("popupSettingsRecDisplay");
+      if (disp) { disp.value = popupSettingsRecKeyString; disp.type = "password"; }
+      document.getElementById("popupSettingsRecSavedChk").checked = false;
+      document.getElementById("popupSettingsRecVerifyInput").value = "";
+      document.getElementById("popupSettingsRecSetupPanel").style.display = "block";
+    } catch (ex) {
+      if (errEl) { errEl.textContent = ex.message; errEl.style.display = "block"; }
+    }
+  };
+  document.getElementById("btnPopupEnrollRec")?.addEventListener("click", () => startPopupRecSettingsFlow("enroll"));
+  document.getElementById("btnPopupRotateRec")?.addEventListener("click", () => startPopupRecSettingsFlow("rotate"));
+  document.getElementById("btnTogglePopupSettingsRecReveal")?.addEventListener("click", () => togglePopupInputReveal("popupSettingsRecDisplay", "btnTogglePopupSettingsRecReveal"));
+  document.getElementById("btnCopyPopupSettingsRec")?.addEventListener("click", () => {
+    if (popupSettingsRecKeyString) copyToClipboard(popupSettingsRecKeyString, "Recovery Key");
+  });
+  document.getElementById("btnCancelPopupSettingsRec")?.addEventListener("click", () => {
+    popupSettingsRecMode = null;
+    popupSettingsRecKeyString = "";
+    document.getElementById("popupSettingsRecSetupPanel").style.display = "none";
+  });
+  document.getElementById("btnConfirmPopupSettingsRec")?.addEventListener("click", () => {
+    const errEl = document.getElementById("popupSettingsRecError");
+    if (errEl) errEl.style.display = "none";
+    const saved = Boolean(document.getElementById("popupSettingsRecSavedChk")?.checked);
+    const typed = (document.getElementById("popupSettingsRecVerifyInput")?.value || "").replace(/\s+/g, "");
+    if (!saved || typed !== popupSettingsRecKeyString) {
+      if (errEl) { errEl.textContent = extT("rec_confirm_err"); errEl.style.display = "block"; }
+      return;
+    }
+    const action = popupSettingsRecMode === "rotate" ? "rotateRecovery" : "enrollRecovery";
+    const btn = document.getElementById("btnConfirmPopupSettingsRec");
+    btn.disabled = true;
+    chrome.runtime.sendMessage({ action, recoveryKeyString: popupSettingsRecKeyString }, (res) => {
+      btn.disabled = false;
+      const rErr = chrome.runtime.lastError;
+      if (rErr || !res?.success) {
+        if (errEl) { errEl.textContent = rErr?.message || res?.error || "Operation failed"; errEl.style.display = "block"; }
+        return;
+      }
+      popupSettingsRecMode = null;
+      popupSettingsRecKeyString = "";
+      document.getElementById("popupSettingsRecSetupPanel").style.display = "none";
+      popupRecoveryState = res.state || popupRecoveryState;
+      renderPopupRecoveryBadges();
+      showToast(action === "rotateRecovery" ? "Recovery Key rotated" : "Recovery Key enrolled");
+    });
+  });
+  document.getElementById("btnPopupRevokeRec")?.addEventListener("click", () => {
+    const errEl = document.getElementById("popupSettingsRecError");
+    if (errEl) errEl.style.display = "none";
+    chrome.runtime.sendMessage({ action: "revokeRecovery" }, (res) => {
+      const rErr = chrome.runtime.lastError;
+      if (rErr || !res?.success) {
+        if (errEl) { errEl.textContent = rErr?.message || res?.error || "Failed to revoke"; errEl.style.display = "block"; }
+        return;
+      }
+      popupRecoveryState = res.state || popupRecoveryState;
+      renderPopupRecoveryBadges();
+      showToast("Recovery Key revoked");
+    });
+  });
+  document.getElementById("btnPopupStageBackupCodes")?.addEventListener("click", () => {
+    const errEl = document.getElementById("popupSettingsRecError");
+    if (errEl) errEl.style.display = "none";
+    chrome.runtime.sendMessage({ action: "stageBackupCodes" }, (res) => {
+      const rErr = chrome.runtime.lastError;
+      if (rErr || !res?.success) {
+        if (errEl) { errEl.textContent = rErr?.message || res?.error || "Failed to stage backup codes"; errEl.style.display = "block"; }
+        return;
+      }
+      popupStagedBackup = { set_id: res.set_id, codes: res.codes || [] };
+      popupBackupRevealed = false;
+      document.getElementById("popupSettingsBakVerifyInput").value = "";
+      document.getElementById("popupSettingsBakStagePanel").style.display = "block";
+      renderPopupBackupCodesList();
+      if (res.state) { popupRecoveryState = res.state; renderPopupRecoveryBadges(); }
+    });
+  });
+  document.getElementById("btnTogglePopupBakReveal")?.addEventListener("click", () => {
+    popupBackupRevealed = !popupBackupRevealed;
+    renderPopupBackupCodesList();
+  });
+  document.getElementById("btnCopyPopupBakAll")?.addEventListener("click", () => {
+    if (!popupStagedBackup?.codes) return;
+    copyToClipboard(popupStagedBackup.codes.map((c, i) => `${i + 1}. ${c.codeString}`).join("\n"), "Backup Codes");
+  });
+  document.getElementById("btnActivatePopupBakStage")?.addEventListener("click", () => {
+    if (!popupStagedBackup) return;
+    const errEl = document.getElementById("popupSettingsRecError");
+    if (errEl) errEl.style.display = "none";
+    const backupCodeString = (document.getElementById("popupSettingsBakVerifyInput")?.value || "").trim();
+    const btn = document.getElementById("btnActivatePopupBakStage");
+    btn.disabled = true;
+    chrome.runtime.sendMessage({ action: "activateBackupCodes", setId: popupStagedBackup.set_id, backupCodeString }, (res) => {
+      btn.disabled = false;
+      const rErr = chrome.runtime.lastError;
+      if (rErr || !res?.success) {
+        if (errEl) { errEl.textContent = rErr?.message || res?.error || "Activation failed"; errEl.style.display = "block"; }
+        return;
+      }
+      popupStagedBackup = null;
+      popupBackupRevealed = false;
+      document.getElementById("popupSettingsBakStagePanel").style.display = "none";
+      document.getElementById("popupSettingsBakList").innerHTML = "";
+      document.getElementById("popupSettingsBakVerifyInput").value = "";
+      popupRecoveryState = res.state || popupRecoveryState;
+      renderPopupRecoveryBadges();
+      showToast("Backup codes activated");
+    });
+  });
+  document.getElementById("btnCancelPopupBakStage")?.addEventListener("click", () => {
+    const setId = popupStagedBackup?.set_id || "";
+    popupStagedBackup = null;
+    popupBackupRevealed = false;
+    document.getElementById("popupSettingsBakStagePanel").style.display = "none";
+    document.getElementById("popupSettingsBakList").innerHTML = "";
+    document.getElementById("popupSettingsBakVerifyInput").value = "";
+    if (setId) {
+      chrome.runtime.sendMessage({ action: "cancelBackupCodes", setId }, () => loadExtensionRecoverySettings());
+    }
+  });
 
   function updateServerUrlUI(sUrl) {
     const lbl = document.getElementById("currentServerLabel");
@@ -1484,12 +2488,12 @@ document.addEventListener("DOMContentLoaded", () => {
       if (inputWrap) inputWrap.style.display = "none";
       if (nameSpan) nameSpan.textContent = savedUsername.trim();
       if (uInp) uInp.value = savedUsername.trim();
-      if (subTitle) subTitle.textContent = "Enter your master password to unlock.";
+      if (subTitle) subTitle.textContent = extT("unlock_sub_remembered");
       setTimeout(() => { if (passInp) passInp.focus(); }, 60);
     } else {
       if (acctBox) acctBox.style.display = "none";
       if (inputWrap) inputWrap.style.display = "block";
-      if (subTitle) subTitle.textContent = "Enter your username and master password.";
+      if (subTitle) subTitle.textContent = extT("unlock_sub_multi");
       setTimeout(() => { if (uInp) uInp.focus(); }, 60);
     }
   };
@@ -1762,7 +2766,20 @@ document.addEventListener("DOMContentLoaded", () => {
     showToast("Generated Thai Mnemonic Password!");
   });
 
-  // Drawer TOTP live listener
+  // Drawer TOTP reveal & live listener
+  document.getElementById("btnToggleEditTotpEye").addEventListener("click", () => {
+    isTotpSecretVisible = !isTotpSecretVisible;
+    const inp = document.getElementById("editTotp");
+    const btn = document.getElementById("btnToggleEditTotpEye");
+    if (inp) inp.type = isTotpSecretVisible ? "text" : "password";
+    if (btn) btn.textContent = extT(isTotpSecretVisible ? "mask" : "reveal");
+  });
+
+  document.getElementById("btnToggleDrawerTotpCode").addEventListener("click", () => {
+    isDrawerTotpCodeVisible = !isDrawerTotpCodeVisible;
+    updateDrawerTotpPreview(document.getElementById("editTotp")?.value.trim() || "");
+  });
+
   document.getElementById("editTotp").addEventListener("input", (e) => {
     updateDrawerTotpPreview(e.target.value.trim());
   });

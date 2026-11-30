@@ -14,6 +14,18 @@ const POPUP_ONLY_ACTIONS = new Set([
   "register",
   "unlock",
   "verify2faAndDecrypt",
+  "useBackupCodeAndDecrypt",
+  "getRecoveryState",
+  "enrollRecovery",
+  "rotateRecovery",
+  "revokeRecovery",
+  "stageBackupCodes",
+  "activateBackupCodes",
+  "cancelBackupCodes",
+  "startRecoveryRestore",
+  "completeRecoveryRestore",
+  "cancelRecoveryRestore",
+  "generateRecoveryKeyPair",
   "getItems",
   "deleteItem",
   "setServerUrl",
@@ -31,6 +43,7 @@ const SESSION_SECRET_KEYS = [
   "vaultSessionToken",
   "autoLockDeadline",
   "lastUsername",
+  "vaultAccountId",
   "lockState",
   "lastLockReason"
 ];
@@ -43,7 +56,22 @@ let inMemoryEnvelope = null;
 let inMemoryEtag = null;
 let inMemoryAutoLockDeadline = null;
 let inMemoryUsername = "";
+let inMemoryAccountId = null;
 let unlockInFlight = false;
+let inMemoryRecoveryContext = null;
+
+function zeroBytesArray(arr) {
+  if (arr && typeof arr.fill === "function") {
+    try { arr.fill(0); } catch (_) {}
+  }
+}
+
+function wipeInMemoryRecoveryContext() {
+  if (inMemoryRecoveryContext?.replacementKey?.scalarBytes) {
+    zeroBytesArray(inMemoryRecoveryContext.replacementKey.scalarBytes);
+  }
+  inMemoryRecoveryContext = null;
+}
 
 // Enforce TRUSTED_CONTEXTS so content scripts can never read chrome.storage.session
 function enforceSessionAccessLevel() {
@@ -214,6 +242,8 @@ async function clearSessionSecrets(reason = "locked") {
   inMemoryEtag = null;
   inMemoryAutoLockDeadline = null;
   inMemoryUsername = "";
+  inMemoryAccountId = null;
+  wipeInMemoryRecoveryContext();
 
   clearAutoLockAlarm();
   await sessionRemove(SESSION_SECRET_KEYS);
@@ -264,7 +294,8 @@ async function commitUnlockedSession({
   envelope,
   etag,
   token,
-  username
+  username,
+  accountId
 }) {
   inMemoryVault = vault;
   inMemoryKey = key;
@@ -272,6 +303,7 @@ async function commitUnlockedSession({
   inMemoryEtag = etag || null;
   extensionSessionToken = token || null;
   inMemoryUsername = username || "";
+  inMemoryAccountId = accountId || null;
 
   const mins = await getAutoLockMins();
   const deadline = mins > 0 ? Date.now() + mins * 60_000 : 0;
@@ -283,7 +315,8 @@ async function commitUnlockedSession({
     vaultEtag: etag || null,
     autoLockDeadline: deadline,
     lockState: "unlocked",
-    lastUsername: inMemoryUsername
+    lastUsername: inMemoryUsername,
+    vaultAccountId: inMemoryAccountId
   };
   if (token) {
     sessionPayload.vaultSessionToken = token;
@@ -340,7 +373,8 @@ async function ensureUnlockedSession({ refreshTimer = true } = {}) {
       key: inMemoryKey,
       envelope: inMemoryEnvelope,
       etag: inMemoryEtag,
-      username: inMemoryUsername
+      username: inMemoryUsername,
+      accountId: inMemoryAccountId
     };
   }
 
@@ -351,7 +385,8 @@ async function ensureUnlockedSession({ refreshTimer = true } = {}) {
     "vaultSessionToken",
     "autoLockDeadline",
     "lockState",
-    "lastUsername"
+    "lastUsername",
+    "vaultAccountId"
   ]);
 
   if (!data.vaultKeyB64 || !data.encryptedEnvelope || data.lockState !== "unlocked") {
@@ -373,6 +408,7 @@ async function ensureUnlockedSession({ refreshTimer = true } = {}) {
   inMemoryAutoLockDeadline = data.autoLockDeadline;
   extensionSessionToken = data.vaultSessionToken || null;
   inMemoryUsername = data.lastUsername || "";
+  inMemoryAccountId = data.vaultAccountId || null;
 
   if (refreshTimer) {
     await refreshAutoLock();
@@ -383,7 +419,8 @@ async function ensureUnlockedSession({ refreshTimer = true } = {}) {
     key: inMemoryKey,
     envelope: inMemoryEnvelope,
     etag: inMemoryEtag,
-    username: inMemoryUsername
+    username: inMemoryUsername,
+    accountId: inMemoryAccountId
   };
 }
 
@@ -709,7 +746,7 @@ function hasKdfChanged(prevEnvelope, nextEnvelope) {
   );
 }
 
-async function fetchBlobAndDecrypt({ serverUrl, token, password, username }) {
+async function fetchBlobAndDecrypt({ serverUrl, token, password, username, accountId = null }) {
   const headers = token
     ? { Authorization: `Bearer ${token}`, "X-Vault-Token": token }
     : await getAuthHeaders();
@@ -727,6 +764,17 @@ async function fetchBlobAndDecrypt({ serverUrl, token, password, username }) {
     throw new Error("Incorrect master password or corrupted vault envelope");
   }
 
+  let resolvedAccountId = accountId || blobData.account_id || null;
+  if (!resolvedAccountId && token) {
+    try {
+      const stRes = await fetchWithTimeout(`${serverUrl}/api/vault/status`, { headers });
+      if (stRes.ok) {
+        const stData = await readJsonSafe(stRes);
+        if (stData?.account_id) resolvedAccountId = stData.account_id;
+      }
+    } catch (_) {}
+  }
+
   await commitUnlockedSession({
     vault: decrypted.vault,
     key: decrypted.key,
@@ -734,7 +782,8 @@ async function fetchBlobAndDecrypt({ serverUrl, token, password, username }) {
     envelope: blobData.envelope,
     etag: blobData.etag || null,
     token: token || null,
-    username: username || ""
+    username: username || "",
+    accountId: resolvedAccountId
   });
 
   return {
@@ -743,6 +792,7 @@ async function fetchBlobAndDecrypt({ serverUrl, token, password, username }) {
     data: {
       unlocked: true,
       username: username || "",
+      account_id: resolvedAccountId || undefined,
       mode: blobData.mode || (username ? "multi_user" : "single_user"),
       item_count: Array.isArray(decrypted.vault?.items) ? decrypted.vault.items.length : 0
     },
@@ -759,56 +809,95 @@ async function handleZkRegister(serverUrl, request) {
   if (!password) {
     throw new Error("Master password is required");
   }
+  if (password.length < 12) {
+    throw new Error("Master password must be at least 12 characters");
+  }
   if (request.confirmPassword !== undefined && request.confirmPassword !== password) {
     throw new Error("Passwords do not match");
   }
 
-  const iterations = Au1Crypto.DEFAULT_KDF_ITERATIONS;
-  const authSaltB64 = Au1Crypto.bytesToBase64(Au1Crypto.randomBytes(32));
-  const authProofB64 = await Au1Crypto.deriveAuthProofBase64(password, authSaltB64, iterations);
-  const created = await Au1Crypto.createEmptyEncryptedVault(password, iterations);
+  let parsedRecovery = null;
+  if (typeof request.recoveryKeyString === "string" && request.recoveryKeyString.trim()) {
+    parsedRecovery = await Au1Crypto.parseRecoveryKeyString(request.recoveryKeyString.trim());
+  }
 
-  const res = await fetchWithTimeout(`${serverUrl}/api/auth/zk/register`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
+  try {
+    const iterations = Au1Crypto.DEFAULT_KDF_ITERATIONS;
+    const authSaltB64 = Au1Crypto.bytesToBase64(Au1Crypto.randomBytes(32));
+    const authProofB64 = await Au1Crypto.deriveAuthProofBase64(password, authSaltB64, iterations);
+    const created = await Au1Crypto.createEmptyEncryptedVault(password, iterations);
+
+    const regPayload = {
       username,
       auth_salt_base64: authSaltB64,
       auth_proof_base64: authProofB64,
       kdf_iterations: iterations,
       envelope: created.envelope
-    })
-  });
-  const data = await readJsonSafe(res);
-  if (!res.ok || data.error) {
-    throw new Error(data.error || "Account registration failed");
-  }
+    };
 
-  const token = data.token || data.session_token;
-  if (!token) {
-    throw new Error("Server did not return a session token");
-  }
+    if (parsedRecovery) {
+      const chRes = await fetchWithTimeout(`${serverUrl}/api/auth/zk/registration-challenge`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username })
+      });
+      const chData = await readJsonSafe(chRes);
+      if (!chRes.ok || !chData.account_id || !chData.challenge_id) {
+        throw new Error(chData.error || "Failed to initiate recovery registration challenge");
+      }
+      const wrapper = await Au1Crypto.wrapVaultKeyWithRecovery({
+        scalarBytes: parsedRecovery.scalarBytes,
+        accountId: chData.account_id,
+        generation: 1,
+        rawVaultKeyB64: created.rawKeyB64
+      });
+      regPayload.account_id = chData.account_id;
+      regPayload.registration_challenge_id = chData.challenge_id;
+      regPayload.recovery_public_key_base64url = parsedRecovery.publicKeyB64u;
+      regPayload.recovery_wrapper = wrapper;
+    }
 
-  await commitUnlockedSession({
-    vault: created.vault,
-    key: created.key,
-    rawKeyB64: created.rawKeyB64,
-    envelope: created.envelope,
-    etag: data.etag || null,
-    token,
-    username: data.username || username
-  });
+    const res = await fetchWithTimeout(`${serverUrl}/api/auth/zk/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(regPayload)
+    });
+    const data = await readJsonSafe(res);
+    if (!res.ok || data.error) {
+      throw new Error(data.error || "Account registration failed");
+    }
 
-  return {
-    success: true,
-    unlocked: true,
-    data: {
-      unlocked: true,
+    const token = data.token || data.session_token;
+    if (!token) {
+      throw new Error("Server did not return a session token");
+    }
+
+    wipeInMemoryRecoveryContext();
+    await commitUnlockedSession({
+      vault: created.vault,
+      key: created.key,
+      rawKeyB64: created.rawKeyB64,
+      envelope: created.envelope,
+      etag: data.etag || null,
+      token,
       username: data.username || username,
-      item_count: 0
-    },
-    serverUrl
-  };
+      accountId: data.account_id || regPayload.account_id || null
+    });
+
+    return {
+      success: true,
+      unlocked: true,
+      data: {
+        unlocked: true,
+        username: data.username || username,
+        account_id: data.account_id || regPayload.account_id || undefined,
+        item_count: 0
+      },
+      serverUrl
+    };
+  } finally {
+    zeroBytesArray(parsedRecovery?.scalarBytes);
+  }
 }
 
 async function handleZkUnlock(serverUrl, request) {
@@ -890,6 +979,7 @@ async function handleZkUnlock(serverUrl, request) {
       requires_2fa: true,
       temp_token: loginData.temp_token,
       username: loginData.username || rawUsername,
+      account_id: loginData.account_id || null,
       serverUrl
     };
   }
@@ -899,11 +989,13 @@ async function handleZkUnlock(serverUrl, request) {
     throw new Error("Server did not return a session token");
   }
 
+  wipeInMemoryRecoveryContext();
   return await fetchBlobAndDecrypt({
     serverUrl,
     token,
     password,
-    username: loginData.username || rawUsername
+    username: loginData.username || rawUsername,
+    accountId: loginData.account_id || null
   });
 }
 
@@ -935,12 +1027,565 @@ async function handleVerify2faAndDecrypt(serverUrl, request) {
     throw new Error("Server did not return a session token after 2FA");
   }
 
+  wipeInMemoryRecoveryContext();
   return await fetchBlobAndDecrypt({
     serverUrl,
     token,
     password,
-    username: data.username || username
+    username: data.username || username,
+    accountId: data.account_id || request.account_id || null
   });
+}
+
+async function resolveActiveAccountId(serverUrl, session) {
+  if (session?.accountId) return session.accountId;
+  const stRes = await fetchWithTimeout(`${serverUrl}/api/vault/status`, {
+    headers: await getAuthHeaders()
+  });
+  const stData = await readJsonSafe(stRes);
+  if (stRes.ok && stData?.account_id) {
+    inMemoryAccountId = stData.account_id;
+    await sessionSet({ vaultAccountId: stData.account_id });
+    return stData.account_id;
+  }
+  return null;
+}
+
+async function handleGetRecoveryState(serverUrl) {
+  const session = await ensureUnlockedSession({ refreshTimer: false });
+  const accountId = await resolveActiveAccountId(serverUrl, session);
+  if (!accountId) {
+    return { success: true, unsupported: true, state: null, twofa_enabled: false };
+  }
+  const headers = await getAuthHeaders();
+  const [stRes, tfaRes] = await Promise.all([
+    fetchWithTimeout(`${serverUrl}/api/recovery/state?account_id=${encodeURIComponent(accountId)}`, { headers }),
+    fetchWithTimeout(`${serverUrl}/api/auth/2fa/status`, { headers }).catch(() => null)
+  ]);
+  if (stRes.status === 401) {
+    await clearSessionSecrets("locked");
+    throw new Error("Vault session expired. Please unlock again.");
+  }
+  const stData = await readJsonSafe(stRes);
+  if (!stRes.ok || !stData.success) {
+    throw new Error(stData.error || "Failed to fetch recovery state");
+  }
+  const tfaData = tfaRes && tfaRes.ok ? await readJsonSafe(tfaRes) : {};
+  return {
+    success: true,
+    state: stData,
+    twofa_enabled: Boolean(tfaData?.enabled)
+  };
+}
+
+async function handleRecoveryStateError(res, errMsg) {
+  if (res.status === 401) {
+    try {
+      const serverUrl = await getServerUrl();
+      const session = await ensureUnlockedSession({ refreshTimer: false });
+      const aid = session?.accountId;
+      if (aid) {
+        const probe = await fetchWithTimeout(`${serverUrl}/api/recovery/state?account_id=${encodeURIComponent(aid)}`, {
+          headers: await getAuthHeaders()
+        });
+        if (probe.ok) {
+          throw new Error("Step-up security requires signing in within the last 5 minutes. Please lock and unlock again.");
+        }
+      }
+    } catch (inner) {
+      if (inner.message.includes("Step-up security")) throw inner;
+    }
+    await clearSessionSecrets("locked");
+    throw new Error("Vault session expired. Please unlock again.");
+  }
+  throw new Error(errMsg || "Recovery operation failed");
+}
+
+async function handleEnrollRecovery(serverUrl, request) {
+  const session = await ensureUnlockedSession({ refreshTimer: false });
+  const accountId = await resolveActiveAccountId(serverUrl, session);
+  const { vaultKeyB64 } = await sessionGet(["vaultKeyB64"]);
+  if (!accountId || !vaultKeyB64) throw new Error("Recovery enrollment unavailable for this vault");
+  const parsed = await Au1Crypto.parseRecoveryKeyString(request.recoveryKeyString);
+  try {
+    const stRes = await fetchWithTimeout(`${serverUrl}/api/recovery/state?account_id=${encodeURIComponent(accountId)}`, {
+      headers: await getAuthHeaders()
+    });
+    const stData = await readJsonSafe(stRes);
+    if (!stRes.ok || !stData.success) {
+      await handleRecoveryStateError(stRes, stData.error);
+    }
+    const wrapper = await Au1Crypto.wrapVaultKeyWithRecovery({
+      scalarBytes: parsed.scalarBytes,
+      accountId,
+      generation: (Number(stData.recovery_generation) || 0) + 1,
+      rawVaultKeyB64: vaultKeyB64
+    });
+    const putRes = await fetchWithTimeout(`${serverUrl}/api/recovery/enrollment`, {
+      method: "PUT",
+      headers: await getAuthHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        account_id: accountId,
+        expected_version: stData.account_version,
+        expected_etag: stData.account_etag,
+        recovery_public_key_base64url: parsed.publicKeyB64u,
+        recovery_wrapper: wrapper
+      })
+    });
+    const putData = await readJsonSafe(putRes);
+    if (!putRes.ok || !putData.success) {
+      await handleRecoveryStateError(putRes, putData.error || "Failed to enroll recovery key");
+    }
+    return { success: true, state: putData };
+  } finally {
+    zeroBytesArray(parsed.scalarBytes);
+  }
+}
+
+async function handleRotateRecovery(serverUrl, request) {
+  const session = await ensureUnlockedSession({ refreshTimer: false });
+  const accountId = await resolveActiveAccountId(serverUrl, session);
+  const { vaultKeyB64 } = await sessionGet(["vaultKeyB64"]);
+  if (!accountId || !vaultKeyB64) throw new Error("Recovery rotation unavailable");
+  const parsed = await Au1Crypto.parseRecoveryKeyString(request.recoveryKeyString);
+  try {
+    const stRes = await fetchWithTimeout(`${serverUrl}/api/recovery/state?account_id=${encodeURIComponent(accountId)}`, {
+      headers: await getAuthHeaders()
+    });
+    const stData = await readJsonSafe(stRes);
+    if (!stRes.ok || !stData.success) {
+      await handleRecoveryStateError(stRes, stData.error);
+    }
+    const chRes = await fetchWithTimeout(`${serverUrl}/api/recovery/challenge`, {
+      method: "POST",
+      headers: await getAuthHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        account_id: accountId,
+        purpose: "recovery_rotate",
+        expected_version: stData.account_version,
+        expected_etag: stData.account_etag,
+        expected_generation: stData.recovery_generation
+      })
+    });
+    const chData = await readJsonSafe(chRes);
+    if (!chRes.ok || !chData.challenge_id || !chData.message_base64url) {
+      await handleRecoveryStateError(chRes, chData.error || "Failed to create rotation challenge");
+    }
+    const sigB64u = await Au1Crypto.signChallengeBase64Url(parsed.privateKey, chData.message_base64url);
+    const newGen = Number(stData.recovery_generation) + 1;
+    const newWrapper = await Au1Crypto.wrapVaultKeyWithRecovery({
+      scalarBytes: parsed.scalarBytes,
+      accountId,
+      generation: newGen,
+      rawVaultKeyB64: vaultKeyB64
+    });
+    const rotRes = await fetchWithTimeout(`${serverUrl}/api/recovery/rotate`, {
+      method: "POST",
+      headers: await getAuthHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        account_id: accountId,
+        expected_version: chData.account_version,
+        expected_etag: chData.account_etag,
+        challenge_id: chData.challenge_id,
+        signature_base64url: sigB64u,
+        new_recovery_public_key_base64url: parsed.publicKeyB64u,
+        new_recovery_wrapper: newWrapper
+      })
+    });
+    const rotData = await readJsonSafe(rotRes);
+    if (!rotRes.ok || !rotData.success) {
+      await handleRecoveryStateError(rotRes, rotData.error || "Failed to rotate recovery key");
+    }
+    return { success: true, state: rotData };
+  } finally {
+    zeroBytesArray(parsed.scalarBytes);
+  }
+}
+
+async function handleRevokeRecovery(serverUrl) {
+  const session = await ensureUnlockedSession({ refreshTimer: false });
+  const accountId = await resolveActiveAccountId(serverUrl, session);
+  if (!accountId) throw new Error("Recovery revocation unavailable");
+  const stRes = await fetchWithTimeout(`${serverUrl}/api/recovery/state?account_id=${encodeURIComponent(accountId)}`, {
+    headers: await getAuthHeaders()
+  });
+  const stData = await readJsonSafe(stRes);
+  if (!stRes.ok || !stData.success) {
+    await handleRecoveryStateError(stRes, stData.error);
+  }
+  const revRes = await fetchWithTimeout(`${serverUrl}/api/recovery/revoke`, {
+    method: "POST",
+    headers: await getAuthHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({
+      account_id: accountId,
+      expected_version: stData.account_version,
+      expected_etag: stData.account_etag
+    })
+  });
+  const revData = await readJsonSafe(revRes);
+  if (!revRes.ok || !revData.success) {
+    await handleRecoveryStateError(revRes, revData.error || "Failed to revoke recovery key");
+  }
+  return { success: true, state: revData };
+}
+
+async function handleStageBackupCodes(serverUrl) {
+  const session = await ensureUnlockedSession({ refreshTimer: false });
+  const accountId = await resolveActiveAccountId(serverUrl, session);
+  if (!accountId) throw new Error("Backup codes require an authenticated ZK account");
+  const stRes = await fetchWithTimeout(`${serverUrl}/api/recovery/state?account_id=${encodeURIComponent(accountId)}`, {
+    headers: await getAuthHeaders()
+  });
+  const stData = await readJsonSafe(stRes);
+  if (!stRes.ok || !stData.success) {
+    await handleRecoveryStateError(stRes, stData.error);
+  }
+  const generated = await Au1Crypto.generateBackupCodeSet(10);
+  const stageRes = await fetchWithTimeout(`${serverUrl}/api/backup-codes/stage`, {
+    method: "POST",
+    headers: await getAuthHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({
+      account_id: accountId,
+      expected_version: stData.account_version,
+      expected_etag: stData.account_etag,
+      set_id: generated.setId,
+      codes: generated.codes.map(c => ({ code_id: c.codeId, public_key_base64url: c.publicKeyB64u }))
+    })
+  });
+  const stageData = await readJsonSafe(stageRes);
+  if (!stageRes.ok || !stageData.success) {
+    await handleRecoveryStateError(stageRes, stageData.error || "Failed to stage backup codes");
+  }
+  return {
+    success: true,
+    set_id: generated.setId,
+    codes: generated.codes.map(c => ({ codeId: c.codeId, codeString: c.codeString })),
+    state: stageData
+  };
+}
+
+async function handleActivateBackupCodes(serverUrl, request) {
+  const session = await ensureUnlockedSession({ refreshTimer: false });
+  const accountId = await resolveActiveAccountId(serverUrl, session);
+  if (!accountId) throw new Error("Backup code activation unavailable");
+  const setId = typeof request.setId === "string" ? request.setId : "";
+  const parsed = await Au1Crypto.parseBackupCodeString(request.backupCodeString);
+  try {
+    const stRes = await fetchWithTimeout(`${serverUrl}/api/recovery/state?account_id=${encodeURIComponent(accountId)}`, {
+      headers: await getAuthHeaders()
+    });
+    const stData = await readJsonSafe(stRes);
+    if (!stRes.ok || !stData.success) {
+      await handleRecoveryStateError(stRes, stData.error);
+    }
+    const chRes = await fetchWithTimeout(`${serverUrl}/api/recovery/challenge`, {
+      method: "POST",
+      headers: await getAuthHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        account_id: accountId,
+        purpose: "backup_activate",
+        expected_version: stData.account_version,
+        expected_etag: stData.account_etag,
+        set_id: setId,
+        code_id: parsed.codeId
+      })
+    });
+    const chData = await readJsonSafe(chRes);
+    if (!chRes.ok || !chData.challenge_id || !chData.message_base64url) {
+      await handleRecoveryStateError(chRes, chData.error || "Failed to create backup activation challenge");
+    }
+    const sigB64u = await Au1Crypto.signChallengeBase64Url(parsed.privateKey, chData.message_base64url);
+    const actRes = await fetchWithTimeout(`${serverUrl}/api/backup-codes/activate`, {
+      method: "POST",
+      headers: await getAuthHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        account_id: accountId,
+        expected_version: chData.account_version,
+        expected_etag: chData.account_etag,
+        set_id: setId,
+        code_id: parsed.codeId,
+        challenge_id: chData.challenge_id,
+        signature_base64url: sigB64u
+      })
+    });
+    const actData = await readJsonSafe(actRes);
+    if (!actRes.ok || !actData.success) {
+      await handleRecoveryStateError(actRes, actData.error || "Failed to activate backup codes");
+    }
+    return { success: true, state: actData };
+  } finally {
+    zeroBytesArray(parsed.scalarBytes);
+  }
+}
+
+async function handleCancelBackupCodes(serverUrl, request) {
+  const session = await ensureUnlockedSession({ refreshTimer: false });
+  const accountId = await resolveActiveAccountId(serverUrl, session);
+  const setId = typeof request.setId === "string" ? request.setId : "";
+  if (!accountId || !setId) return { success: true };
+  const stRes = await fetchWithTimeout(`${serverUrl}/api/recovery/state?account_id=${encodeURIComponent(accountId)}`, {
+    headers: await getAuthHeaders()
+  });
+  const stData = await readJsonSafe(stRes);
+  if (!stRes.ok || !stData.success) {
+    return { success: false };
+  }
+  const canRes = await fetchWithTimeout(`${serverUrl}/api/backup-codes/cancel`, {
+    method: "POST",
+    headers: await getAuthHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({
+      account_id: accountId,
+      expected_version: stData.account_version,
+      expected_etag: stData.account_etag,
+      set_id: setId
+    })
+  });
+  const canData = await readJsonSafe(canRes);
+  return { success: Boolean(canRes.ok && canData.success), state: canData };
+}
+
+async function handleUseBackupCodeAndDecrypt(serverUrl, request) {
+  const tempToken = typeof request.temp_token === "string" ? request.temp_token.trim() : "";
+  const accountId = typeof request.account_id === "string" ? request.account_id.trim() : "";
+  const backupCode = typeof request.backup_code === "string" ? request.backup_code.trim() : "";
+  const password = typeof request.password === "string" ? request.password : "";
+  const username = typeof request.username === "string" ? request.username.trim() : "";
+  if (!tempToken || !accountId) {
+    throw new Error("2FA backup session expired. Please sign in again.");
+  }
+  if (!password) {
+    throw new Error("Master password is required to decrypt vault locally");
+  }
+  const parsed = await Au1Crypto.parseBackupCodeString(backupCode);
+  try {
+    const pendingHeaders = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${tempToken}`,
+      "X-Vault-Token": tempToken
+    };
+    const stRes = await fetchWithTimeout(`${serverUrl}/api/recovery/state?account_id=${encodeURIComponent(accountId)}`, {
+      headers: pendingHeaders
+    });
+    const stData = await readJsonSafe(stRes);
+    if (!stRes.ok || !stData.success) {
+      throw new Error(stData.error || "2FA backup verification failed");
+    }
+    const chRes = await fetchWithTimeout(`${serverUrl}/api/recovery/challenge`, {
+      method: "POST",
+      headers: pendingHeaders,
+      body: JSON.stringify({
+        account_id: stData.account_id,
+        purpose: "backup_use",
+        expected_version: stData.account_version,
+        expected_etag: stData.account_etag,
+        code_id: parsed.codeId
+      })
+    });
+    const chData = await readJsonSafe(chRes);
+    if (!chRes.ok || !chData.challenge_id || !chData.message_base64url) {
+      throw new Error(chData.error || "Invalid or unused backup code required");
+    }
+    const sigB64u = await Au1Crypto.signChallengeBase64Url(parsed.privateKey, chData.message_base64url);
+    const useRes = await fetchWithTimeout(`${serverUrl}/api/backup-codes/use`, {
+      method: "POST",
+      headers: pendingHeaders,
+      body: JSON.stringify({
+        account_id: stData.account_id,
+        expected_version: chData.account_version,
+        expected_etag: chData.account_etag,
+        code_id: parsed.codeId,
+        challenge_id: chData.challenge_id,
+        signature_base64url: sigB64u
+      })
+    });
+    const useData = await readJsonSafe(useRes);
+    if (!useRes.ok || (!useData.token && !useData.session_token)) {
+      throw new Error(useData.error || "Invalid backup code");
+    }
+    const token = useData.token || useData.session_token;
+    wipeInMemoryRecoveryContext();
+    const unlocked = await fetchBlobAndDecrypt({
+      serverUrl,
+      token,
+      password,
+      username: useData.username || username,
+      accountId: useData.account_id || accountId
+    });
+    unlocked.remaining_count = useData.remaining_count;
+    return unlocked;
+  } finally {
+    zeroBytesArray(parsed.scalarBytes);
+  }
+}
+
+async function handleStartRecoveryRestore(serverUrl, request) {
+  const username = typeof request.username === "string" ? request.username.trim() : "";
+  const rawKey = typeof request.recoveryKeyString === "string" ? request.recoveryKeyString.trim() : "";
+  if (!USERNAME_PATTERN.test(username)) {
+    throw new Error("Please enter a valid username");
+  }
+  const parsed = await Au1Crypto.parseRecoveryKeyString(rawKey);
+  try {
+    wipeInMemoryRecoveryContext();
+    const chRes = await fetchWithTimeout(`${serverUrl}/api/recovery/challenge`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, purpose: "recovery" })
+    });
+    const chData = await readJsonSafe(chRes);
+    if (!chRes.ok || !chData.account_id || !chData.challenge_id || !chData.message_base64url) {
+      throw new Error(chData.error || "Unable to verify recovery key");
+    }
+    const sigB64u = await Au1Crypto.signChallengeBase64Url(parsed.privateKey, chData.message_base64url);
+    const verRes = await fetchWithTimeout(`${serverUrl}/api/recovery/verify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        account_id: chData.account_id,
+        challenge_id: chData.challenge_id,
+        signature_base64url: sigB64u
+      })
+    });
+    const verData = await readJsonSafe(verRes);
+    if (!verRes.ok || !verData.recovery_token) {
+      throw new Error(verData.error || "Unable to verify recovery key");
+    }
+    const recHeaders = {
+      Authorization: `Bearer ${verData.recovery_token}`,
+      "X-Vault-Token": verData.recovery_token
+    };
+    const matUrl = `${serverUrl}/api/recovery/material?account_id=${encodeURIComponent(verData.account_id)}&expected_version=${encodeURIComponent(verData.account_version)}&expected_etag=${encodeURIComponent(verData.account_etag)}`;
+    const matRes = await fetchWithTimeout(matUrl, { headers: recHeaders });
+    const matData = await readJsonSafe(matRes);
+    if (!matRes.ok || !matData.envelope || !matData.recovery_wrapper) {
+      throw new Error(matData.error || "Failed to retrieve encrypted recovery material");
+    }
+    const unwrapped = await Au1Crypto.unwrapVaultKeyWithRecovery({
+      scalarBytes: parsed.scalarBytes,
+      accountId: matData.account_id,
+      wrapper: matData.recovery_wrapper
+    });
+    const decrypted = await Au1Crypto.decryptVaultEnvelope(matData.envelope, unwrapped.vaultKey);
+    const replacementKey = await Au1Crypto.generateRecoveryKeyPair();
+    inMemoryRecoveryContext = {
+      username,
+      accountId: matData.account_id,
+      recoveryToken: verData.recovery_token,
+      recoveryGeneration: matData.recovery_generation,
+      accountVersion: matData.account_version,
+      accountEtag: matData.account_etag,
+      vault: decrypted.vault,
+      replacementKey
+    };
+    return {
+      success: true,
+      username,
+      item_count: Array.isArray(decrypted.vault?.items) ? decrypted.vault.items.length : 0,
+      replacementRecoveryKeyString: replacementKey.recoveryKeyString
+    };
+  } finally {
+    zeroBytesArray(parsed.scalarBytes);
+  }
+}
+
+async function handleCompleteRecoveryRestore(serverUrl, request) {
+  if (!inMemoryRecoveryContext) {
+    throw new Error("Recovery session expired. Please verify your Recovery Key again.");
+  }
+  const newPassword = typeof request.newPassword === "string" ? request.newPassword : "";
+  const verifyTyped = typeof request.replacementVerifyString === "string"
+    ? request.replacementVerifyString.replace(/\s+/g, "")
+    : "";
+  if (newPassword.length < 12) {
+    throw new Error("Master password must be at least 12 characters");
+  }
+  if (verifyTyped !== inMemoryRecoveryContext.replacementKey.recoveryKeyString) {
+    throw new Error("Replacement Recovery Key verification does not match");
+  }
+
+  try {
+    const ctx = inMemoryRecoveryContext;
+    const iterations = Au1Crypto.DEFAULT_KDF_ITERATIONS;
+    const newAuthSaltB64 = Au1Crypto.bytesToBase64(Au1Crypto.randomBytes(32));
+    const newAuthProofB64 = await Au1Crypto.deriveAuthProofBase64(newPassword, newAuthSaltB64, iterations);
+    const newVaultSalt = Au1Crypto.randomBytes(32);
+    const newVaultKdf = {
+      algorithm: "PBKDF2-HMAC-SHA256",
+      salt_base64: Au1Crypto.bytesToBase64(newVaultSalt),
+      iterations
+    };
+    const derivedNew = await Au1Crypto.deriveVaultKeyWithRaw(newPassword, newVaultSalt, iterations);
+    const restoredVault = {
+      ...ctx.vault,
+      version: 1,
+      updated_at: Math.floor(Date.now() / 1000)
+    };
+    const newEnvelope = await Au1Crypto.encryptVaultEnvelope(restoredVault, derivedNew.key, newVaultKdf);
+    const newWrapper = await Au1Crypto.wrapVaultKeyWithRecovery({
+      scalarBytes: ctx.replacementKey.scalarBytes,
+      accountId: ctx.accountId,
+      generation: ctx.recoveryGeneration + 1,
+      rawVaultKeyB64: derivedNew.rawB64
+    });
+
+    const compRes = await fetchWithTimeout(`${serverUrl}/api/recovery/complete`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ctx.recoveryToken}`,
+        "X-Vault-Token": ctx.recoveryToken
+      },
+      body: JSON.stringify({
+        account_id: ctx.accountId,
+        expected_version: ctx.accountVersion,
+        expected_etag: ctx.accountEtag,
+        new_auth_salt_base64: newAuthSaltB64,
+        new_auth_proof_base64: newAuthProofB64,
+        new_kdf_iterations: iterations,
+        new_envelope: newEnvelope,
+        recovery_public_key_base64url: ctx.replacementKey.publicKeyB64u,
+        recovery_wrapper: newWrapper
+      })
+    });
+    const compData = await readJsonSafe(compRes);
+    if (!compRes.ok || !compData.success) {
+      throw new Error(compData.error || "Failed to complete account recovery");
+    }
+
+    const recUsername = ctx.username;
+    const recAccountId = ctx.accountId;
+    wipeInMemoryRecoveryContext();
+
+    // Auto-unlock cleanly via fresh ZK prelogin/login
+    const preRes = await fetchWithTimeout(`${serverUrl}/api/auth/zk/prelogin`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: recUsername })
+    });
+    const preData = await readJsonSafe(preRes);
+    if (preRes.ok && preData.mode === "zk" && preData.auth_salt_base64) {
+      const loginProof = await Au1Crypto.deriveAuthProofBase64(newPassword, preData.auth_salt_base64, Number(preData.kdf_iterations) || iterations);
+      const loginRes = await fetchWithTimeout(`${serverUrl}/api/auth/zk/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: recUsername, auth_proof_base64: loginProof })
+      });
+      const loginData = await readJsonSafe(loginRes);
+      const tok = loginData.token || loginData.session_token;
+      if (loginRes.ok && tok) {
+        return await fetchBlobAndDecrypt({
+          serverUrl,
+          token: tok,
+          password: newPassword,
+          username: recUsername,
+          accountId: recAccountId
+        });
+      }
+    }
+    return { success: true, unlocked: false, username: recUsername, serverUrl };
+  } catch (err) {
+    throw err;
+  }
 }
 
 /**
@@ -1169,6 +1814,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
               ...serverMeta,
               unlocked: true,
               username: localSession.username || undefined,
+              account_id: localSession.accountId || serverMeta.account_id || undefined,
               lastLockReason: null
             },
             serverUrl
@@ -1211,6 +1857,70 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       if (request.action === "verify2faAndDecrypt") {
         const result = await withUnlockLock(() => handleVerify2faAndDecrypt(serverUrl, request));
         sendResponse(result);
+        return;
+      }
+
+      if (request.action === "useBackupCodeAndDecrypt") {
+        const result = await withUnlockLock(() => handleUseBackupCodeAndDecrypt(serverUrl, request));
+        sendResponse(result);
+        return;
+      }
+
+      if (request.action === "getRecoveryState") {
+        sendResponse(await handleGetRecoveryState(serverUrl));
+        return;
+      }
+
+      if (request.action === "enrollRecovery") {
+        sendResponse(await handleEnrollRecovery(serverUrl, request));
+        return;
+      }
+
+      if (request.action === "rotateRecovery") {
+        sendResponse(await handleRotateRecovery(serverUrl, request));
+        return;
+      }
+
+      if (request.action === "revokeRecovery") {
+        sendResponse(await handleRevokeRecovery(serverUrl));
+        return;
+      }
+
+      if (request.action === "stageBackupCodes") {
+        sendResponse(await handleStageBackupCodes(serverUrl));
+        return;
+      }
+
+      if (request.action === "activateBackupCodes") {
+        sendResponse(await handleActivateBackupCodes(serverUrl, request));
+        return;
+      }
+
+      if (request.action === "cancelBackupCodes") {
+        sendResponse(await handleCancelBackupCodes(serverUrl, request));
+        return;
+      }
+
+      if (request.action === "startRecoveryRestore") {
+        sendResponse(await withUnlockLock(() => handleStartRecoveryRestore(serverUrl, request)));
+        return;
+      }
+
+      if (request.action === "completeRecoveryRestore") {
+        sendResponse(await withUnlockLock(() => handleCompleteRecoveryRestore(serverUrl, request)));
+        return;
+      }
+
+      if (request.action === "cancelRecoveryRestore") {
+        wipeInMemoryRecoveryContext();
+        sendResponse({ success: true });
+        return;
+      }
+
+      if (request.action === "generateRecoveryKeyPair") {
+        const kp = await Au1Crypto.generateRecoveryKeyPair();
+        zeroBytesArray(kp.scalarBytes);
+        sendResponse({ success: true, recoveryKeyString: kp.recoveryKeyString, publicKeyB64u: kp.publicKeyB64u });
         return;
       }
 

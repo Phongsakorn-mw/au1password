@@ -2091,6 +2091,320 @@ async function main() {
     assert.equal(passEl.value, "secret_pw");
   });
 
+  await test("background: Item #29 recovery register/rotate/restore and 10 backup codes stage/activate/cancel/2FA-use never leak secrets", async () => {
+    const alicePw = "ExtRecoveryMaster!2026";
+    const newAlicePw = "ExtRestoredMaster!2026";
+    const recKey1 = await Au1Crypto.generateRecoveryKeyPair();
+    const recKey2 = await Au1Crypto.generateRecoveryKeyPair();
+    const accountId = "11111111-2222-4333-8444-555555555555";
+
+    let serverState = {
+      account_id: accountId,
+      username: "alice_ext_rec",
+      auth_salt_base64: "",
+      auth_proof_base64: "",
+      kdf_iterations: 600000,
+      envelope: null,
+      etag: "etag_rec_1",
+      account_version: 1,
+      account_etag: "acct_etag_1",
+      recovery_generation: 0,
+      recovery_enrolled: false,
+      recovery_public_key_base64url: null,
+      recovery_wrapper: null,
+      backup_generation: 0,
+      backup_active: false,
+      backup_set_id: null,
+      backup_keys: new Map(),
+      staged_set: null,
+      token: "tok_rec_1",
+      recovery_token: "rtok_1",
+      challenges: new Map(),
+      requires_2fa: true
+    };
+
+    const fetchCalls = [];
+    async function verifySig(pubB64u, msgB64u, sigB64u) {
+      const pubRaw = Au1Crypto.base64UrlToBytes(pubB64u, 65);
+      const sigRaw = Au1Crypto.base64UrlToBytes(sigB64u, 64);
+      const msgRaw = Au1Crypto.base64UrlToBytes(msgB64u);
+      const pubKey = await webcrypto.subtle.importKey("raw", pubRaw, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+      return await webcrypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, pubKey, sigRaw, msgRaw);
+    }
+
+    const bg = createBackgroundHarness({ localStore: { serverUrl: "https://au1password.onrender.com" } });
+    bg.setFetch(async (url, opts = {}) => {
+      const method = (opts.method || "GET").toUpperCase();
+      const bodyStr = typeof opts.body === "string" ? opts.body : "";
+      fetchCalls.push({ url, method, headers: opts.headers || {}, body: bodyStr });
+      const body = bodyStr ? JSON.parse(bodyStr) : {};
+      const bump = () => {
+        serverState.account_version += 1;
+        serverState.account_etag = `acct_etag_${serverState.account_version}`;
+      };
+      const statePayload = () => ({
+        account_id: serverState.account_id,
+        account_version: serverState.account_version,
+        account_etag: serverState.account_etag,
+        recovery_generation: serverState.recovery_generation,
+        recovery_enrolled: serverState.recovery_enrolled,
+        backup_generation: serverState.backup_generation,
+        backup_active: serverState.backup_active
+      });
+
+      if (url.endsWith("/api/auth/zk/registration-challenge")) {
+        return { ok: true, status: 200, json: async () => ({ success: true, purpose: "registration", account_id: accountId, challenge_id: "22222222-2222-4222-8222-222222222222", nonce_base64url: "nonce1" }) };
+      }
+      if (url.endsWith("/api/auth/zk/register")) {
+        serverState.auth_salt_base64 = body.auth_salt_base64;
+        serverState.auth_proof_base64 = body.auth_proof_base64;
+        serverState.kdf_iterations = body.kdf_iterations;
+        serverState.envelope = body.envelope;
+        serverState.recovery_enrolled = true;
+        serverState.recovery_generation = 1;
+        serverState.recovery_public_key_base64url = body.recovery_public_key_base64url;
+        serverState.recovery_wrapper = body.recovery_wrapper;
+        return { ok: true, status: 200, json: async () => ({ success: true, token: serverState.token, username: body.username, etag: serverState.etag, ...statePayload() }) };
+      }
+      if (url.includes("/api/recovery/state")) {
+        const activeCount = Array.from(serverState.backup_keys.values()).filter(k => k.status === "active").length;
+        return { ok: true, status: 200, json: async () => ({ success: true, backup_remaining_count: activeCount, ...statePayload() }) };
+      }
+      if (url.endsWith("/api/auth/2fa/status")) {
+        return { ok: true, status: 200, json: async () => ({ enabled: true }) };
+      }
+      if (url.endsWith("/api/recovery/challenge")) {
+        const cid = Au1Crypto.randomUuid();
+        const msgStr = `chal:${body.purpose}:${cid}`;
+        const msgB64u = Au1Crypto.bytesToBase64Url(new TextEncoder().encode(msgStr));
+        serverState.challenges.set(cid, { ...body, msgB64u });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            account_id: accountId,
+            generation: serverState.recovery_generation,
+            account_version: serverState.account_version,
+            account_etag: serverState.account_etag,
+            challenge_id: cid,
+            nonce_base64url: "n1",
+            message_base64url: msgB64u
+          })
+        };
+      }
+      if (url.endsWith("/api/recovery/rotate")) {
+        const ch = serverState.challenges.get(body.challenge_id);
+        const okSig = ch && await verifySig(body.new_recovery_public_key_base64url, ch.msgB64u, body.signature_base64url);
+        if (!okSig) return { ok: false, status: 401, json: async () => ({ error: "Bad sig" }) };
+        serverState.recovery_generation += 1;
+        serverState.recovery_public_key_base64url = body.new_recovery_public_key_base64url;
+        serverState.recovery_wrapper = body.new_recovery_wrapper;
+        bump();
+        return { ok: true, status: 200, json: async () => ({ success: true, ...statePayload() }) };
+      }
+      if (url.endsWith("/api/backup-codes/stage")) {
+        serverState.staged_set = { set_id: body.set_id, codes: new Map(body.codes.map(c => [c.code_id, c.public_key_base64url])) };
+        bump();
+        return { ok: true, status: 200, json: async () => ({ success: true, set_id: body.set_id, ...statePayload() }) };
+      }
+      if (url.endsWith("/api/backup-codes/activate")) {
+        const ch = serverState.challenges.get(body.challenge_id);
+        const pub = serverState.staged_set?.codes.get(body.code_id);
+        const okSig = ch && pub && await verifySig(pub, ch.msgB64u, body.signature_base64url);
+        if (!okSig) return { ok: false, status: 401, json: async () => ({ error: "Bad backup activate sig" }) };
+        serverState.backup_generation += 1;
+        serverState.backup_active = true;
+        serverState.backup_set_id = body.set_id;
+        serverState.backup_keys.clear();
+        for (const [k, pk] of serverState.staged_set.codes.entries()) {
+          serverState.backup_keys.set(k, { pub: pk, status: "active" });
+        }
+        serverState.staged_set = null;
+        bump();
+        return { ok: true, status: 200, json: async () => ({ success: true, set_id: body.set_id, remaining_count: 10, ...statePayload() }) };
+      }
+      if (url.endsWith("/api/backup-codes/cancel")) {
+        serverState.staged_set = null;
+        bump();
+        return { ok: true, status: 200, json: async () => ({ success: true, ...statePayload() }) };
+      }
+      if (url.endsWith("/api/auth/zk/prelogin")) {
+        return { ok: true, status: 200, json: async () => ({ mode: "zk", auth_salt_base64: serverState.auth_salt_base64, kdf_iterations: serverState.kdf_iterations }) };
+      }
+      if (url.endsWith("/api/auth/zk/login")) {
+        if (body.auth_proof_base64 !== serverState.auth_proof_base64) {
+          return { ok: false, status: 401, json: async () => ({ error: "Invalid credentials" }) };
+        }
+        if (serverState.requires_2fa) {
+          return { ok: true, status: 200, json: async () => ({ success: true, requires_2fa: true, temp_token: "tmp_bak_2fa", username: body.username, account_id: accountId }) };
+        }
+        serverState.token = "tok_post_restore";
+        return { ok: true, status: 200, json: async () => ({ success: true, token: serverState.token, username: body.username, account_id: accountId, zk_only: true }) };
+      }
+      if (url.endsWith("/api/backup-codes/use")) {
+        const ch = serverState.challenges.get(body.challenge_id);
+        const rec = serverState.backup_keys.get(body.code_id);
+        const okSig = ch && rec?.status === "active" && await verifySig(rec.pub, ch.msgB64u, body.signature_base64url);
+        if (!okSig) return { ok: false, status: 401, json: async () => ({ error: "Invalid backup code" }) };
+        rec.status = "used";
+        bump();
+        serverState.token = "tok_via_backup";
+        const rem = Array.from(serverState.backup_keys.values()).filter(x => x.status === "active").length;
+        return { ok: true, status: 200, json: async () => ({ success: true, token: serverState.token, username: serverState.username, account_id: accountId, remaining_count: rem, ...statePayload() }) };
+      }
+      if (url.endsWith("/api/recovery/verify")) {
+        const ch = serverState.challenges.get(body.challenge_id);
+        const okSig = ch && await verifySig(serverState.recovery_public_key_base64url, ch.msgB64u, body.signature_base64url);
+        if (!okSig) return { ok: false, status: 401, json: async () => ({ error: "Invalid recovery signature" }) };
+        return { ok: true, status: 200, json: async () => ({ success: true, recovery_token: serverState.recovery_token, account_id: accountId, account_version: serverState.account_version, account_etag: serverState.account_etag, recovery_generation: serverState.recovery_generation }) };
+      }
+      if (url.includes("/api/recovery/material")) {
+        return { ok: true, status: 200, json: async () => ({ success: true, account_id: accountId, account_version: serverState.account_version, account_etag: serverState.account_etag, recovery_generation: serverState.recovery_generation, envelope: serverState.envelope, recovery_public_key_base64url: serverState.recovery_public_key_base64url, recovery_wrapper: serverState.recovery_wrapper }) };
+      }
+      if (url.endsWith("/api/recovery/complete")) {
+        serverState.auth_salt_base64 = body.new_auth_salt_base64;
+        serverState.auth_proof_base64 = body.new_auth_proof_base64;
+        serverState.kdf_iterations = body.new_kdf_iterations;
+        serverState.envelope = body.new_envelope;
+        serverState.recovery_generation += 1;
+        serverState.recovery_public_key_base64url = body.recovery_public_key_base64url;
+        serverState.recovery_wrapper = body.recovery_wrapper;
+        serverState.requires_2fa = false;
+        bump();
+        return { ok: true, status: 200, json: async () => ({ success: true, ...statePayload() }) };
+      }
+      if (url.endsWith("/api/vault/blob")) {
+        if (method === "GET") return { ok: true, status: 200, json: async () => ({ success: true, envelope: serverState.envelope, etag: serverState.etag, account_id: accountId, mode: "multi_user" }) };
+        if (method === "PUT") {
+          serverState.envelope = body.envelope;
+          serverState.etag = `etag_rec_${++serverState.account_version}`;
+          return { ok: true, status: 200, json: async () => ({ success: true, etag: serverState.etag }) };
+        }
+      }
+      if (url.endsWith("/api/vault/lock")) return { ok: true, status: 200, json: async () => ({ locked: true }) };
+      throw new Error(`Unhandled URL ${method} ${url}`);
+    });
+
+    // 1. ZK register with recoveryKeyString -> save secret item -> rotate recovery to recKey2
+    const regRes = (await bg.sendMessage({ action: "register", username: serverState.username, password: alicePw, recoveryKeyString: recKey1.recoveryKeyString })).resp;
+    assert.equal(regRes.success, true);
+    assert.equal((await bg.sendMessage({ action: "saveItem", item: { id: "rec_ext_1", title: "ExtRecoveryItem", username: "u", password: "ExtItemSecret!1" } })).resp.success, true);
+    const rotRes = (await bg.sendMessage({ action: "rotateRecovery", recoveryKeyString: recKey2.recoveryKeyString })).resp;
+    assert.equal(rotRes.success, true);
+
+    // 2. Stage -> Cancel -> Stage -> Activate 10 backup codes -> Lock -> Unlock via 2FA backup code
+    const stg1 = (await bg.sendMessage({ action: "stageBackupCodes" })).resp;
+    assert.equal(stg1.codes.length, 10);
+    assert.equal((await bg.sendMessage({ action: "cancelBackupCodes", setId: stg1.set_id })).resp.success, true);
+    const stg2 = (await bg.sendMessage({ action: "stageBackupCodes" })).resp;
+    assert.equal((await bg.sendMessage({ action: "activateBackupCodes", setId: stg2.set_id, backupCodeString: stg2.codes[0].codeString })).resp.success, true);
+    assert.equal((await bg.sendMessage({ action: "lock" })).resp.success, true);
+
+    const ul2fa = (await bg.sendMessage({ action: "unlock", username: serverState.username, password: alicePw })).resp;
+    assert.equal(ul2fa.requires_2fa, true);
+    const bakUnlock = (await bg.sendMessage({ action: "useBackupCodeAndDecrypt", temp_token: ul2fa.temp_token, account_id: ul2fa.account_id, backup_code: stg2.codes[1].codeString, password: alicePw, username: serverState.username })).resp;
+    assert.equal(bakUnlock.success, true);
+    assert.equal(bakUnlock.remaining_count, 9);
+
+    // 3. Full recovery restore using recKey2 -> replacement R3 & newAlicePw -> item preserved
+    assert.equal((await bg.sendMessage({ action: "lock" })).resp.success, true);
+    const recStart = (await bg.sendMessage({ action: "startRecoveryRestore", username: serverState.username, recoveryKeyString: recKey2.recoveryKeyString })).resp;
+    assert.equal(recStart.success, true);
+    assert.equal(recStart.item_count, 1);
+    const recComp = (await bg.sendMessage({ action: "completeRecoveryRestore", newPassword: newAlicePw, replacementVerifyString: recStart.replacementRecoveryKeyString })).resp;
+    assert.equal(recComp.success, true);
+    assert.equal(recComp.unlocked, true);
+    const itemsAfter = (await bg.sendMessage({ action: "getItems" })).resp.items;
+    assert.equal(itemsAfter[0].title, "ExtRecoveryItem");
+
+    // Verify ZERO secret leaks on wire or chrome.storage
+    const storageSnapshot = JSON.stringify({ local: bg.localStore, session: bg.sessionStore });
+    const wireForbidden = [
+      alicePw, newAlicePw,
+      recKey1.recoveryKeyString, recKey2.recoveryKeyString, recStart.replacementRecoveryKeyString,
+      stg2.codes[0].codeString, stg2.codes[1].codeString, "ExtItemSecret!1"
+    ];
+    for (const secret of wireForbidden) {
+      assert.equal(storageSnapshot.includes(secret), false, `Secret leaked into extension storage: ${secret.slice(0, 8)}`);
+      for (const call of fetchCalls) {
+        assert.equal(call.body.includes(secret), false, `Secret leaked on wire ${call.url}`);
+      }
+    }
+  });
+
+  await test("popup: masked TOTP card, trustworthy failed save retention, duplicate submit lock, <12 signup guard & TH/EN empty states", async () => {
+    const pop = createPopupHarness();
+    pop.setSendMessageResponder((msg, cb) => {
+      if (msg.action === "getServerUrl") return cb({ success: true, serverUrl: "https://au1password.onrender.com" });
+      if (msg.action === "getAutoLockMins") return cb({ success: true, autoLockMins: 15 });
+      if (msg.action === "getStatus") return cb({ success: true, data: { unlocked: true, mode: "multi_user", user_count: 1 } });
+      if (msg.action === "getItems") return cb({ success: true, items: [] });
+      if (msg.action === "getSyncStatus") return cb({ success: true, data: { gdrive_configured: false } });
+      if (msg.action === "getRecoveryState") return cb({ success: true, state: { recovery_enrolled: false, backup_active: false }, twofa_enabled: false });
+      return cb({ success: false, error: "Simulated extension save outage" });
+    });
+    pop.sandbox.loadVaultData();
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    // 1. TOTP card must be masked by default ("••• •••") until explicit Reveal, while keeping Copy OTP
+    const card = await pop.sandbox.createItemCard({ id: "masked-1", title: "MaskedBank", username: "alice", password: "pw", totp: "JBSWY3DPEHPK3PXP" }, false, null);
+    assert.ok(card.innerHTML.includes("••• •••"), "Popup card TOTP code must be masked by default");
+    assert.equal(/\d{3} \d{3}/.test(card.innerHTML), false, "Popup card TOTP plaintext digits must not appear before reveal");
+    assert.match(card.innerHTML, /Copy OTP/);
+
+    // 2. Empty vault vs no-results & Thai/English switching
+    vm.runInContext('allItems = []; activeCategory = "all";', pop.sandbox);
+    await pop.sandbox.renderAllItems("");
+    assert.equal(pop.getEl("allItemsList").children[0].dataset.emptyState, "empty-vault");
+    await pop.sandbox.renderAllItems("missing_query");
+    assert.equal(pop.getEl("allItemsList").children[0].dataset.emptyState, "no-results");
+    pop.sandbox.setPopupLanguage("th");
+    await pop.sandbox.renderAllItems("missing_query");
+    assert.ok(pop.getEl("allItemsList").children[0].innerHTML.includes("ไม่พบรายการ"));
+    pop.sandbox.setPopupLanguage("en");
+
+    // 3. Trustworthy failed save preserves drawer inputs and prevents duplicate submit
+    pop.sandbox.openItemEditor(null);
+    pop.getEl("editTitle").value = "UnsavedExtensionDraft";
+    pop.getEl("editUsername").value = "draft@ext.test";
+    pop.getEl("editPassword").value = "DraftSecret!99";
+    assert.equal(pop.getEl("editTotp").type, "password", "Drawer TOTP secret input must be masked by default");
+
+    let saveCallCount = 0;
+    let holdSaveCallback = null;
+    pop.setSendMessageResponder((msg, cb) => {
+      if (msg.action === "saveItem") {
+        saveCallCount += 1;
+        holdSaveCallback = () => cb({ success: false, error: "Simulated 503 outage" });
+        return;
+      }
+      cb({ success: true });
+    });
+    pop.sandbox.handleSaveItem({ preventDefault() {} });
+    pop.sandbox.handleSaveItem({ preventDefault() {} }); // duplicate submit must be ignored while saving
+    assert.equal(saveCallCount, 1, "Duplicate save submit must be blocked while in-flight");
+    holdSaveCallback();
+    assert.equal(pop.getEl("itemEditDrawer").style.display, "flex", "Failed extension save must keep editor drawer open");
+    assert.equal(pop.getEl("editTitle").value, "UnsavedExtensionDraft", "Failed save must preserve unsaved title");
+    assert.equal(pop.getEl("editPassword").value, "DraftSecret!99", "Failed save must preserve unsaved password");
+    assert.ok(pop.getEl("drawerActionError").textContent.includes("Simulated 503 outage"));
+
+    // 4. Signup <12 char policy check blocks register IPC
+    let regCalled = false;
+    pop.setSendMessageResponder((msg, cb) => {
+      if (msg.action === "register") regCalled = true;
+      cb({ success: false });
+    });
+    pop.sandbox.setAuthMode("register");
+    pop.getEl("popupUsername").value = "shortpwuser";
+    pop.getEl("popupMasterPass").value = "tooshort11";
+    pop.getEl("popupConfirmPass").value = "tooshort11";
+    pop.sandbox.handlePopupUnlock({ preventDefault() {} });
+    assert.equal(regCalled, false, "Signup must block master password < 12 chars before sending register");
+    assert.match(pop.getEl("popupUnlockError").textContent, /12/);
+  });
+
   console.log(`\nExtension Runtime QA Summary: ${passed} passed, ${failed} failed`);
   if (failed > 0) {
     process.exit(1);

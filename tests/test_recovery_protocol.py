@@ -966,6 +966,71 @@ def run_tests():
             ):
                 assert sentinel not in log_text, f"Secret sentinel leaked in server logs: {sentinel[:8]}..."
 
+        def test_username_recovery_challenge_parity_and_verify():
+            enrolled_acc = _new_account(base_url, username=f"rec_user_{secrets.token_hex(4)}")
+            enroll_st, _, rec_priv = _enroll_recovery(base_url, enrolled_acc)
+            assert enroll_st == 200
+            unenrolled_acc = _new_account(base_url, username=f"norec_user_{secrets.token_hex(4)}")
+            ghost_username = f"nonexistent_{secrets.token_hex(4)}"
+
+            c_real_status, c_real = _http_json(
+                f"{base_url}/api/recovery/challenge",
+                "POST",
+                {"username": enrolled_acc["username"], "purpose": "recovery"},
+            )
+            c_un_status, c_un = _http_json(
+                f"{base_url}/api/recovery/challenge",
+                "POST",
+                {"username": unenrolled_acc["username"], "purpose": "recovery"},
+            )
+            c_ghost1_status, c_ghost1 = _http_json(
+                f"{base_url}/api/recovery/challenge",
+                "POST",
+                {"username": ghost_username, "purpose": "recovery"},
+            )
+            c_ghost2_status, c_ghost2 = _http_json(
+                f"{base_url}/api/recovery/challenge",
+                "POST",
+                {"username": ghost_username, "purpose": "recovery"},
+            )
+            assert c_real_status == c_un_status == c_ghost1_status == c_ghost2_status == 200
+            assert set(c_real.keys()) == set(c_un.keys()) == set(c_ghost1.keys())
+            assert c_real["account_id"] == enrolled_acc["account_id"]
+            assert c_ghost1["account_id"] == c_ghost2["account_id"]
+            assert c_ghost1["account_etag"] == c_ghost2["account_etag"]
+            assert c_un["account_id"] != unenrolled_acc["account_id"], "Unenrolled account must mask real account_id with synthetic parity id"
+
+            # Ghost signature fails closed with generic 401
+            ghost_sig = _sign(rec_priv, _decode_b64u(c_ghost1["message_base64url"]))
+            ghost_ver_st, _ = _http_json(
+                f"{base_url}/api/recovery/verify",
+                "POST",
+                {
+                    "account_id": c_ghost1["account_id"],
+                    "challenge_id": c_ghost1["challenge_id"],
+                    "signature_base64url": ghost_sig,
+                },
+            )
+            assert ghost_ver_st == 401
+
+            # Enrolled username challenge signs cleanly and retrieves recovery material
+            real_sig = _sign(rec_priv, _decode_b64u(c_real["message_base64url"]))
+            ver_st, ver_body = _http_json(
+                f"{base_url}/api/recovery/verify",
+                "POST",
+                {
+                    "account_id": c_real["account_id"],
+                    "challenge_id": c_real["challenge_id"],
+                    "signature_base64url": real_sig,
+                },
+            )
+            assert ver_st == 200 and ver_body.get("recovery_token")
+            mat_st, mat = _http_json(
+                f"{base_url}/api/recovery/material?account_id={urllib.parse.quote(ver_body['account_id'])}&expected_version={ver_body['account_version']}&expected_etag={urllib.parse.quote(ver_body['account_etag'])}",
+                headers={"Authorization": f"Bearer {ver_body['recovery_token']}"},
+            )
+            assert mat_st == 200 and mat.get("recovery_wrapper") and mat.get("envelope")
+
         for case_name, case_fn in (
             ("registration, signature verification, and recovery-scoped material access", test_registration_has_uuid_and_recovery_crypto_binding),
             ("cross-account binding and recovery challenge replay", test_cross_account_signature_and_replay_rejected),
@@ -978,6 +1043,7 @@ def run_tests():
             ("recovery wrap HKDF/AES-GCM AAD binding, tampering, and vault decrypt", test_recovery_wrap_aad_tamper_and_vault_decrypt),
             ("standalone recovery rotation, revocation, and re-enrollment", test_standalone_rotate_revoke_and_reenroll),
             ("backup stage cancel, pending 2FA state/rate-limit, and log redaction", test_backup_cancel_pending_2fa_rate_limit_and_log_redaction),
+            ("username recovery challenge anti-enumeration parity and end-to-end verify", test_username_recovery_challenge_parity_and_verify),
         ):
             case_passed, case_failed, case_errors = _run_case(case_name, case_fn)
             passed += case_passed
