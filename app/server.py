@@ -326,6 +326,10 @@ def init_db(force=False):
                     conn.execute("ALTER TABLE recovery_challenges ADD COLUMN IF NOT EXISTS account_etag TEXT")
                 except Exception:
                     pass
+                try:
+                    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_username_lower_unique ON users (LOWER(username))")
+                except Exception:
+                    pass
             else:
                 conn.execute("""
                     CREATE TABLE IF NOT EXISTS users (
@@ -1967,7 +1971,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             with _db_lock:
                 with get_db() as conn:
                     conn.execute(
-                        "UPDATE users SET envelope = ?, updated_at = ? WHERE username = ?",
+                        "UPDATE users SET envelope = ?, updated_at = ? WHERE LOWER(username) = LOWER(?)",
                         (json.dumps(envelope), time.time(), username)
                     )
                     conn.commit()
@@ -2028,7 +2032,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         if username:
             init_db()
             with get_db() as conn:
-                row = conn.execute("SELECT envelope FROM users WHERE username = ?", (username,)).fetchone()
+                row = conn.execute("SELECT envelope FROM users WHERE LOWER(username) = LOWER(?)", (username,)).fetchone()
             if not row or not row[0]:
                 return None
             tmp_vault = Path(tmp_dir) / "vault.enc"
@@ -2044,7 +2048,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             with _db_lock:
                 with get_db() as conn:
                     conn.execute(
-                        "UPDATE users SET salt = ?, envelope = ?, updated_at = ? WHERE username = ?",
+                        "UPDATE users SET salt = ?, envelope = ?, updated_at = ? WHERE LOWER(username) = LOWER(?)",
                         (
                             downloaded_envelope["kdf"]["salt_base64"],
                             json.dumps(downloaded_envelope),
@@ -2108,7 +2112,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             init_db()
             with get_db() as conn:
                 row = conn.execute(
-                    "SELECT envelope, updated_at FROM users WHERE username = ?",
+                    "SELECT envelope, updated_at FROM users WHERE LOWER(username) = LOWER(?)",
                     (username,)
                 ).fetchone()
             if not row or not row[0]:
@@ -2172,7 +2176,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             with _db_lock:
                 with get_db() as conn:
                     row = conn.execute(
-                        "SELECT envelope FROM users WHERE username = ?",
+                        "SELECT envelope FROM users WHERE LOWER(username) = LOWER(?)",
                         (username,)
                     ).fetchone()
                     if not row:
@@ -2187,7 +2191,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
 
                     if conflict_etag is None:
                         conn.execute(
-                            "UPDATE users SET salt = ?, envelope = ?, updated_at = ? WHERE username = ?",
+                            "UPDATE users SET salt = ?, envelope = ?, updated_at = ? WHERE LOWER(username) = LOWER(?)",
                             (envelope["kdf"]["salt_base64"], json.dumps(envelope), now, username)
                         )
                         conn.commit()
@@ -2382,7 +2386,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         init_db()
         with get_db() as conn:
             cursor = conn.execute(
-                "SELECT username, salt, envelope, totp_secret, totp_enabled, account_id FROM users WHERE username = ?",
+                "SELECT username, salt, envelope, totp_secret, totp_enabled, account_id FROM users WHERE LOWER(username) = LOWER(?)",
                 (username,)
             )
             row = cursor.fetchone()
@@ -2636,6 +2640,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
 
         if purpose == "recovery":
             lookup_username = None
+            has_expected_fields = False
             if "username" in body and "account_id" not in body:
                 _require_protocol_fields(body, {"username", "purpose"})
                 raw_username = body.get("username")
@@ -2646,13 +2651,20 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 expected_version = 1
                 expected_etag = ""
                 generation = 1
-            else:
+            elif any(k in body for k in ("expected_version", "expected_etag", "expected_generation")):
                 _require_protocol_fields(body, {"account_id", "purpose", "expected_version", "expected_etag", "expected_generation"})
                 account_id = validate_account_id(body.get("account_id"))
                 expected_version, expected_etag = _validate_expected_state(body)
                 generation = body.get("expected_generation")
                 if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
                     raise RecoveryProtocolError("invalid request")
+                has_expected_fields = True
+            else:
+                _require_protocol_fields(body, {"account_id", "purpose"})
+                account_id = validate_account_id(body.get("account_id"))
+                expected_version = 1
+                expected_etag = ""
+                generation = 1
 
             challenge = None
             err_status = None
@@ -2661,7 +2673,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                     if lookup_username is not None:
                         row = conn.execute(
                             "SELECT username, account_id, account_version, envelope, recovery_generation, recovery_key_id, recovery_public_key, recovery_wrapper_json "
-                            "FROM users WHERE username = ?",
+                            "FROM users WHERE LOWER(username) = LOWER(?)",
                             (lookup_username,),
                         ).fetchone()
                         if row and row[1] and row[5] and row[6] and row[7]:
@@ -2683,6 +2695,20 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                                 b"recovery-fake-etag:" + lookup_username.lower().encode("utf-8"),
                                 hashlib.sha256,
                             ).hexdigest()
+                    elif not has_expected_fields:
+                        row = _account_row_by_id(conn, account_id)
+                        if row and row[5] and row[6] and row[7]:
+                            generation = int(row[4] or 0)
+                            expected_version = int(row[2] or 1)
+                            expected_etag = _compute_account_etag(account_id, expected_version, row[3])
+                        else:
+                            generation = 1
+                            expected_version = 1
+                            expected_etag = hmac.new(
+                                _get_zk_prelogin_key(),
+                                b"recovery-fake-id-etag:" + account_id.encode("ascii"),
+                                hashlib.sha256,
+                            ).hexdigest()
                     if _recovery_rate_limited(conn, account_id, ip_hash, now):
                         err_status = 429
                     else:
@@ -2700,15 +2726,12 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self._send_recovery_error(err_status, origin)
                 return
             message = challenge_message(
-                "recovery-proof", account_id, generation, challenge["challenge_id"], challenge["nonce_base64url"]
+                "recovery-proof", account_id, 0, challenge["challenge_id"], challenge["nonce_base64url"]
             )
             self._send_json({
                 "success": True,
                 "purpose": "recovery-proof",
                 "account_id": account_id,
-                "generation": generation,
-                "account_version": expected_version,
-                "account_etag": expected_etag,
                 **challenge,
                 "message_base64url": encode_base64url(message),
             }, 200, origin)
@@ -4227,7 +4250,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 return
             init_db()
             with get_db() as conn:
-                cursor = conn.execute("SELECT totp_enabled FROM users WHERE username = ?", (username,))
+                cursor = conn.execute("SELECT totp_enabled FROM users WHERE LOWER(username) = LOWER(?)", (username,))
                 row = cursor.fetchone()
                 enabled = bool(row and row[0])
             self._send_json({"success": True, "enabled": enabled, "username": username}, 200, origin)
@@ -4443,7 +4466,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 if username:
                     init_db()
                     with get_db() as conn:
-                        c = conn.execute("SELECT envelope FROM users WHERE username = ?", (username,))
+                        c = conn.execute("SELECT envelope FROM users WHERE LOWER(username) = LOWER(?)", (username,))
                         row = c.fetchone()
                     if not row:
                         self._send_json({"error": "No vault data found"}, 404, origin)
@@ -5121,7 +5144,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             init_db()
             with _db_lock:
                 with get_db() as conn:
-                    cursor = conn.execute("SELECT username FROM users WHERE username = ?", (username,))
+                    cursor = conn.execute("SELECT username FROM users WHERE LOWER(username) = LOWER(?)", (username,))
                     if cursor.fetchone():
                         self._send_json({"error": f"Username '{username}' is already taken. Please sign in or choose another name."}, 409, origin)
                         return
@@ -5191,7 +5214,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             init_db()
             with get_db() as conn:
                 row = conn.execute(
-                    "SELECT auth_salt, auth_verifier, envelope, account_id FROM users WHERE username = ?",
+                    "SELECT auth_salt, auth_verifier, envelope, account_id FROM users WHERE LOWER(username) = LOWER(?)",
                     (username,)
                 ).fetchone()
 
@@ -5289,7 +5312,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             with _db_lock:
                 with get_db() as conn:
                     with _db_transaction(conn):
-                        if conn.execute("SELECT username FROM users WHERE username = ?", (username,)).fetchone():
+                        if conn.execute("SELECT username FROM users WHERE LOWER(username) = LOWER(?)", (username,)).fetchone():
                             conflict = True
                         elif registration_challenge_id:
                             registration = conn.execute(
@@ -5397,7 +5420,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             init_db()
             with get_db() as conn:
                 row = conn.execute(
-                    "SELECT username, auth_verifier, totp_secret, totp_enabled, account_id FROM users WHERE username = ?",
+                    "SELECT username, auth_verifier, totp_secret, totp_enabled, account_id FROM users WHERE LOWER(username) = LOWER(?)",
                     (username,)
                 ).fetchone()
 
@@ -5434,7 +5457,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             init_db()
             with get_db() as conn:
                 migration_row = conn.execute(
-                    "SELECT account_id, migration_verified FROM users WHERE username = ?",
+                    "SELECT account_id, migration_verified FROM users WHERE LOWER(username) = LOWER(?)",
                     (username,),
                 ).fetchone()
             if not migration_row or migration_row[0] != sess.get("account_id") or int(migration_row[1] or 0) != 1:
@@ -5462,7 +5485,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             with _db_lock:
                 with get_db() as conn:
                     row = conn.execute(
-                        "SELECT auth_verifier FROM users WHERE username = ?",
+                        "SELECT auth_verifier FROM users WHERE LOWER(username) = LOWER(?)",
                         (username,)
                     ).fetchone()
                     if not row:
@@ -5472,7 +5495,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                         self._send_json({"error": "Zero-Knowledge auth is already enrolled for this account"}, 409, origin)
                         return
                     conn.execute(
-                        "UPDATE users SET auth_salt = ?, auth_verifier = ?, updated_at = ? WHERE username = ?",
+                        "UPDATE users SET auth_salt = ?, auth_verifier = ?, updated_at = ? WHERE LOWER(username) = LOWER(?)",
                         (auth_salt_b64, auth_verifier, time.time(), username)
                     )
                     conn.commit()
@@ -5570,8 +5593,10 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             with _db_lock:
                 with get_db() as conn:
                     with _db_transaction(conn):
+                        if rotation_requested:
+                            _lock_account_row_by_id(conn, rotation["account_id"])
                         row = conn.execute(
-                            "SELECT auth_verifier, envelope, account_id, account_version, recovery_generation, recovery_key_id, recovery_public_key, recovery_wrapper_json FROM users WHERE username = ?",
+                            "SELECT auth_verifier, envelope, account_id, account_version, recovery_generation, recovery_key_id, recovery_public_key, recovery_wrapper_json FROM users WHERE LOWER(username) = LOWER(?)",
                             (username,)
                         ).fetchone()
                         if rotation_requested and _recovery_rate_limited(conn, rotation["account_id"], ip_hash, now):
@@ -5628,12 +5653,14 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                                             verify_p256_signature(row[6], rotation["signature"], message)
                                             or verify_p256_signature(rotation["new_public_key"], rotation["signature"], message)
                                         )
+                                    challenge_consumed = False
                                     if challenge:
-                                        conn.execute(
+                                        consume_cursor = conn.execute(
                                             "UPDATE recovery_challenges SET consumed_at = ? WHERE challenge_id = ? AND account_id = ? AND consumed_at IS NULL",
                                             (now, rotation["challenge_id"], rotation["account_id"]),
                                         )
-                                    if not challenge_valid or not signature_valid:
+                                        challenge_consumed = consume_cursor.rowcount == 1
+                                    if not challenge_valid or not signature_valid or not challenge_consumed:
                                         failures = _record_recovery_failure(conn, rotation["account_id"], ip_hash, now)
                                         response_payload, response_status = _generic_recovery_failure(429 if failures >= RECOVERY_RATE_LIMIT else 401)
                                     else:
@@ -5663,7 +5690,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                                             result_state = _account_state_payload(updated)
                             else:
                                 conn.execute(
-                                    "UPDATE users SET salt = ?, auth_salt = ?, auth_verifier = ?, envelope = ?, updated_at = ? WHERE username = ?",
+                                    "UPDATE users SET salt = ?, auth_salt = ?, auth_verifier = ?, envelope = ?, updated_at = ? WHERE LOWER(username) = LOWER(?)",
                                     (
                                         new_envelope["kdf"]["salt_base64"],
                                         new_auth_salt_b64,
@@ -5858,7 +5885,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             with _db_lock:
                 with get_db() as conn:
                     conn.execute(
-                        "UPDATE users SET totp_secret = ?, totp_enabled = 1, updated_at = ? WHERE username = ?",
+                        "UPDATE users SET totp_secret = ?, totp_enabled = 1, updated_at = ? WHERE LOWER(username) = LOWER(?)",
                         (secret, now, username)
                     )
 
@@ -5893,7 +5920,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
 
             init_db()
             with get_db() as conn:
-                cursor = conn.execute("SELECT totp_secret, totp_enabled FROM users WHERE username = ?", (username,))
+                cursor = conn.execute("SELECT totp_secret, totp_enabled FROM users WHERE LOWER(username) = LOWER(?)", (username,))
                 row = cursor.fetchone()
 
             if not row or not row[0] or not row[1]:
@@ -5933,7 +5960,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             with _db_lock:
                 with get_db() as conn:
                     conn.execute(
-                        "UPDATE users SET totp_secret = NULL, totp_enabled = 0, updated_at = ? WHERE username = ?",
+                        "UPDATE users SET totp_secret = NULL, totp_enabled = 0, updated_at = ? WHERE LOWER(username) = LOWER(?)",
                         (now, username)
                     )
 
@@ -5973,7 +6000,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 init_db()
                 with _db_lock:
                     with get_db() as conn:
-                        c = conn.execute("SELECT username FROM users WHERE username = ?", (username,))
+                        c = conn.execute("SELECT username FROM users WHERE LOWER(username) = LOWER(?)", (username,))
                         if c.fetchone():
                             self._send_json({"error": f"Username '{username}' already exists"}, 409, origin)
                             return
@@ -6295,7 +6322,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             if username:
                 init_db()
                 with get_db() as conn:
-                    c = conn.execute("SELECT envelope FROM users WHERE username = ?", (username,))
+                    c = conn.execute("SELECT envelope FROM users WHERE LOWER(username) = LOWER(?)", (username,))
                     row = c.fetchone()
                 if not row:
                     self._send_json({"error": "User account not found"}, 404, origin)
@@ -6316,7 +6343,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 with _db_lock:
                     with get_db() as conn:
                         conn.execute(
-                            "UPDATE users SET salt = ?, envelope = ?, updated_at = ? WHERE username = ?",
+                            "UPDATE users SET salt = ?, envelope = ?, updated_at = ? WHERE LOWER(username) = LOWER(?)",
                             (new_salt, json.dumps(envelope), time.time(), username)
                         )
                         conn.commit()

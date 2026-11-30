@@ -1957,26 +1957,26 @@
     </div>
     <div class="modal-body">
       <div class="form-group">
-        <label class="form-label">Item Type</label>
+        <label class="form-label" data-i18n="item_type_label">Item Type</label>
         <select class="form-select" id="itemTypeSelect" onchange="onItemTypeChange()">
-          <option value="login">Login Credentials (Username & Password)</option>
-          <option value="passkey">FIDO2 Passkey</option>
-          <option value="authenticator">Standalone Authenticator (TOTP)</option>
-          <option value="note">Secure Note</option>
-          <option value="card">Payment Card</option>
+          <option value="login" data-i18n="item_type_login">Login Credentials (Username & Password)</option>
+          <option value="passkey" data-i18n="item_type_passkey">FIDO2 Passkey</option>
+          <option value="authenticator" data-i18n="item_type_authenticator">Standalone Authenticator (TOTP)</option>
+          <option value="note" data-i18n="item_type_note">Secure Note</option>
+          <option value="card" data-i18n="item_type_card">Payment Card</option>
         </select>
       </div>
 
       <div class="form-group">
-        <label class="form-label">Title / Service Name</label>
+        <label class="form-label" data-i18n="title_service_label">Title / Service Name</label>
         <input type="text" class="form-input" id="itemTitleInput" placeholder="e.g. GitHub, KBank, Google" oninput="onTitleOrUrlInput()">
       </div>
 
       <div style="display:flex; gap:10px;">
         <div class="form-group" style="flex:1;">
-          <label class="form-label">Folder</label>
+          <label class="form-label" data-i18n="folder">Folder</label>
           <select class="form-select" id="itemFolderSelect">
-            <option value="">(No Folder)</option>
+            <option value="" data-i18n="no_folder_option">(No Folder)</option>
             <option value="Personal">Personal</option>
             <option value="Work">Work</option>
             <option value="Finance">Finance</option>
@@ -1985,16 +1985,16 @@
         </div>
         <div class="form-group" style="flex:1;">
           <label class="form-label">
-            <span>Category</span>
-            <span id="autoCatIndicator" style="font-size:10px; color:var(--accent); display:none;">Auto-Suggested</span>
+            <span data-i18n="category">Category</span>
+            <span id="autoCatIndicator" style="font-size:10px; color:var(--accent); display:none;" data-i18n="auto_suggested">Auto-Suggested</span>
           </label>
           <select class="form-select" id="itemCategorySelect">
-            <option value="General">General</option>
-            <option value="Banking & Finance">Banking & Finance</option>
-            <option value="Work & Dev">Work & Dev</option>
-            <option value="Social Media">Social Media</option>
-            <option value="Shopping">Shopping</option>
-            <option value="Entertainment">Entertainment</option>
+            <option value="General" data-i18n="cat_general">General</option>
+            <option value="Banking & Finance" data-i18n="cat_banking">Banking & Finance</option>
+            <option value="Work & Dev" data-i18n="cat_work">Work & Dev</option>
+            <option value="Social Media" data-i18n="cat_social">Social Media</option>
+            <option value="Shopping" data-i18n="cat_shopping">Shopping</option>
+            <option value="Entertainment" data-i18n="cat_entertainment">Entertainment</option>
           </select>
         </div>
       </div>
@@ -2002,7 +2002,7 @@
       <!-- Login Specific Fields -->
       <div id="loginFields">
         <div class="form-group">
-          <label class="form-label">Username / Email</label>
+          <label class="form-label" data-i18n="username_email_label">Username / Email</label>
           <input type="text" class="form-input" id="itemUsernameInput" placeholder="username@example.com">
         </div>
 
@@ -2045,11 +2045,11 @@
       <!-- Passkey Fields -->
       <div id="passkeyFields" style="display:none;">
         <div class="form-group">
-          <label class="form-label">Relying Party ID (RP ID / Domain)</label>
+          <label class="form-label" data-i18n="rp_id_full_label">Relying Party ID (RP ID / Domain)</label>
           <input type="text" class="form-input" id="itemRpIdInput" placeholder="github.com">
         </div>
         <div class="form-group">
-          <label class="form-label">User Handle / Account ID</label>
+          <label class="form-label" data-i18n="user_handle_full_label">User Handle / Account ID</label>
           <input type="text" class="form-input" id="itemUserHandleInput" placeholder="user_handle_hash">
         </div>
       </div>
@@ -2084,7 +2084,7 @@
 
       <!-- Notes Field -->
       <div class="form-group">
-        <label class="form-label">Secure Notes / Recovery Codes</label>
+        <label class="form-label" data-i18n="notes_recovery_label">Secure Notes / Recovery Codes</label>
         <textarea class="form-textarea" id="itemNotesInput" rows="3" placeholder="Optional notes..."></textarea>
       </div>
 
@@ -2092,10 +2092,10 @@
       <div class="form-group" style="border-top:1px solid var(--surface-border); padding-top:12px; margin-top:12px;">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
           <div>
-            <span class="form-label" style="margin-bottom:0;">Custom Fields (ข้อมูลเพิ่มเติม)</span>
-            <span style="font-size:11px; color:var(--text-dim); display:block;">Label &amp; Value pairs (PIN, Security Questions, API Keys)</span>
+            <span class="form-label" style="margin-bottom:0;" data-i18n="custom_fields">Custom Fields</span>
+            <span style="font-size:11px; color:var(--text-dim); display:block;" data-i18n="custom_fields_subtitle">Label &amp; Value pairs (PIN, Security Questions, API Keys)</span>
           </div>
-          <button type="button" class="btn-secondary" style="font-size:10.5px; padding:3px 8px;" onclick="addModalCustomFieldRow()">
+          <button type="button" class="btn-secondary" style="font-size:10.5px; padding:3px 8px;" onclick="addModalCustomFieldRow()" data-i18n="add_field_btn">
             + Add Field
           </button>
         </div>
@@ -2106,12 +2106,12 @@
       <div class="form-group" style="border-top:1px solid var(--surface-border); padding-top:12px; margin-top:12px;">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
           <div>
-            <span class="form-label" style="margin-bottom:0;">Encrypted Attachments (Zero-Knowledge)</span>
-            <span style="font-size:11px; color:var(--text-dim); display:block;">Attach keyfiles, certificates, backup codes (AES-256-GCM)</span>
+            <span class="form-label" style="margin-bottom:0;" data-i18n="attachments">Encrypted Attachments</span>
+            <span style="font-size:11px; color:var(--text-dim); display:block;" data-i18n="attachments_subtitle">Attach keyfiles, certificates, backup codes (AES-256-GCM)</span>
           </div>
           <label class="btn-secondary" style="font-size:10.5px; padding:3px 8px; cursor:pointer; margin:0; display:inline-flex; align-items:center; gap:4px;">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-            <span>Attach File</span>
+            <span data-i18n="attach_file_btn">Attach File</span>
             <input type="file" id="modalFileInput" multiple style="display:none;" onchange="handleModalFileUpload(this)">
           </label>
         </div>
@@ -2293,7 +2293,7 @@
     <div class="modal-header">
       <div class="modal-title">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>
-        <span>Cloud Sync Center</span>
+        <span data-i18n="sync_hub_title">Cloud Sync Center</span>
       </div>
       <button class="btn-icon" onclick="closeModal('syncHubModal')">&times;</button>
     </div>
@@ -2301,26 +2301,26 @@
       <!-- Sync Status Cards -->
       <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px;">
         <div style="background: var(--bg-elevated); border: 1px solid var(--surface-border); border-radius: var(--radius-sm); padding: 14px;">
-          <div style="font-size: 11px; font-weight: 700; color: var(--accent); text-transform: uppercase;">Local Vault</div>
+          <div style="font-size: 11px; font-weight: 700; color: var(--accent); text-transform: uppercase;" data-i18n="local_vault_lbl">Local Vault</div>
           <div style="font-size: 15px; font-weight: 700; margin: 4px 0;" id="syncHubLocalCount">0 Items</div>
           <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 10px;" id="syncHubLocalMtime">Updated: -</div>
-          <button class="btn-primary" style="width: 100%; justify-content: center; font-size: 11.5px; padding: 6px;" onclick="triggerPushSync()">Push to Cloud</button>
+          <button class="btn-primary" style="width: 100%; justify-content: center; font-size: 11.5px; padding: 6px;" onclick="triggerPushSync()" data-i18n="sync_push_cloud_btn">Push to Cloud</button>
         </div>
 
         <div style="background: var(--bg-elevated); border: 1px solid var(--surface-border); border-radius: var(--radius-sm); padding: 14px;">
           <div style="display:flex; justify-content:space-between; align-items:center;">
             <div style="font-size: 11px; font-weight: 700; color: var(--cyan); text-transform: uppercase;" id="syncHubActiveCloudTitle">Active Cloud: Google Drive</div>
-            <span class="audit-pill" id="syncHubActivePill" style="background:rgba(59,130,246,0.2); color:#60a5fa;">Active</span>
+            <span class="audit-pill" id="syncHubActivePill" style="background:rgba(59,130,246,0.2); color:#60a5fa;" data-i18n="sync_active_pill">Active</span>
           </div>
-          <div style="font-size: 15px; font-weight: 700; margin: 4px 0;" id="syncHubCloudStatus">Connected</div>
-          <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 10px;" id="syncHubCloudMtime">Cloud: Synced</div>
-          <button class="btn-secondary" style="width: 100%; justify-content: center; font-size: 11.5px; padding: 6px;" onclick="triggerPullSync()">Pull from Cloud</button>
+          <div style="font-size: 15px; font-weight: 700; margin: 4px 0;" id="syncHubCloudStatus" data-i18n="sync_connected_lbl">Connected</div>
+          <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 10px;" id="syncHubCloudMtime" data-i18n="sync_cloud_synced_lbl">Cloud: Synced</div>
+          <button class="btn-secondary" style="width: 100%; justify-content: center; font-size: 11.5px; padding: 6px;" onclick="triggerPullSync()" data-i18n="sync_pull_cloud_btn">Pull from Cloud</button>
         </div>
       </div>
 
       <!-- Cloud Provider Sub-tabs -->
       <div>
-        <div style="font-size: 12px; font-weight: 700; color: var(--text-main); margin-bottom: 8px;">Select Cloud Storage Destination</div>
+        <div style="font-size: 12px; font-weight: 700; color: var(--text-main); margin-bottom: 8px;" data-i18n="select_cloud">Select Cloud Storage Destination</div>
         <div style="display: flex; gap: 6px; border-bottom: 1px solid var(--surface-border); padding-bottom: 8px; flex-wrap: wrap;">
           <button class="btn-audit-tab active" id="tabSyncGdriveBtn" onclick="switchSyncProviderTab('gdrive')">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>
@@ -2346,61 +2346,61 @@
         <div style="background: var(--bg-elevated); border: 1px solid var(--surface-border); border-radius: var(--radius-sm); padding: 12px 14px; margin-bottom: 10px;">
           <div style="display: flex; justify-content: space-between; align-items: center;">
             <div>
-              <div style="font-size: 12px; font-weight: 600;">Google Account</div>
+              <div style="font-size: 12px; font-weight: 600;" data-i18n="sync_google_acct">Google Account</div>
               <div style="font-size: 11px; color: var(--accent);" id="syncHubAccountEmail">Connecting…</div>
             </div>
             <div style="display: flex; gap: 6px;">
-              <button class="btn-secondary" style="font-size: 11px; padding: 4px 8px;" onclick="reauthGoogleDrive()">Re-Connect / Switch</button>
-              <button class="btn-secondary" style="font-size: 11px; padding: 4px 8px; color: var(--rose);" onclick="disconnectGoogleDrive()">Disconnect</button>
+              <button class="btn-secondary" style="font-size: 11px; padding: 4px 8px;" onclick="reauthGoogleDrive()" data-i18n="sync_reconnect_btn">Re-Connect / Switch</button>
+              <button class="btn-secondary" style="font-size: 11px; padding: 4px 8px; color: var(--rose);" onclick="disconnectGoogleDrive()" data-i18n="sync_disconnect_btn">Disconnect</button>
             </div>
           </div>
         </div>
 
         <div class="form-group">
-          <label class="form-label">Google Drive Storage Space</label>
+          <label class="form-label" data-i18n="sync_gdrive_space">Google Drive Storage Space</label>
           <select class="form-select" id="syncTargetFolderSelect" onchange="saveSyncOptions()">
-            <option value="appDataFolder">Hidden AppData (Private, No Drive clutter, Recommended)</option>
-            <option value="MyDrive">Root Google Drive (Visible file 'au1password-vault.enc' in MyDrive)</option>
+            <option value="appDataFolder" data-i18n="sync_gdrive_appdata">Hidden AppData (Private, No Drive clutter, Recommended)</option>
+            <option value="MyDrive" data-i18n="sync_gdrive_mydrive">Root Google Drive (Visible file 'au1password-vault.enc' in MyDrive)</option>
           </select>
         </div>
-        <button class="btn-secondary" style="font-size: 11.5px; width: 100%; margin-top: 8px; justify-content: center;" onclick="setActiveSyncProvider('gdrive')">★ Set Google Drive as Active Provider</button>
+        <button class="btn-secondary" style="font-size: 11.5px; width: 100%; margin-top: 8px; justify-content: center;" onclick="setActiveSyncProvider('gdrive')" data-i18n="sync_gdrive_set_active">★ Set Google Drive as Active Provider</button>
       </div>
 
       <!-- PANEL 2: GitHub -->
       <div id="panelSyncGithub" class="sync-provider-panel" style="display: none; flex-direction: column; gap: 10px;">
         <div style="display: flex; gap: 10px;">
           <div class="form-group" style="flex: 1;">
-            <label class="form-label">Destination Type</label>
+            <label class="form-label" data-i18n="sync_dest_type">Destination Type</label>
             <select class="form-select" id="ghTargetTypeSelect" onchange="toggleGithubTypeInputs()">
-              <option value="repo">Private Repository</option>
-              <option value="gist">Private Secret Gist</option>
+              <option value="repo" data-i18n="sync_gh_repo_opt">Private Repository</option>
+              <option value="gist" data-i18n="sync_gh_gist_opt">Private Secret Gist</option>
             </select>
           </div>
           <div class="form-group" style="flex: 1;">
-            <label class="form-label">Branch Name</label>
+            <label class="form-label" data-i18n="sync_branch_name">Branch Name</label>
             <input type="text" class="form-input" id="ghBranchInput" value="main" placeholder="main">
           </div>
         </div>
 
         <div class="form-group" id="ghRepoGroup">
-          <label class="form-label">Repository (owner/repo)</label>
+          <label class="form-label" data-i18n="sync_repo_label">Repository (owner/repo)</label>
           <input type="text" class="form-input" id="ghRepoInput" placeholder="e.g. username/au1password-vault">
         </div>
 
         <div class="form-group" id="ghGistGroup" style="display: none;">
-          <label class="form-label">Gist ID (leave empty to auto-create)</label>
+          <label class="form-label" data-i18n="sync_gist_label">Gist ID (leave empty to auto-create)</label>
           <input type="text" class="form-input" id="ghGistInput" placeholder="e.g. 8f4b238910...">
         </div>
 
         <div class="form-group">
-          <label class="form-label">Personal Access Token (PAT with repo or gist scope)</label>
+          <label class="form-label" data-i18n="sync_gh_pat_label">Personal Access Token (PAT with repo or gist scope)</label>
           <input type="password" class="form-input" id="ghTokenInput" placeholder="ghp_xxxxxxxxxxxxxxxxxxxx">
         </div>
 
         <div style="display: flex; gap: 8px; margin-top: 4px;">
-          <button class="btn-secondary" style="flex: 1; font-size: 11.5px; justify-content: center;" onclick="testSyncProvider('github')">Test Connection</button>
-          <button class="btn-secondary" style="flex: 1; font-size: 11.5px; justify-content: center;" onclick="saveSyncProviderConfig('github')">Save GitHub Config</button>
-          <button class="btn-primary" style="flex: 1.2; font-size: 11.5px; justify-content: center;" onclick="setActiveSyncProvider('github')">★ Set Active</button>
+          <button class="btn-secondary" style="flex: 1; font-size: 11.5px; justify-content: center;" onclick="testSyncProvider('github')" data-i18n="test_conn">Test Connection</button>
+          <button class="btn-secondary" style="flex: 1; font-size: 11.5px; justify-content: center;" onclick="saveSyncProviderConfig('github')" data-i18n="sync_save_gh">Save GitHub Config</button>
+          <button class="btn-primary" style="flex: 1.2; font-size: 11.5px; justify-content: center;" onclick="setActiveSyncProvider('github')" data-i18n="set_active">★ Set Active</button>
         </div>
       </div>
 
@@ -2408,80 +2408,80 @@
       <div id="panelSyncGitlab" class="sync-provider-panel" style="display: none; flex-direction: column; gap: 10px;">
         <div style="display: flex; gap: 10px;">
           <div class="form-group" style="flex: 1.5;">
-            <label class="form-label">GitLab Server URL</label>
+            <label class="form-label" data-i18n="sync_gl_url_label">GitLab Server URL</label>
             <input type="text" class="form-input" id="glServerInput" value="https://gitlab.com" placeholder="https://gitlab.com">
           </div>
           <div class="form-group" style="flex: 1;">
-            <label class="form-label">Branch</label>
+            <label class="form-label" data-i18n="sync_gl_branch_label">Branch</label>
             <input type="text" class="form-input" id="glBranchInput" value="main" placeholder="main">
           </div>
         </div>
 
         <div class="form-group">
-          <label class="form-label">Project ID or URL-encoded Path</label>
+          <label class="form-label" data-i18n="sync_gl_proj_label">Project ID or URL-encoded Path</label>
           <input type="text" class="form-input" id="glProjectInput" placeholder="e.g. 12345678 or mygroup/myproject">
         </div>
 
         <div class="form-group">
-          <label class="form-label">Personal / Project Access Token (api / write_repository)</label>
+          <label class="form-label" data-i18n="sync_gl_pat_label">Personal / Project Access Token (api / write_repository)</label>
           <input type="password" class="form-input" id="glTokenInput" placeholder="glpat-xxxxxxxxxxxxxxxxxxxx">
         </div>
 
         <div style="display: flex; gap: 8px; margin-top: 4px;">
-          <button class="btn-secondary" style="flex: 1; font-size: 11.5px; justify-content: center;" onclick="testSyncProvider('gitlab')">Test Connection</button>
-          <button class="btn-secondary" style="flex: 1; font-size: 11.5px; justify-content: center;" onclick="saveSyncProviderConfig('gitlab')">Save GitLab Config</button>
-          <button class="btn-primary" style="flex: 1.2; font-size: 11.5px; justify-content: center;" onclick="setActiveSyncProvider('gitlab')">★ Set Active</button>
+          <button class="btn-secondary" style="flex: 1; font-size: 11.5px; justify-content: center;" onclick="testSyncProvider('gitlab')" data-i18n="test_conn">Test Connection</button>
+          <button class="btn-secondary" style="flex: 1; font-size: 11.5px; justify-content: center;" onclick="saveSyncProviderConfig('gitlab')" data-i18n="sync_save_gl">Save GitLab Config</button>
+          <button class="btn-primary" style="flex: 1.2; font-size: 11.5px; justify-content: center;" onclick="setActiveSyncProvider('gitlab')" data-i18n="set_active">★ Set Active</button>
         </div>
       </div>
 
       <!-- PANEL 4: SafeHost / WebDAV / HTTPS -->
       <div id="panelSyncSafehost" class="sync-provider-panel" style="display: none; flex-direction: column; gap: 10px;">
         <div class="form-group">
-          <label class="form-label">SafeHost Endpoint / WebDAV URL</label>
+          <label class="form-label" data-i18n="sync_sh_url_label">SafeHost Endpoint / WebDAV URL</label>
           <input type="text" class="form-input" id="shEndpointInput" placeholder="https://safehost.example.com/api/v1/vault or WebDAV URL">
         </div>
 
         <div style="display: flex; gap: 10px;">
           <div class="form-group" style="flex: 1;">
-            <label class="form-label">Auth Header Type</label>
+            <label class="form-label" data-i18n="sync_sh_auth_label">Auth Header Type</label>
             <select class="form-select" id="shAuthTypeSelect">
-              <option value="bearer">Bearer Token (Authorization: Bearer ...)</option>
-              <option value="basic">Basic Auth (Base64 user:pass)</option>
-              <option value="header">Custom Header (X-SafeHost-Key)</option>
+              <option value="bearer" data-i18n="sync_sh_bearer">Bearer Token (Authorization: Bearer ...)</option>
+              <option value="basic" data-i18n="sync_sh_basic">Basic Auth (Base64 user:pass)</option>
+              <option value="header" data-i18n="sync_sh_header">Custom Header (X-SafeHost-Key)</option>
             </select>
           </div>
           <div class="form-group" style="flex: 1.5;">
-            <label class="form-label">API Key / Secret Token</label>
+            <label class="form-label" data-i18n="sync_sh_token_label">API Key / Secret Token</label>
             <input type="password" class="form-input" id="shTokenInput" placeholder="Secret Key / Access Token">
           </div>
         </div>
 
         <div style="display: flex; gap: 8px; margin-top: 4px;">
-          <button class="btn-secondary" style="flex: 1; font-size: 11.5px; justify-content: center;" onclick="testSyncProvider('safehost')">Test Endpoint</button>
-          <button class="btn-secondary" style="flex: 1; font-size: 11.5px; justify-content: center;" onclick="saveSyncProviderConfig('safehost')">Save SafeHost Config</button>
-          <button class="btn-primary" style="flex: 1.2; font-size: 11.5px; justify-content: center;" onclick="setActiveSyncProvider('safehost')">★ Set Active</button>
+          <button class="btn-secondary" style="flex: 1; font-size: 11.5px; justify-content: center;" onclick="testSyncProvider('safehost')" data-i18n="sync_sh_test_btn">Test Endpoint</button>
+          <button class="btn-secondary" style="flex: 1; font-size: 11.5px; justify-content: center;" onclick="saveSyncProviderConfig('safehost')" data-i18n="sync_save_sh">Save SafeHost Config</button>
+          <button class="btn-primary" style="flex: 1.2; font-size: 11.5px; justify-content: center;" onclick="setActiveSyncProvider('safehost')" data-i18n="set_active">★ Set Active</button>
         </div>
       </div>
 
       <!-- Sync Automation Settings -->
       <div style="background: var(--bg-elevated); border: 1px solid var(--surface-border); border-radius: var(--radius-sm); padding: 14px; display: flex; flex-direction: column; gap: 10px;">
-        <div style="font-size: 12px; font-weight: 700; color: var(--text-main);">Automation & Conflict Resolution</div>
+        <div style="font-size: 12px; font-weight: 700; color: var(--text-main);" data-i18n="sync_auto_title">Automation & Conflict Resolution</div>
         <div style="display: flex; gap: 10px;">
           <div class="form-group" style="flex: 1;">
-            <label class="form-label">Sync Trigger Mode</label>
+            <label class="form-label" data-i18n="sync_trigger_mode">Sync Trigger Mode</label>
             <select class="form-select" id="syncModeSelect" onchange="saveSyncOptions()">
-              <option value="auto">Auto-Push on Every Save &amp; Edit</option>
-              <option value="periodic">Periodic Sync (Every 15 mins)</option>
-              <option value="manual">Manual Push / Pull Only</option>
+              <option value="auto" data-i18n="sync_mode_auto">Auto-Push on Every Save &amp; Edit</option>
+              <option value="periodic" data-i18n="sync_mode_periodic">Periodic Sync (Every 15 mins)</option>
+              <option value="manual" data-i18n="sync_mode_manual">Manual Push / Pull Only</option>
             </select>
           </div>
 
           <div class="form-group" style="flex: 1;">
-            <label class="form-label">Conflict Resolution</label>
+            <label class="form-label" data-i18n="sync_conflict_label">Conflict Resolution</label>
             <select class="form-select" id="syncConflictSelect" onchange="saveSyncOptions()">
-              <option value="prompt">Prompt if Cloud is Newer</option>
-              <option value="cloud">Cloud Wins (Always Pull)</option>
-              <option value="local">Local Wins (Always Overwrite)</option>
+              <option value="prompt" data-i18n="sync_conflict_prompt">Prompt if Cloud is Newer</option>
+              <option value="cloud" data-i18n="sync_conflict_cloud">Cloud Wins (Always Pull)</option>
+              <option value="local" data-i18n="sync_conflict_local">Local Wins (Always Overwrite)</option>
             </select>
           </div>
         </div>
@@ -2489,12 +2489,12 @@
 
       <!-- Zero Knowledge Notice -->
       <div style="background: var(--bg-base); border: 1px solid var(--surface-border); border-radius: var(--radius-sm); padding: 12px; font-size: 11px; line-height: 1.5; color: var(--text-muted);">
-        <strong style="color: var(--text-main);">Multi-Cloud & Zero-Knowledge:</strong>
-        All data is encrypted locally using <strong>AES-256-GCM + PBKDF2 (600,000+ iterations - OWASP Recommended High-Security Standard)</strong> before uploading. Neither Google, GitHub, GitLab, nor SafeHost ever see your master password or plaintext data.
+        <strong style="color: var(--text-main);" data-i18n="sync_zk_notice_title">Multi-Cloud & Zero-Knowledge:</strong>
+        <span data-i18n="sync_zk_notice_body">All data is encrypted locally using AES-256-GCM + PBKDF2 (600,000+ iterations - OWASP Recommended High-Security Standard) before uploading. Neither Google, GitHub, GitLab, nor SafeHost ever see your master password or plaintext data.</span>
       </div>
     </div>
     <div class="modal-footer">
-      <button class="btn-secondary" onclick="closeModal('syncHubModal')">Close</button>
+      <button class="btn-secondary" onclick="closeModal('syncHubModal')" data-i18n="close">Close</button>
     </div>
   </div>
 </div>
@@ -4800,7 +4800,103 @@
       username_ph: "Username",
       master_pw_ph: "Master Password",
       confirm_pw_ph: "Confirm Master Password",
-      new_pw_ph: "New Master Password"
+      new_pw_ph: "New Master Password",
+      open: "Open",
+      rp_id: "RP ID",
+      user_handle: "User Handle",
+      folder: "Folder",
+      category: "Category",
+      host_prefix: "Host #",
+      custom_fields_count: "Custom Fields ({count})",
+      secure_note_body: "Secure Note Body",
+      no_content: "No content",
+      exported_encrypted_vault: "Exported encrypted vault file",
+      exported_vault: "Exported vault file",
+      export_failed_prefix: "Export failed: {err}",
+      export_error_prefix: "Export error: {err}",
+      sync_pushed_cloud: "Vault Pushed to Cloud ({provider})",
+      sync_pulled_cloud: "Vault Pulled from Cloud ({provider})",
+      sync_push_failed_prefix: "Push failed: {err}",
+      sync_pull_failed_prefix: "Pull failed: {err}",
+      sync_active_provider_toast: "Active cloud sync set to: {provider}",
+      sync_active_provider_err: "Error setting active provider: {err}",
+      sync_config_saved: "Configuration for {provider} saved",
+      sync_config_err: "Error saving config: {err}",
+      sync_testing_conn: "Testing {provider} connection...",
+      sync_conn_ok: "✓ {provider} connected successfully! ({msg})",
+      sync_conn_fail: "✕ {provider} connection failed:\n{err}",
+      sync_conn_err: "Test Connection error: {err}",
+      sync_items_count: "{count} Items",
+      item_type_label: "Item Type",
+      item_type_login: "Login Credentials (Username & Password)",
+      item_type_passkey: "FIDO2 Passkey",
+      item_type_authenticator: "Standalone Authenticator (TOTP)",
+      item_type_note: "Secure Note",
+      item_type_card: "Payment Card",
+      title_service_label: "Title / Service Name",
+      no_folder_option: "(No Folder)",
+      auto_suggested: "Auto-Suggested",
+      cat_general: "General",
+      cat_banking: "Banking & Finance",
+      cat_work: "Work & Dev",
+      cat_social: "Social Media",
+      cat_shopping: "Shopping",
+      cat_entertainment: "Entertainment",
+      username_email_label: "Username / Email",
+      rp_id_full_label: "Relying Party ID (RP ID / Domain)",
+      user_handle_full_label: "User Handle / Account ID",
+      notes_recovery_label: "Secure Notes / Recovery Codes",
+      custom_fields_subtitle: "Label & Value pairs (PIN, Security Questions, API Keys)",
+      add_field_btn: "+ Add Field",
+      attachments_subtitle: "Attach keyfiles, certificates, backup codes (AES-256-GCM)",
+      attach_file_btn: "Attach File",
+      sync_hub_title: "Cloud Sync Center",
+      local_vault_lbl: "Local Vault",
+      sync_push_cloud_btn: "Push to Cloud",
+      sync_pull_cloud_btn: "Pull from Cloud",
+      sync_active_pill: "Active",
+      sync_connected_lbl: "Connected",
+      sync_cloud_synced_lbl: "Cloud: Synced",
+      sync_google_acct: "Google Account",
+      sync_reconnect_btn: "Re-Connect / Switch",
+      sync_disconnect_btn: "Disconnect",
+      sync_gdrive_space: "Google Drive Storage Space",
+      sync_gdrive_appdata: "Hidden AppData (Private, No Drive clutter, Recommended)",
+      sync_gdrive_mydrive: "Root Google Drive (Visible file 'au1password-vault.enc' in MyDrive)",
+      sync_gdrive_set_active: "★ Set Google Drive as Active Provider",
+      sync_dest_type: "Destination Type",
+      sync_gh_repo_opt: "Private Repository",
+      sync_gh_gist_opt: "Private Secret Gist",
+      sync_branch_name: "Branch Name",
+      sync_repo_label: "Repository (owner/repo)",
+      sync_gist_label: "Gist ID (leave empty to auto-create)",
+      sync_gh_pat_label: "Personal Access Token (PAT with repo or gist scope)",
+      sync_save_gh: "Save GitHub Config",
+      sync_gl_url_label: "GitLab Server URL",
+      sync_gl_branch_label: "Branch",
+      sync_gl_proj_label: "Project ID or URL-encoded Path",
+      sync_gl_pat_label: "Personal / Project Access Token (api / write_repository)",
+      sync_save_gl: "Save GitLab Config",
+      sync_sh_url_label: "SafeHost Endpoint / WebDAV URL",
+      sync_sh_auth_label: "Auth Header Type",
+      sync_sh_bearer: "Bearer Token (Authorization: Bearer ...)",
+      sync_sh_basic: "Basic Auth (Base64 user:pass)",
+      sync_sh_header: "Custom Header (X-SafeHost-Key)",
+      sync_sh_token_label: "API Key / Secret Token",
+      sync_sh_test_btn: "Test Endpoint",
+      sync_save_sh: "Save SafeHost Config",
+      sync_auto_title: "Automation & Conflict Resolution",
+      sync_trigger_mode: "Sync Trigger Mode",
+      sync_mode_auto: "Auto-Push on Every Save & Edit",
+      sync_mode_periodic: "Periodic Sync (Every 15 mins)",
+      sync_mode_manual: "Manual Push / Pull Only",
+      sync_conflict_label: "Conflict Resolution",
+      sync_conflict_prompt: "Prompt if Cloud is Newer",
+      sync_conflict_cloud: "Cloud Wins (Always Pull)",
+      sync_conflict_local: "Local Wins (Always Overwrite)",
+      sync_zk_notice_title: "Multi-Cloud & Zero-Knowledge:",
+      sync_zk_notice_body: "All data is encrypted locally using AES-256-GCM + PBKDF2 (600,000+ iterations - OWASP Recommended High-Security Standard) before uploading. Neither Google, GitHub, GitLab, nor SafeHost ever see your master password or plaintext data.",
+      done_btn: "Done"
     },
     th: {
       app_title: "Au1Password",
@@ -4992,7 +5088,103 @@
       username_ph: "ชื่อผู้ใช้",
       master_pw_ph: "รหัสผ่านหลัก",
       confirm_pw_ph: "ยืนยันรหัสผ่านหลัก",
-      new_pw_ph: "รหัสผ่านหลักใหม่"
+      new_pw_ph: "รหัสผ่านหลักใหม่",
+      open: "เปิดลิงก์",
+      rp_id: "RP ID",
+      user_handle: "User Handle",
+      folder: "โฟลเดอร์",
+      category: "หมวดหมู่",
+      host_prefix: "โดเมนที่ #",
+      custom_fields_count: "ข้อมูลเพิ่มเติม ({count})",
+      secure_note_body: "ข้อความบันทึกความปลอดภัย",
+      no_content: "ไม่มีเนื้อหา",
+      exported_encrypted_vault: "ส่งออกไฟล์คลังที่เข้ารหัสเรียบร้อยแล้ว",
+      exported_vault: "ส่งออกไฟล์คลังข้อมูลแล้ว",
+      export_failed_prefix: "ส่งออกไม่สำเร็จ: {err}",
+      export_error_prefix: "ข้อผิดพลาดการส่งออก: {err}",
+      sync_pushed_cloud: "ส่งข้อมูลคลังขึ้นคลาวด์แล้ว ({provider})",
+      sync_pulled_cloud: "ดึงข้อมูลคลังจากคลาวด์แล้ว ({provider})",
+      sync_push_failed_prefix: "ส่งข้อมูลขึ้นคลาวด์ไม่สำเร็จ: {err}",
+      sync_pull_failed_prefix: "ดึงข้อมูลไม่สำเร็จ: {err}",
+      sync_active_provider_toast: "ตั้งค่าผู้ให้บริการซิงค์หลักเป็น: {provider}",
+      sync_active_provider_err: "ไม่สามารถตั้งค่าผู้ให้บริการหลัก: {err}",
+      sync_config_saved: "บันทึกการตั้งค่า {provider} แล้ว",
+      sync_config_err: "บันทึกการตั้งค่าไม่สำเร็จ: {err}",
+      sync_testing_conn: "กำลังทดสอบการเชื่อมต่อ {provider}...",
+      sync_conn_ok: "✓ เชื่อมต่อ {provider} สำเร็จแล้ว! ({msg})",
+      sync_conn_fail: "✕ เชื่อมต่อ {provider} ไม่สำเร็จ:\n{err}",
+      sync_conn_err: "ข้อผิดพลาดในการทดสอบเชื่อมต่อ: {err}",
+      sync_items_count: "{count} รายการ",
+      item_type_label: "ประเภทรายการ",
+      item_type_login: "บัญชีเข้าสู่ระบบ (ชื่อผู้ใช้และรหัสผ่าน)",
+      item_type_passkey: "พาสคีย์ (FIDO2 Passkey)",
+      item_type_authenticator: "ตัวสร้างรหัส 2FA แยก (TOTP)",
+      item_type_note: "บันทึกข้อความปลอดภัย",
+      item_type_card: "บัตรชำระเงิน",
+      title_service_label: "ชื่อรายการ / ชื่อบริการ",
+      no_folder_option: "(ไม่มีโฟลเดอร์)",
+      auto_suggested: "แนะนำอัตโนมัติ",
+      cat_general: "ทั่วไป",
+      cat_banking: "ธนาคารและการเงิน",
+      cat_work: "งานและนักพัฒนา",
+      cat_social: "โซเชียลมีเดีย",
+      cat_shopping: "ช้อปปิ้ง",
+      cat_entertainment: "ความบันเทิง",
+      username_email_label: "ชื่อผู้ใช้ / อีเมล",
+      rp_id_full_label: "รหัสบริการ (Relying Party ID / โดเมน)",
+      user_handle_full_label: "User Handle / รหัสบัญชี",
+      notes_recovery_label: "บันทึกข้อความ / รหัสกู้คืน",
+      custom_fields_subtitle: "คู่ชื่อฟิลด์และค่า (PIN, คำถามกันลืม, API Keys)",
+      add_field_btn: "+ เพิ่มฟิลด์",
+      attachments_subtitle: "แนบไฟล์คีย์, ใบรับรอง หรือรหัสสำรอง (เข้ารหัส AES-256-GCM)",
+      attach_file_btn: "แนบไฟล์",
+      sync_hub_title: "ศูนย์จัดการซิงค์คลาวด์",
+      local_vault_lbl: "คลังในเครื่อง",
+      sync_push_cloud_btn: "ส่งขึ้นคลาวด์",
+      sync_pull_cloud_btn: "ดึงจากคลาวด์",
+      sync_active_pill: "ใช้งานอยู่",
+      sync_connected_lbl: "เชื่อมต่อแล้ว",
+      sync_cloud_synced_lbl: "คลาวด์: ซิงค์แล้ว",
+      sync_google_acct: "บัญชี Google",
+      sync_reconnect_btn: "เชื่อมต่อใหม่ / สลับบัญชี",
+      sync_disconnect_btn: "ยกเลิกการเชื่อมต่อ",
+      sync_gdrive_space: "พื้นที่เก็บข้อมูลบน Google Drive",
+      sync_gdrive_appdata: "AppData ซ่อนส่วนตัว (ปลอดภัย ไม่รก Google Drive - แนะนำ)",
+      sync_gdrive_mydrive: "โฟลเดอร์หลัก Google Drive (แสดงไฟล์ 'au1password-vault.enc' ใน MyDrive)",
+      sync_gdrive_set_active: "★ ตั้งค่า Google Drive เป็นตัวหลัก",
+      sync_dest_type: "ประเภทปลายทาง",
+      sync_gh_repo_opt: "Private Repository",
+      sync_gh_gist_opt: "Private Secret Gist",
+      sync_branch_name: "ชื่อ Branch",
+      sync_repo_label: "Repository (owner/repo)",
+      sync_gist_label: "Gist ID (เว้นว่างเพื่อสร้างใหม่อัตโนมัติ)",
+      sync_gh_pat_label: "Personal Access Token (PAT สิทธิ์ repo หรือ gist)",
+      sync_save_gh: "บันทึกค่า GitHub",
+      sync_gl_url_label: "URL เซิร์ฟเวอร์ GitLab",
+      sync_gl_branch_label: "Branch",
+      sync_gl_proj_label: "Project ID หรือ Path ของโปรเจกต์",
+      sync_gl_pat_label: "Personal / Project Access Token (api / write_repository)",
+      sync_save_gl: "บันทึกค่า GitLab",
+      sync_sh_url_label: "SafeHost Endpoint / WebDAV URL",
+      sync_sh_auth_label: "ประเภทการยืนยันตัวตน (Auth Header)",
+      sync_sh_bearer: "Bearer Token (Authorization: Bearer ...)",
+      sync_sh_basic: "Basic Auth (Base64 user:pass)",
+      sync_sh_header: "Header กำหนดเอง (X-SafeHost-Key)",
+      sync_sh_token_label: "API Key / โทเค็นลับ",
+      sync_sh_test_btn: "ทดสอบการเชื่อมต่อ",
+      sync_save_sh: "บันทึกค่า SafeHost",
+      sync_auto_title: "การซิงค์อัตโนมัติและการจัดการข้อมูลขัดแย้ง",
+      sync_trigger_mode: "โหมดการทำงานซิงค์",
+      sync_mode_auto: "ซิงค์ขึ้นอัตโนมัติทุกครั้งที่บันทึกหรือแก้ไข",
+      sync_mode_periodic: "ซิงค์ตามรอบเวลา (ทุก 15 นาที)",
+      sync_mode_manual: "กดส่ง / ดึงข้อมูลด้วยตนเองเท่านั้น",
+      sync_conflict_label: "เมื่อข้อมูลไม่ตรงกัน (Conflict)",
+      sync_conflict_prompt: "แจ้งเตือนหากข้อมูลบนคลาวด์ใหม่กว่า",
+      sync_conflict_cloud: "ยึดคลาวด์เป็นหลัก (ดึงมาทับเสมอ)",
+      sync_conflict_local: "ยึดเครื่องเป็นหลัก (อัปโหลดทับเสมอ)",
+      sync_zk_notice_title: "Multi-Cloud & Zero-Knowledge:",
+      sync_zk_notice_body: "ข้อมูลทั้งหมดถูกเข้ารหัสบนอุปกรณ์ของคุณด้วย AES-256-GCM + PBKDF2 (600,000+ รอบตามมาตรฐาน OWASP) ก่อนอัปโหลด ทั้ง Google, GitHub, GitLab และ SafeHost จะไม่มีวันเห็นรหัสผ่านหลักหรือข้อมูลดิบของคุณ",
+      done_btn: "เสร็จสิ้น"
     }
   };
 
@@ -5088,6 +5280,9 @@
     }
     if (activeItemId && typeof renderItemDetail === "function") {
       renderItemDetail(activeItemId);
+    }
+    if (document.getElementById("syncHubModal")?.classList.contains("active") && document.getElementById("syncHubLocalCount")) {
+      document.getElementById("syncHubLocalCount").textContent = t("sync_items_count", { count: vaultItems.length });
     }
     updateThemeToggleUI(localStorage.getItem("au1_theme") || "slate");
     showToast(lang === "th" ? "เปลี่ยนภาษาเป็น: ภาษาไทย" : "Language set to: English");
@@ -6136,9 +6331,9 @@
       : `<span class="field-text" data-unsafe-url="true" style="color:var(--text-muted);">${escapeHtml(rawUrl)}</span>`;
     const openBtnHtml = safeUrl
       ? `
-                <a class="btn-action-sm" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" title="Open Link in New Tab" aria-label="Open Link">
+                <a class="btn-action-sm" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(t("open"))}" aria-label="${escapeHtml(t("open"))}">
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
-                  <span class="action-text">Open</span>
+                  <span class="action-text">${escapeHtml(t("open"))}</span>
                 </a>`
       : "";
     return `
@@ -6147,9 +6342,9 @@
             <div class="field-value">
               ${displayHtml}
               <div class="field-actions">${openBtnHtml}
-                <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${copyIdx}" title="Copy ${escapeHtml(copyLabel)}" aria-label="Copy ${escapeHtml(copyLabel)}">
+                <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${copyIdx}" title="${escapeHtml(t("copy"))} ${escapeHtml(copyLabel)}" aria-label="${escapeHtml(t("copy"))} ${escapeHtml(copyLabel)}">
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                  <span class="action-text">Copy</span>
+                  <span class="action-text">${escapeHtml(t("copy"))}</span>
                 </button>
               </div>
             </div>
@@ -6224,27 +6419,27 @@
 
     let contentHtml = "";
     if (item.type === "passkey") {
-      const rpCopyIdx = registerDetailCopy(item.rpId || "", "RP ID");
-      const uhCopyIdx = registerDetailCopy(item.userHandle || "", "User Handle");
+      const rpCopyIdx = registerDetailCopy(item.rpId || "", t("rp_id"));
+      const uhCopyIdx = registerDetailCopy(item.userHandle || "", t("user_handle"));
       contentHtml = `
         <div class="fields-section">
           <div class="field-row">
-            <span class="field-label">RP ID</span>
+            <span class="field-label">${escapeHtml(t("rp_id"))}</span>
             <div class="field-value">
               <span class="field-text">${escapeHtml(item.rpId || "")}</span>
-              <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${rpCopyIdx}" title="Copy RP ID" aria-label="Copy RP ID">
+              <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${rpCopyIdx}" title="${escapeHtml(t("copy"))} ${escapeHtml(t("rp_id"))}" aria-label="${escapeHtml(t("copy"))} ${escapeHtml(t("rp_id"))}">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                <span class="action-text">Copy</span>
+                <span class="action-text">${escapeHtml(t("copy"))}</span>
               </button>
             </div>
           </div>
           <div class="field-row">
-            <span class="field-label">User Handle</span>
+            <span class="field-label">${escapeHtml(t("user_handle"))}</span>
             <div class="field-value">
               <span class="field-text">${escapeHtml(item.userHandle || "")}</span>
-              <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${uhCopyIdx}" title="Copy User Handle" aria-label="Copy User Handle">
+              <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${uhCopyIdx}" title="${escapeHtml(t("copy"))} ${escapeHtml(t("user_handle"))}" aria-label="${escapeHtml(t("copy"))} ${escapeHtml(t("user_handle"))}">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                <span class="action-text">Copy</span>
+                <span class="action-text">${escapeHtml(t("copy"))}</span>
               </button>
             </div>
           </div>
@@ -6306,8 +6501,8 @@
     } else if (item.type === "note") {
       contentHtml = `
         <div class="fields-section" style="padding: 16px;">
-          <div style="font-size:11px;font-weight:700;color:var(--text-dim);text-transform:uppercase;margin-bottom:8px;">Secure Note Body</div>
-          <div style="font-size:13px;line-height:1.6;white-space:pre-wrap;word-break:break-word;">${escapeHtml(item.notes || "No content")}</div>
+          <div style="font-size:11px;font-weight:700;color:var(--text-dim);text-transform:uppercase;margin-bottom:8px;">${escapeHtml(t("secure_note_body"))}</div>
+          <div style="font-size:13px;line-height:1.6;white-space:pre-wrap;word-break:break-word;">${escapeHtml(item.notes || t("no_content"))}</div>
         </div>
       `;
     } else {
@@ -6369,48 +6564,48 @@
         `;
       }
 
-      const usernameCopyIdx = registerDetailCopy(item.username || item.user || "", "Username");
-      const passwordCopyIdx = registerDetailCopy(item.password || "", "Password");
+      const usernameCopyIdx = registerDetailCopy(item.username || item.user || "", t("username"));
+      const passwordCopyIdx = registerDetailCopy(item.password || "", t("password"));
       contentHtml = `
         <div class="fields-section">
           <div class="field-row">
-            <span class="field-label">Username</span>
+            <span class="field-label">${escapeHtml(t("username"))}</span>
             <div class="field-value">
               <span class="field-text">${escapeHtml(item.username || item.user || "")}</span>
-              <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${usernameCopyIdx}" title="Copy Username" aria-label="Copy Username">
+              <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${usernameCopyIdx}" title="${escapeHtml(t("copy"))} ${escapeHtml(t("username"))}" aria-label="${escapeHtml(t("copy"))} ${escapeHtml(t("username"))}">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                <span class="action-text">Copy</span>
+                <span class="action-text">${escapeHtml(t("copy"))}</span>
               </button>
             </div>
           </div>
           ${dupUserAlertHtml}
           <div class="field-row">
-            <span class="field-label">Password</span>
+            <span class="field-label">${escapeHtml(t("password"))}</span>
             <div class="field-value">
               <span class="field-text" id="passMaskedVal" style="font-family:monospace;">••••••••••••</span>
               <div class="field-actions">
-                <button class="btn-action-sm" data-detail-action="toggle-pass" data-item-id="${safeItemId}" title="Reveal / Hide Password" aria-label="Reveal Password">
+                <button class="btn-action-sm" data-detail-action="toggle-pass" data-item-id="${safeItemId}" title="${escapeHtml(t("reveal"))}" aria-label="${escapeHtml(t("reveal"))} ${escapeHtml(t("password"))}">
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-                  <span class="action-text">Reveal</span>
+                  <span class="action-text">${escapeHtml(t("reveal"))}</span>
                 </button>
-                <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${passwordCopyIdx}" title="Copy Password" aria-label="Copy Password">
+                <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${passwordCopyIdx}" title="${escapeHtml(t("copy"))} ${escapeHtml(t("password"))}" aria-label="${escapeHtml(t("copy"))} ${escapeHtml(t("password"))}">
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                  <span class="action-text">Copy</span>
+                  <span class="action-text">${escapeHtml(t("copy"))}</span>
                 </button>
               </div>
             </div>
           </div>
           ${reusedPassAlertHtml}
-          ${item.url ? renderDetailUrlRow("Website URL", item.url, "URL") : ""}
-          ${Array.isArray(item.urls) && item.urls.length > 0 ? item.urls.map((u, uidx) => renderDetailUrlRow(`Host #${uidx + 1}`, u, "Host URL")).join("") : ""}
+          ${item.url ? renderDetailUrlRow(t("website_url"), item.url, "URL") : ""}
+          ${Array.isArray(item.urls) && item.urls.length > 0 ? item.urls.map((u, uidx) => renderDetailUrlRow(`${t("host_prefix")}${uidx + 1}`, u, t("website_url"))).join("") : ""}
           ${item.folder ? `
           <div class="field-row">
-            <span class="field-label">Folder</span>
+            <span class="field-label">${escapeHtml(t("folder"))}</span>
             <div class="field-value"><span class="field-text">${escapeHtml(item.folder)}</span></div>
           </div>` : ""}
           ${item.category ? `
           <div class="field-row">
-            <span class="field-label">Category</span>
+            <span class="field-label">${escapeHtml(t("category"))}</span>
             <div class="field-value"><span class="field-text">${escapeHtml(item.category)}</span></div>
           </div>` : ""}
         </div>
@@ -6423,7 +6618,7 @@
         <div class="fields-section" style="margin-top: 14px;">
           <div style="padding: 10px 18px 4px 18px; font-size:11px; font-weight:700; color:var(--text-dim); text-transform:uppercase; display:flex; align-items:center; gap:6px;">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="9" x2="20" y2="9"/><line x1="4" y1="15" x2="20" y2="15"/><line x1="10" y1="3" x2="8" y2="21"/><line x1="16" y1="3" x2="14" y2="21"/></svg>
-            <span>Custom Fields (${item.customFields.length})</span>
+            <span>${escapeHtml(t("custom_fields_count", { count: item.customFields.length }))}</span>
           </div>
           ${item.customFields.map((cf, idx) => {
             const isHidden = cf.type === "hidden";
@@ -6437,10 +6632,10 @@
                 <div class="field-value">
                   <span class="field-text" id="${fieldId}" style="${isHidden ? "font-family:monospace;" : ""}">${isHidden ? "••••••••••••" : rawVal}</span>
                   <div class="field-actions">
-                    ${isHidden ? `<button class="btn-action-sm" data-detail-action="toggle-cf" data-item-id="${safeItemId}" data-cf-target="${fieldId}" data-cf-idx="${idx}" title="Reveal / Hide Field" aria-label="Reveal Field"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg><span class="action-text">Reveal</span></button>` : ""}
-                    <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${cfCopyIdx}" title="Copy ${escapeHtml(cfLabel)}" aria-label="Copy">
+                    ${isHidden ? `<button class="btn-action-sm" data-detail-action="toggle-cf" data-item-id="${safeItemId}" data-cf-target="${fieldId}" data-cf-idx="${idx}" title="${escapeHtml(t("reveal"))}" aria-label="${escapeHtml(t("reveal"))}"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg><span class="action-text">${escapeHtml(t("reveal"))}</span></button>` : ""}
+                    <button class="btn-action-sm" data-detail-action="copy" data-copy-idx="${cfCopyIdx}" title="${escapeHtml(t("copy"))} ${escapeHtml(cfLabel)}" aria-label="${escapeHtml(t("copy"))}">
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                      <span class="action-text">Copy</span>
+                      <span class="action-text">${escapeHtml(t("copy"))}</span>
                     </button>
                   </div>
                 </div>
@@ -7959,7 +8154,7 @@
 
   async function triggerPushSync() {
     if (!activeSessionToken) {
-      showToast("Please unlock your vault first.");
+      showToast(t("need_unlock_first"));
       return;
     }
     const btn = document.getElementById("btnSyncPush");
@@ -7977,11 +8172,11 @@
       }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Push failed");
-      showToast(`Vault Pushed to Cloud (${data.provider ? data.provider.toUpperCase() : 'Active Provider'})`);
+      showToast(t("sync_pushed_cloud", { provider: data.provider ? data.provider.toUpperCase() : "Cloud" }));
       setSyncDot("connected");
-      document.getElementById("syncStatusText").textContent = "Synced";
+      document.getElementById("syncStatusText").textContent = t("synced");
     } catch (e) {
-      showToast(`Push failed: ${e.message}`);
+      showToast(t("sync_push_failed_prefix", { err: e.message }));
       setSyncDot("offline");
     } finally {
       btn.classList.remove("pushing");
@@ -7990,7 +8185,7 @@
 
   async function triggerPullSync() {
     if (!activeSessionToken) {
-      showToast("Please unlock your vault first.");
+      showToast(t("need_unlock_first"));
       return;
     }
     const btn = document.getElementById("btnSyncPull");
@@ -8008,12 +8203,12 @@
       }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Pull failed");
-      showToast(`Vault Pulled from Cloud (${data.provider ? data.provider.toUpperCase() : 'Active Provider'})`);
+      showToast(t("sync_pulled_cloud", { provider: data.provider ? data.provider.toUpperCase() : "Cloud" }));
       setSyncDot("connected");
-      document.getElementById("syncStatusText").textContent = "Synced";
+      document.getElementById("syncStatusText").textContent = t("synced");
       await loadVaultItems();
     } catch (e) {
-      showToast(`Pull failed: ${e.message}`);
+      showToast(t("sync_pull_failed_prefix", { err: e.message }));
       setSyncDot("offline");
     } finally {
       btn.classList.remove("pulling");
@@ -8126,10 +8321,10 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to set active provider");
       activeSyncProvider = provider;
-      showToast(`Active cloud sync set to: ${provider.toUpperCase()}`);
+      showToast(t("sync_active_provider_toast", { provider: provider.toUpperCase() }));
       await loadSyncProvidersStatus();
     } catch (e) {
-      alert("Error setting active provider: " + e.message);
+      alert(t("sync_active_provider_err", { err: e.message }));
     }
   }
 
@@ -8170,10 +8365,10 @@
       }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to save provider config");
-      showToast(`Configuration for ${provider.toUpperCase()} saved`);
+      showToast(t("sync_config_saved", { provider: provider.toUpperCase() }));
       return true;
     } catch (e) {
-      alert("Error saving config: " + e.message);
+      alert(t("sync_config_err", { err: e.message }));
       return false;
     }
   }
@@ -8183,7 +8378,7 @@
     try {
       const saved = await saveSyncProviderConfig(provider);
       if (!saved) return;
-      showToast(`Testing ${provider.toUpperCase()} connection...`);
+      showToast(t("sync_testing_conn", { provider: provider.toUpperCase() }));
       const res = await fetch("/api/sync/test", {
         method: "POST",
         headers: getAuthHeaders(),
@@ -8195,18 +8390,18 @@
       }
       const data = await res.json();
       if (res.ok && (data.success || data.ok)) {
-        showToast(`✓ ${provider.toUpperCase()} connected successfully! (${data.message || 'Ready'})`);
+        showToast(t("sync_conn_ok", { provider: provider.toUpperCase(), msg: data.message || "Ready" }));
       } else {
-        alert(`✕ ${provider.toUpperCase()} connection failed:\n${data.error || 'Unknown error'}`);
+        alert(t("sync_conn_fail", { provider: provider.toUpperCase(), err: data.error || "Unknown error" }));
       }
     } catch (e) {
-      alert(`Test Connection error: ${e.message}`);
+      alert(t("sync_conn_err", { err: e.message }));
     }
   }
 
   async function openSyncHub() {
     openModal("syncHubModal");
-    document.getElementById("syncHubLocalCount").textContent = `${vaultItems.length} Items`;
+    document.getElementById("syncHubLocalCount").textContent = t("sync_items_count", { count: vaultItems.length });
     if (!activeSessionToken) return;
     loadSyncProvidersStatus();
     try {
@@ -9611,7 +9806,7 @@
     updateBadges();
     renderFoldersList();
     renderVaultItems();
-    showToast("Vault Locked");
+    showToast(t("vault_locked_toast"));
   }
 
   // Strict Event Interception & Focus Trap while vault is locked (Prevents click/tap bleed-through on sticky/fixed elements)
@@ -9979,13 +10174,13 @@
           a.download = "au1password-vault.enc";
           a.click();
           URL.revokeObjectURL(url);
-          showToast("Exported encrypted vault file");
+          showToast(t("exported_encrypted_vault"));
         } else {
           const errData = await res.json().catch(() => ({}));
-          showToast("Export failed: " + (errData.error || `HTTP ${res.status}`));
+          showToast(t("export_failed_prefix", { err: errData.error || `HTTP ${res.status}` }));
         }
       } catch (e) {
-        showToast("Export error: " + e.message);
+        showToast(t("export_error_prefix", { err: e.message }));
       }
       return;
     }
@@ -9996,7 +10191,7 @@
     a.download = filename;
     a.click();
     URL.revokeObjectURL(url);
-    showToast("Exported vault file");
+    showToast(t("exported_vault"));
   }
 
   async function openMobileModal() {

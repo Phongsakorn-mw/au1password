@@ -110,11 +110,20 @@ def challenge_message(purpose, account_id, generation, challenge_id, nonce, cont
     account_id = validate_account_id(account_id)
     challenge_id = validate_uuid(challenge_id)
     nonce_bytes = decode_base64url(nonce, "nonce", expected_length=32)
+    if purpose == "recovery-proof":
+        if generation is not None and (isinstance(generation, bool) or not isinstance(generation, int) or generation < 0):
+            raise RecoveryProtocolError("invalid request")
+        domain = b"au1password/recovery-proof/v1"
+        fields = [
+            domain,
+            account_id.encode("ascii"),
+            challenge_id.encode("ascii"),
+            nonce_bytes,
+        ]
+        return b"\x00".join(fields)
     if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
         raise RecoveryProtocolError("invalid request")
-    if purpose == "recovery-proof":
-        domain = b"au1password/recovery-proof/v1"
-    elif purpose == "recovery-rotation":
+    if purpose == "recovery-rotation":
         domain = b"au1password/recovery-rotation/v1"
     elif purpose == "backup-activate":
         domain = b"au1password/backup-activate/v1"

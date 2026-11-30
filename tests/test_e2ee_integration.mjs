@@ -1318,6 +1318,53 @@ with sqlite3.connect(${JSON.stringify(dbPath)}) as conn:
       body: JSON.stringify({ username: "zk_rec_user1", auth_proof_base64: oldProof })
     });
     assert.equal(oldLoginRes.status, 401, "Old password must be rejected after recovery complete");
+
+    // 6. Verify Thai / English Web UI localization across Sync Hub, Item CRUD modal, Detail Pane, and Lock
+    await freshCdp.eval(`
+      setLanguage("th");
+      openSyncHub();
+    `);
+    const thUi = await freshCdp.eval(`
+      (async () => {
+        const syncTitle = document.querySelector('#syncHubModal [data-i18n="sync_hub_title"]')?.textContent;
+        const syncPush = document.querySelector('#syncHubModal [data-i18n="sync_push_cloud_btn"]')?.textContent;
+        const localCount = document.getElementById("syncHubLocalCount")?.textContent;
+        closeModal("syncHubModal");
+        openNewItemModal();
+        const modalTypeLbl = document.querySelector('#itemModal [data-i18n="item_type_label"]')?.textContent;
+        const modalSaveBtn = document.getElementById("btnSaveItemModal")?.textContent;
+        closeModal("itemModal");
+        if (vaultItems[0]) await renderItemDetail(vaultItems[0].id);
+        const detailHtml = document.getElementById("itemDetailPane")?.innerHTML || "";
+        return { syncTitle, syncPush, localCount, modalTypeLbl, modalSaveBtn, detailHtml };
+      })()
+    `);
+    assert.equal(thUi.syncTitle, "ศูนย์จัดการซิงค์คลาวด์");
+    assert.equal(thUi.syncPush, "ส่งขึ้นคลาวด์");
+    assert.ok(thUi.localCount.includes("รายการ"), `Expected Thai local item count, got: ${thUi.localCount}`);
+    assert.equal(thUi.modalTypeLbl, "ประเภทรายการ");
+    assert.ok(thUi.detailHtml.includes("คัดลอก"), "Expected Thai Copy button in detail pane");
+
+    await freshCdp.eval(`
+      setLanguage("en");
+      openSyncHub();
+    `);
+    const enUi = await freshCdp.eval(`
+      (async () => {
+        const syncTitle = document.querySelector('#syncHubModal [data-i18n="sync_hub_title"]')?.textContent;
+        const localCount = document.getElementById("syncHubLocalCount")?.textContent;
+        closeModal("syncHubModal");
+        if (vaultItems[0]) await renderItemDetail(vaultItems[0].id);
+        const detailHtml = document.getElementById("itemDetailPane")?.innerHTML || "";
+        await lockVault();
+        const toastText = document.getElementById("toastMsg")?.textContent || "";
+        return { syncTitle, localCount, detailHtml, toastText };
+      })()
+    `);
+    assert.equal(enUi.syncTitle, "Cloud Sync Center");
+    assert.ok(enUi.localCount.includes("Items"), `Expected English item count, got: ${enUi.localCount}`);
+    assert.ok(enUi.detailHtml.includes("Copy"), "Expected English Copy button in detail pane");
+    assert.equal(enUi.toastText, "Vault Locked");
   });
 } finally {
   if (browser) await browser.cleanup();

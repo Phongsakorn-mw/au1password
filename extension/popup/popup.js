@@ -114,7 +114,108 @@ const EXT_I18N = {
     rec_verify_btn: "Verify Key & Decrypt Locally",
     rec_complete_btn: "Re-Encrypt & Restore",
     rec_decrypted_summary: "Vault decrypted locally ({count} item(s)). Set a new master password and save your new Recovery Key.",
-    rec_success: "Account restored & vault unlocked!"
+    rec_success: "Account restored & vault unlocked!",
+    suggested_site: "Suggested for this site",
+    cat_all: "All",
+    cat_login: "Logins",
+    cat_passkey: "Passkeys",
+    cat_totp: "2FA TOTP",
+    cat_card: "Cards",
+    cat_note: "Notes",
+    cat_fav: "Starred",
+    site_not_approved: "This item is not approved for the active website",
+    reused_title: "Reused password across accounts",
+    passkey_title: "Use Passkey",
+    fill_title: "Fill credentials on page",
+    copy_note_title: "Copy Note",
+    copy_pw_title: "Copy Password",
+    edit_item_title: "Edit item",
+    no_value_copy: "No {label} to copy",
+    copied_label: "Copied {label}!",
+    autofill_failed: "Autofill failed",
+    autofilled_creds: "Autofilled login credentials!",
+    autofill_requires_bg: "Autofill requires the extension background service",
+    field_pw_label: "Password",
+    field_note_label: "Note",
+    field_2fa_label: "2FA Code",
+    field_bak_label: "Backup Codes",
+    sync_card_title: "Cloud Auto-Sync",
+    sync_checking_sub: "Checking cloud status…",
+    sync_checking_badge: "Checking",
+    sync_target_label: "Cloud Target:",
+    sync_last_label: "Last Synced:",
+    sync_auto_push_label: "Auto-Push on Save:",
+    sync_auto_pull_label: "Auto-Pull on Open:",
+    sync_enabled_auto: "Enabled (Automatic)",
+    sync_push_btn: "Push Local → Cloud",
+    sync_pull_btn: "Pull Cloud → Local",
+    sync_pushing: "Pushing…",
+    sync_pulling: "Pulling…",
+    sync_pushed_toast: "Vault pushed to cloud!",
+    sync_pushed_detail: "Pushed successfully ({ts}).",
+    sync_push_failed: "Push failed: {err}",
+    sync_pulled_toast: "Vault pulled: {count} items updated!",
+    sync_pulled_detail: "Pulled successfully ({count} items updated). Last sync: {ts}",
+    sync_pull_failed: "Pull failed: {err}",
+    sync_connected_badge: "Connected ({provider})",
+    sync_active_provider: "Active Cloud Provider: {provider}",
+    sync_just_now: "Just now",
+    sync_offline_badge: "Offline / Local",
+    sync_provider_offline: "Provider: {provider} (Configure in App)",
+    sync_local_only: "Local only",
+    sync_local: "Local",
+    sync_ready: "Ready",
+    sync_local_enc: "Local encryption active",
+    sync_multi_cloud_badge: "Connected (Multi-Cloud)",
+    sync_multi_cloud_sub: "Connected: Google Drive / GitHub / GitLab",
+    vault_locked_toast: "Vault locked",
+    err_pw_missing: "Master password missing. Please unlock again.",
+    err_enter_backup: "Please enter an unused 2FA backup code",
+    err_invalid_backup: "Invalid backup code",
+    err_enter_totp: "Please enter the 6-digit 2FA code",
+    err_invalid_totp: "Invalid 2FA code",
+    err_username_invalid: "Username must be 3-32 characters (letters, numbers, _, -, .)",
+    err_enter_pw: "Please enter a master password",
+    err_enter_username: "Please enter your username",
+    err_create_failed: "Account creation failed",
+    prompt_2fa_unlock: "2FA enabled: enter your 6-digit Authenticator code and press Unlock.",
+    err_legacy_upgrade: "This account hasn't enabled Zero-Knowledge extension auth yet. Sign in once on the Web Vault to upgrade your account automatically, then unlock here.",
+    err_bad_creds: "Incorrect username or master password",
+    drawer_type: "Category / Type",
+    type_login: "Login & Password",
+    type_passkey: "Passkey (FIDO2 / WebAuthn)",
+    type_totp: "Authenticator (2FA TOTP)",
+    type_note: "Secure Note",
+    type_card: "Payment Card",
+    drawer_title: "Title *",
+    drawer_user: "Username / Email",
+    drawer_pass: "Password",
+    drawer_generate: "Generate",
+    drawer_url: "Website URL",
+    drawer_open: "Open",
+    drawer_totp: "2FA Authenticator Key (TOTP Secret)",
+    drawer_folder: "Folder",
+    drawer_starred: "Starred",
+    drawer_notes: "Secure Notes",
+    drawer_delete: "Delete",
+    settings_health_title: "Vault Health & Security Audit",
+    metric_total: "Total Items",
+    metric_2fa: "2FA Enabled",
+    metric_passkeys: "Passkeys",
+    metric_weak: "Weak / Reused",
+    settings_server_title: "Server Connection",
+    settings_server_url: "Vault Server URL",
+    settings_save: "Save",
+    preset_cloud: "Cloud (Render)",
+    preset_local: "Local (8765)",
+    settings_autolock_title: "Security & Auto-Lock",
+    settings_autolock_label: "Auto-Lock Timeout",
+    rec_warn_settings: "Save this Recovery Key once; anyone holding it can reset your account.",
+    rec_verify_ph: "Paste key to verify (au1rk1_...)",
+    rec_enrolled_toast: "Recovery Key enrolled",
+    rec_rotated_toast: "Recovery Key rotated",
+    rec_revoked_toast: "Recovery Key revoked",
+    bak_activated_toast: "Backup codes activated"
   },
   th: {
     locked: "ล็อกอยู่",
@@ -206,7 +307,108 @@ const EXT_I18N = {
     rec_verify_btn: "ตรวจสอบคีย์และถอดรหัสคลัง",
     rec_complete_btn: "เข้ารหัสใหม่และกู้คืนบัญชี",
     rec_decrypted_summary: "ถอดรหัสคลังสำเร็จ ({count} รายการ) ตั้งรหัสผ่านใหม่และบันทึก Recovery Key ชุดใหม่ด้านล่าง",
-    rec_success: "กู้คืนบัญชีและปลดล็อกคลังเรียบร้อยแล้ว!"
+    rec_success: "กู้คืนบัญชีและปลดล็อกคลังเรียบร้อยแล้ว!",
+    suggested_site: "แนะนำสำหรับเว็บไซต์นี้",
+    cat_all: "ทั้งหมด",
+    cat_login: "เข้าสู่ระบบ",
+    cat_passkey: "พาสคีย์",
+    cat_totp: "2FA TOTP",
+    cat_card: "บัตร",
+    cat_note: "บันทึก",
+    cat_fav: "ติดดาว",
+    site_not_approved: "รายการนี้ไม่ได้รับอนุญาตสำหรับเว็บไซต์ที่กำลังเปิดอยู่",
+    reused_title: "รหัสผ่านซ้ำกับบัญชีอื่น",
+    passkey_title: "ใช้พาสคีย์",
+    fill_title: "กรอกข้อมูลลงในหน้าเว็บ",
+    copy_note_title: "คัดลอกบันทึก",
+    copy_pw_title: "คัดลอกรหัสผ่าน",
+    edit_item_title: "แก้ไขรายการ",
+    no_value_copy: "ไม่มี{label}ให้คัดลอก",
+    copied_label: "คัดลอก{label}แล้ว!",
+    autofill_failed: "กรอกข้อมูลอัตโนมัติไม่สำเร็จ",
+    autofilled_creds: "กรอกข้อมูลเข้าสู่ระบบเรียบร้อยแล้ว!",
+    autofill_requires_bg: "การกรอกอัตโนมัติต้องใช้งานผ่านส่วนขยาย Chrome",
+    field_pw_label: "รหัสผ่าน",
+    field_note_label: "บันทึก",
+    field_2fa_label: "รหัส 2FA",
+    field_bak_label: "รหัสสำรอง",
+    sync_card_title: "ซิงค์ข้อมูลขึ้นคลาวด์อัตโนมัติ",
+    sync_checking_sub: "กำลังตรวจสอบสถานะคลาวด์…",
+    sync_checking_badge: "กำลังตรวจสอบ",
+    sync_target_label: "ปลายทางคลาวด์:",
+    sync_last_label: "ซิงค์ล่าสุด:",
+    sync_auto_push_label: "ส่งขึ้นอัตโนมัติเมื่อบันทึก:",
+    sync_auto_pull_label: "ดึงอัตโนมัติเมื่อเปิด:",
+    sync_enabled_auto: "เปิดใช้งาน (อัตโนมัติ)",
+    sync_push_btn: "ส่งข้อมูลขึ้นคลาวด์",
+    sync_pull_btn: "ดึงข้อมูลจากคลาวด์",
+    sync_pushing: "กำลังส่งขึ้นคลาวด์…",
+    sync_pulling: "กำลังดึงข้อมูล…",
+    sync_pushed_toast: "ส่งคลังข้อมูลขึ้นคลาวด์แล้ว!",
+    sync_pushed_detail: "ส่งขึ้นคลาวด์สำเร็จ ({ts})",
+    sync_push_failed: "ส่งขึ้นคลาวด์ไม่สำเร็จ: {err}",
+    sync_pulled_toast: "ดึงข้อมูลแล้ว: อัปเดต {count} รายการ!",
+    sync_pulled_detail: "ดึงข้อมูลสำเร็จ (อัปเดต {count} รายการ) ซิงค์ล่าสุด: {ts}",
+    sync_pull_failed: "ดึงข้อมูลไม่สำเร็จ: {err}",
+    sync_connected_badge: "เชื่อมต่อแล้ว ({provider})",
+    sync_active_provider: "ผู้ให้บริการคลาวด์: {provider}",
+    sync_just_now: "เมื่อสักครู่",
+    sync_offline_badge: "ออฟไลน์ / ในเครื่อง",
+    sync_provider_offline: "ผู้ให้บริการ: {provider} (ตั้งค่าในเว็บแอป)",
+    sync_local_only: "ในเครื่องเท่านั้น",
+    sync_local: "ในเครื่อง",
+    sync_ready: "พร้อมใช้งาน",
+    sync_local_enc: "เปิดใช้งานการเข้ารหัสในเครื่อง",
+    sync_multi_cloud_badge: "เชื่อมต่อแล้ว (Multi-Cloud)",
+    sync_multi_cloud_sub: "เชื่อมต่อ: Google Drive / GitHub / GitLab",
+    vault_locked_toast: "ล็อกคลังแล้ว",
+    err_pw_missing: "ไม่พบรหัสผ่านหลัก กรุณาปลดล็อกใหม่อีกครั้ง",
+    err_enter_backup: "กรุณากรอกรหัสสำรอง 2FA ที่ยังไม่เคยใช้งาน",
+    err_invalid_backup: "รหัสสำรองไม่ถูกต้อง",
+    err_enter_totp: "กรุณากรอกรหัส 2FA 6 หลัก",
+    err_invalid_totp: "รหัส 2FA ไม่ถูกต้อง",
+    err_username_invalid: "ชื่อผู้ใช้ต้องยาว 3-32 ตัวอักษร (ตัวอักษร ตัวเลข _ - .)",
+    err_enter_pw: "กรุณากรอกรหัสผ่านหลัก",
+    err_enter_username: "กรุณากรอกชื่อผู้ใช้",
+    err_create_failed: "สร้างบัญชีไม่สำเร็จ",
+    prompt_2fa_unlock: "เปิดใช้ 2FA อยู่: กรอกรหัส Authenticator 6 หลักแล้วกดปลดล็อก",
+    err_legacy_upgrade: "บัญชีนี้ยังไม่ได้เปิดใช้การยืนยันตัวตนแบบ Zero-Knowledge กรุณาเข้าสู่ระบบผ่านหน้าเว็บหนึ่งครั้งเพื่ออัปเกรดอัตโนมัติ",
+    err_bad_creds: "ชื่อผู้ใช้หรือรหัสผ่านหลักไม่ถูกต้อง",
+    drawer_type: "หมวดหมู่ / ประเภท",
+    type_login: "เข้าสู่ระบบ & รหัสผ่าน",
+    type_passkey: "พาสคีย์ (FIDO2 / WebAuthn)",
+    type_totp: "ตัวสร้างรหัส 2FA (TOTP)",
+    type_note: "บันทึกความปลอดภัย",
+    type_card: "บัตรชำระเงิน",
+    drawer_title: "ชื่อรายการ *",
+    drawer_user: "ชื่อผู้ใช้ / อีเมล",
+    drawer_pass: "รหัสผ่าน",
+    drawer_generate: "สุ่มรหัส",
+    drawer_url: "URL เว็บไซต์",
+    drawer_open: "เปิดลิงก์",
+    drawer_totp: "คีย์ 2FA (TOTP Secret)",
+    drawer_folder: "โฟลเดอร์",
+    drawer_starred: "ติดดาว",
+    drawer_notes: "บันทึกข้อความปลอดภัย",
+    drawer_delete: "ลบ",
+    settings_health_title: "ตรวจสอบความปลอดภัยของคลัง",
+    metric_total: "รายการทั้งหมด",
+    metric_2fa: "เปิดใช้ 2FA",
+    metric_passkeys: "พาสคีย์",
+    metric_weak: "รหัสอ่อน / ซ้ำ",
+    settings_server_title: "การเชื่อมต่อเซิร์ฟเวอร์",
+    settings_server_url: "URL เซิร์ฟเวอร์คลัง",
+    settings_save: "บันทึก",
+    preset_cloud: "คลาวด์ (Render)",
+    preset_local: "ในเครื่อง (8765)",
+    settings_autolock_title: "ความปลอดภัยและการล็อกอัตโนมัติ",
+    settings_autolock_label: "ระยะเวลาล็อกอัตโนมัติ",
+    rec_warn_settings: "บันทึก Recovery Key นี้ไว้ทันที ผู้ที่ถือคีย์นี้สามารถรีเซ็ตบัญชีของคุณได้",
+    rec_verify_ph: "วางคีย์เพื่อยืนยัน (au1rk1_...)",
+    rec_enrolled_toast: "บันทึก Recovery Key แล้ว",
+    rec_rotated_toast: "เปลี่ยน Recovery Key แล้ว",
+    rec_revoked_toast: "เพิกถอน Recovery Key แล้ว",
+    bak_activated_toast: "เปิดใช้งานรหัสสำรองแล้ว"
   }
 };
 
@@ -267,6 +469,80 @@ function applyPopupI18n() {
   const drawerTopSave = document.getElementById("btnDrawerSaveTop");
   if (drawerTopSave && !isSaving) drawerTopSave.textContent = extT("save");
 
+  setTxt("matchedSiteTitle", "suggested_site");
+  const catMap = { all: "cat_all", login: "cat_login", passkey: "cat_passkey", totp: "cat_totp", card: "cat_card", note: "cat_note" };
+  document.querySelectorAll("#categoryPills .pill-btn").forEach(btn => {
+    const cat = btn.dataset.category;
+    if (catMap[cat]) {
+      btn.textContent = extT(catMap[cat]);
+    } else if (cat === "fav") {
+      btn.innerHTML = `<svg width="11" height="11" viewBox="0 0 24 24" fill="#eab308" stroke="#eab308" style="vertical-align:-1px; margin-right:4px;"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>${escapeHtml(extT("cat_fav"))}`;
+    }
+  });
+
+  setTxt("syncCardTitle", "sync_card_title");
+  setTxt("syncMetaTargetLabel", "sync_target_label");
+  setTxt("syncMetaLastLabel", "sync_last_label");
+  setTxt("syncMetaPushLabel", "sync_auto_push_label");
+  setTxt("syncMetaPullLabel", "sync_auto_pull_label");
+  setTxt("syncAutoPushVal", "sync_enabled_auto");
+  setTxt("syncAutoPullVal", "sync_enabled_auto");
+  const syncPushSpan = document.querySelector("#btnSyncPush span");
+  if (syncPushSpan) syncPushSpan.textContent = extT("sync_push_btn");
+  const syncPullSpan = document.querySelector("#btnSyncPull span");
+  if (syncPullSpan) syncPullSpan.textContent = extT("sync_pull_btn");
+
+  setTxt("settingsHealthTitle", "settings_health_title");
+  setTxt("metricTotalLabel", "metric_total");
+  setTxt("metricTotpLabel", "metric_2fa");
+  setTxt("metricPasskeysLabel", "metric_passkeys");
+  setTxt("metricWeakLabel", "metric_weak");
+  setTxt("settingsServerTitle", "settings_server_title");
+  setTxt("settingsServerUrlLabel", "settings_server_url");
+  setTxt("btnSaveServerUrl", "settings_save");
+  setTxt("btnPresetCloud", "preset_cloud");
+  setTxt("btnPresetLocal", "preset_local");
+  setTxt("settingsAutoLockTitle", "settings_autolock_title");
+  setTxt("settingsAutoLockLabel", "settings_autolock_label");
+  setTxt("popupSettingsRecWarn", "rec_warn_settings");
+  setTxt("popupSettingsRecSavedText", "rec_saved_confirm");
+  setTxt("btnCopyPopupSettingsRec", "copy");
+  setTxt("btnCopyPopupRegRecKey", "copy");
+  setTxt("btnCopyPopupRecNewKey", "copy");
+  setTxt("btnGenCopy", "copy");
+  const recVerifyEl = document.getElementById("popupSettingsRecVerifyInput");
+  if (recVerifyEl) recVerifyEl.placeholder = extT("rec_verify_ph");
+
+  const editItemIdEl = document.getElementById("editItemId");
+  setTxt("drawerTitle", editItemIdEl && editItemIdEl.value ? "edit_vault_item" : "new_vault_item");
+  setTxt("editTypeLabel", "drawer_type");
+  const editTypeSel = document.getElementById("editType");
+  if (editTypeSel) {
+    const typeOptMap = { login: "type_login", passkey: "type_passkey", totp: "type_totp", note: "type_note", card: "type_card" };
+    Array.from(editTypeSel.options || []).forEach(opt => {
+      if (typeOptMap[opt.value]) opt.textContent = extT(typeOptMap[opt.value]);
+    });
+  }
+  setTxt("editTitleLabel", "drawer_title");
+  setTxt("editUserLabel", "drawer_user");
+  setTxt("btnCopyEditUser", "copy");
+  setTxt("editPassLabel", "drawer_pass");
+  setTxt("btnGenInlinePass", "drawer_generate");
+  setTxt("btnCopyEditPass", "copy");
+  setTxt("editUrlLabel", "drawer_url");
+  setTxt("btnOpenEditUrl", "drawer_open");
+  setTxt("editTotpLabel", "drawer_totp");
+  setTxt("btnCopyEditTotp", "copy_otp");
+  setTxt("btnToggleEditTotpEye", typeof isTotpSecretVisible !== "undefined" && isTotpSecretVisible ? "mask" : "reveal");
+  setTxt("btnToggleDrawerTotpCode", typeof isDrawerTotpCodeVisible !== "undefined" && isDrawerTotpCodeVisible ? "mask" : "reveal");
+  setTxt("editFolderLabel", "drawer_folder");
+  setTxt("editStarredText", "drawer_starred");
+  setTxt("editNotesLabel", "drawer_notes");
+  const drawerSaveSpan = document.querySelector("#btnDrawerSave span");
+  if (drawerSaveSpan && !isSaving) drawerSaveSpan.textContent = extT("save_sync");
+  const drawerDelSpan = document.querySelector("#btnDrawerDelete span");
+  if (drawerDelSpan) drawerDelSpan.textContent = extT("drawer_delete");
+
   const badge = document.getElementById("vaultStatusBadge");
   if (badge) badge.textContent = popupVaultLocked ? extT("locked") : extT("unlocked");
 
@@ -302,6 +578,9 @@ function setPopupLanguage(lang) {
   applyPopupI18n();
   if (!popupVaultLocked && typeof renderAllItems === "function") {
     renderAllItems(document.getElementById("searchInput")?.value || "");
+  }
+  if (!popupVaultLocked && typeof loadSyncStatus === "function") {
+    loadSyncStatus(false);
   }
 }
 
@@ -526,27 +805,27 @@ function showToast(text, isError = false) {
 // Copy helper
 function copyToClipboard(val, label) {
   if (!val) {
-    showToast(`No ${label} to copy`);
+    showToast(extT("no_value_copy", { label }));
     return;
   }
   navigator.clipboard.writeText(val).then(() => {
-    showToast(`Copied ${label}!`);
+    showToast(extT("copied_label", { label }));
   });
 }
 
 // Autofill helper
 function autofillCredentials(itemId) {
   if (window.chrome?.runtime?.sendMessage) {
-    chrome.runtime.sendMessage({ action: "autofill", itemId }, (res) => {
+    chrome.runtime.sendMessage({ action: "autofill", itemId, lang: currentPopupLang }, (res) => {
       const runtimeErr = chrome.runtime.lastError;
       if (runtimeErr || !res?.success) {
-        showToast(res?.error || runtimeErr?.message || "Autofill failed", true);
+        showToast(res?.error || runtimeErr?.message || extT("autofill_failed"), true);
         return;
       }
-      showToast("Autofilled login credentials!");
+      showToast(extT("autofilled_creds"));
     });
   } else {
-    showToast("Autofill requires the extension background service", true);
+    showToast(extT("autofill_requires_bg"), true);
   }
 }
 
@@ -652,31 +931,31 @@ async function createItemCard(it, isSuggested = false, reusedSet = null) {
   }
 
   const isReused = it.password && reusedSet && reusedSet.has(it.password);
-  const reusedBadge = isReused ? `<span style="display:inline-flex; align-items:center; gap:2px; color:#f59e0b; font-size:10px; background:rgba(245,158,11,0.15); padding:1px 5px; border-radius:3px; margin-left:4px;" title="Reused password across accounts"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>Reused</span>` : "";
+  const reusedBadge = isReused ? `<span style="display:inline-flex; align-items:center; gap:2px; color:#f59e0b; font-size:10px; background:rgba(245,158,11,0.15); padding:1px 5px; border-radius:3px; margin-left:4px;" title="${escapeHtml(extT("reused_title"))}"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>${escapeHtml(extT("reused"))}</span>` : "";
 
   // Action buttons
   let actionButtonsHtml = "";
   if (it.type === "note") {
     actionButtonsHtml = `
-      <button class="btn-sm btn-copy-note" title="Copy Note">
-        <span class="btn-text">Copy Note</span>
+      <button class="btn-sm btn-copy-note" title="${escapeHtml(extT("copy_note_title"))}">
+        <span class="btn-text">${escapeHtml(extT("copy_note"))}</span>
       </button>
     `;
   } else if (it.type === "passkey") {
     actionButtonsHtml = `
-      <button class="btn-sm btn-fill" title="Use Passkey">
-        <span class="btn-text">Passkey</span>
+      <button class="btn-sm btn-fill" title="${escapeHtml(extT("passkey_title"))}">
+        <span class="btn-text">${escapeHtml(extT("passkey"))}</span>
       </button>
     `;
   } else {
     actionButtonsHtml = `
-      <button class="btn-sm btn-fill" title="Fill credentials on page" aria-label="Fill">
+      <button class="btn-sm btn-fill" title="${escapeHtml(extT("fill_title"))}" aria-label="${escapeHtml(extT("fill"))}">
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>
-        <span class="btn-text">Fill</span>
+        <span class="btn-text">${escapeHtml(extT("fill"))}</span>
       </button>
-      <button class="btn-sm btn-copy-pass" title="Copy Password" aria-label="Copy Password">
+      <button class="btn-sm btn-copy-pass" title="${escapeHtml(extT("copy_pw_title"))}" aria-label="${escapeHtml(extT("copy_pw_title"))}">
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-        <span class="btn-text">Copy</span>
+        <span class="btn-text">${escapeHtml(extT("copy"))}</span>
       </button>
     `;
   }
@@ -692,7 +971,7 @@ async function createItemCard(it, isSuggested = false, reusedSet = null) {
       </div>
       <div class="item-actions">
         ${actionButtonsHtml}
-        <button class="btn-sm btn-edit-item" title="Edit item" aria-label="Edit item">
+        <button class="btn-sm btn-edit-item" title="${escapeHtml(extT("edit_item_title"))}" aria-label="${escapeHtml(extT("edit_item_title"))}">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
         </button>
       </div>
@@ -709,7 +988,7 @@ async function createItemCard(it, isSuggested = false, reusedSet = null) {
     btnFill.addEventListener("click", (e) => {
       e.stopPropagation();
       if (!itemMatchesHost(it, currentHost)) {
-        showToast("This item is not approved for the active website", true);
+        showToast(extT("site_not_approved"), true);
         return;
       }
       autofillCredentials(it.id);
@@ -720,7 +999,7 @@ async function createItemCard(it, isSuggested = false, reusedSet = null) {
   if (btnCopyPass) {
     btnCopyPass.addEventListener("click", (e) => {
       e.stopPropagation();
-      copyToClipboard(it.password || "", "Password");
+      copyToClipboard(it.password || "", extT("field_pw_label"));
     });
   }
 
@@ -728,7 +1007,7 @@ async function createItemCard(it, isSuggested = false, reusedSet = null) {
   if (btnCopyNote) {
     btnCopyNote.addEventListener("click", (e) => {
       e.stopPropagation();
-      copyToClipboard(it.notes || "", "Note");
+      copyToClipboard(it.notes || "", extT("field_note_label"));
     });
   }
 
@@ -770,7 +1049,7 @@ async function createItemCard(it, isSuggested = false, reusedSet = null) {
     btnCopyTotp.addEventListener("click", async (e) => {
       e.stopPropagation();
       const td = await getTotp(it.totp);
-      if (td) copyToClipboard(td.otp, "2FA Code");
+      if (td) copyToClipboard(td.otp, extT("field_2fa_label"));
     });
   }
 
@@ -1221,16 +1500,16 @@ function loadSyncStatus(autoPullIfConfigured = false) {
         const providerName = providerData?.name || (activeProvider.toUpperCase());
 
         if (providerData?.connected) {
-          badge.textContent = `Connected (${providerName})`;
+          badge.textContent = extT("sync_connected_badge", { provider: providerName });
           badge.className = "badge unlocked";
-          subtitle.textContent = `Active Cloud Provider: ${providerName}`;
-          timestampEl.textContent = providerData.last_sync || "Just now";
+          subtitle.textContent = extT("sync_active_provider", { provider: providerName });
+          timestampEl.textContent = providerData.last_sync || extT("sync_just_now");
           if (targetFolderEl) targetFolderEl.textContent = providerData.target_folder || providerData.repo || providerData.project_id || providerData.endpoint_url || "Cloud";
           if (headerIndicator) {
             const dot = headerIndicator.querySelector(".dot");
             const syncTxt = headerIndicator.querySelector(".sync-text");
             if (dot) dot.className = "dot online";
-            if (syncTxt) syncTxt.textContent = "Auto-Sync";
+            if (syncTxt) syncTxt.textContent = extT("sync_tab");
           }
 
           if (autoPullIfConfigured && !window._hasAutoPulled) {
@@ -1238,29 +1517,29 @@ function loadSyncStatus(autoPullIfConfigured = false) {
             triggerSyncPull(true);
           }
         } else {
-          badge.textContent = "Offline / Local";
+          badge.textContent = extT("sync_offline_badge");
           badge.className = "badge";
-          subtitle.textContent = `Provider: ${providerName} (Configure in App)`;
-          timestampEl.textContent = providerData?.last_sync || "Local only";
+          subtitle.textContent = extT("sync_provider_offline", { provider: providerName });
+          timestampEl.textContent = providerData?.last_sync || extT("sync_local_only");
           if (headerIndicator) {
             const dot = headerIndicator.querySelector(".dot");
             const syncTxt = headerIndicator.querySelector(".sync-text");
             if (dot) dot.className = "dot";
-            if (syncTxt) syncTxt.textContent = "Local";
+            if (syncTxt) syncTxt.textContent = extT("sync_local");
           }
         }
       } else {
         if (badge) {
-          badge.textContent = "Ready";
+          badge.textContent = extT("sync_ready");
           badge.className = "badge";
         }
-        if (subtitle) subtitle.textContent = "Local encryption active";
+        if (subtitle) subtitle.textContent = extT("sync_local_enc");
       }
     });
   } else {
-    badge.textContent = "Connected (Multi-Cloud)";
+    badge.textContent = extT("sync_multi_cloud_badge");
     badge.className = "badge unlocked";
-    subtitle.textContent = "Connected: Google Drive / GitHub / GitLab";
+    subtitle.textContent = extT("sync_multi_cloud_sub");
     timestampEl.textContent = new Date().toLocaleString();
   }
 }
@@ -1268,29 +1547,29 @@ function loadSyncStatus(autoPullIfConfigured = false) {
 function triggerSyncPush() {
   const btn = document.getElementById("btnSyncPush");
   const feedback = document.getElementById("syncFeedbackBox");
-  btn.textContent = "Pushing…";
+  btn.textContent = extT("sync_pushing");
   btn.disabled = true;
 
   if (window.chrome?.runtime?.sendMessage) {
     chrome.runtime.sendMessage({ action: "syncPush" }, (res) => {
-      btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 11 12 6 7 11"/><line x1="12" y1="6" x2="12" y2="18"/></svg> Push Local &rarr; Cloud`;
+      btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 11 12 6 7 11"/><line x1="12" y1="6" x2="12" y2="18"/></svg> <span>${escapeHtml(extT("sync_push_btn"))}</span>`;
       btn.disabled = false;
       if (res && res.success) {
-        showToast("Vault pushed to Google Drive!");
+        showToast(extT("sync_pushed_toast"));
         feedback.style.display = "block";
-        feedback.textContent = `Pushed successfully (${res.data?.timestamp || "now"}).`;
+        feedback.textContent = extT("sync_pushed_detail", { ts: res.data?.timestamp || extT("sync_just_now") });
         loadSyncStatus();
       } else {
-        showToast("Push failed: " + (res?.error || "Error"));
+        showToast(extT("sync_push_failed", { err: res?.error || "Error" }));
       }
     });
   } else {
     setTimeout(() => {
-      btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 11 12 6 7 11"/><line x1="12" y1="6" x2="12" y2="18"/></svg> Push Local &rarr; Cloud`;
+      btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 11 12 6 7 11"/><line x1="12" y1="6" x2="12" y2="18"/></svg> <span>${escapeHtml(extT("sync_push_btn"))}</span>`;
       btn.disabled = false;
       feedback.style.display = "block";
-      feedback.textContent = `Pushed successfully (${new Date().toLocaleTimeString()}).`;
-      showToast("Vault pushed to Google Drive!");
+      feedback.textContent = extT("sync_pushed_detail", { ts: new Date().toLocaleTimeString() });
+      showToast(extT("sync_pushed_toast"));
     }, 500);
   }
 }
@@ -1299,33 +1578,34 @@ function triggerSyncPull(isSilent = false) {
   const btn = document.getElementById("btnSyncPull");
   const feedback = document.getElementById("syncFeedbackBox");
   if (!isSilent) {
-    btn.textContent = "Pulling…";
+    btn.textContent = extT("sync_pulling");
     btn.disabled = true;
   }
 
   if (window.chrome?.runtime?.sendMessage) {
     chrome.runtime.sendMessage({ action: "syncPull" }, (res) => {
       if (!isSilent) {
-        btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="7 13 12 18 17 13"/><line x1="12" y1="18" x2="12" y2="6"/></svg> Pull Cloud &rarr; Local`;
+        btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="7 13 12 18 17 13"/><line x1="12" y1="18" x2="12" y2="6"/></svg> <span>${escapeHtml(extT("sync_pull_btn"))}</span>`;
         btn.disabled = false;
       }
       if (res && res.success) {
-        if (!isSilent) showToast(`Vault pulled: ${res.data?.item_count || 0} items updated!`);
+        const cnt = res.data?.item_count || 0;
+        if (!isSilent) showToast(extT("sync_pulled_toast", { count: cnt }));
         feedback.style.display = "block";
-        feedback.textContent = `Pulled successfully (${res.data?.item_count || 0} items updated). Last sync: ${res.data?.timestamp || "now"}`;
+        feedback.textContent = extT("sync_pulled_detail", { count: cnt, ts: res.data?.timestamp || extT("sync_just_now") });
         loadVaultData();
       } else if (!isSilent) {
-        showToast("Pull failed: " + (res?.error || "Error"));
+        showToast(extT("sync_pull_failed", { err: res?.error || "Error" }));
       }
     });
   } else {
     setTimeout(() => {
       if (!isSilent) {
-        btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="7 13 12 18 17 13"/><line x1="12" y1="18" x2="12" y2="6"/></svg> Pull Cloud &rarr; Local`;
+        btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="7 13 12 18 17 13"/><line x1="12" y1="18" x2="12" y2="6"/></svg> <span>${escapeHtml(extT("sync_pull_btn"))}</span>`;
         btn.disabled = false;
         feedback.style.display = "block";
-        feedback.textContent = `Pulled successfully (${allItems.length} items synced).`;
-        showToast("Vault pulled from Google Drive!");
+        feedback.textContent = extT("sync_pulled_detail", { count: allItems.length, ts: extT("sync_just_now") });
+        showToast(extT("sync_pulled_toast", { count: allItems.length }));
       }
     }, 500);
   }
@@ -1557,6 +1837,31 @@ function setExtensionLockedState(locked) {
   if (locked) {
     if (matchedList) matchedList.innerHTML = "";
     if (allItemsList) allItemsList.innerHTML = "";
+    const settingsBakList = document.getElementById("popupSettingsBakList");
+    if (settingsBakList) settingsBakList.innerHTML = "";
+    const settingsBakStagePanel = document.getElementById("popupSettingsBakStagePanel");
+    if (settingsBakStagePanel) settingsBakStagePanel.style.display = "none";
+    const settingsBakVerify = document.getElementById("popupSettingsBakVerifyInput");
+    if (settingsBakVerify) settingsBakVerify.value = "";
+    const settingsRecSetupPanel = document.getElementById("popupSettingsRecSetupPanel");
+    if (settingsRecSetupPanel) settingsRecSetupPanel.style.display = "none";
+    const settingsRecDisplay = document.getElementById("popupSettingsRecDisplay");
+    if (settingsRecDisplay) {
+      settingsRecDisplay.value = "";
+      settingsRecDisplay.type = "password";
+    }
+    const settingsRecRevealBtn = document.getElementById("btnTogglePopupSettingsRecReveal");
+    if (settingsRecRevealBtn) settingsRecRevealBtn.textContent = extT("reveal");
+    const settingsRecSavedChk = document.getElementById("popupSettingsRecSavedChk");
+    if (settingsRecSavedChk) settingsRecSavedChk.checked = false;
+    const settingsRecVerify = document.getElementById("popupSettingsRecVerifyInput");
+    if (settingsRecVerify) settingsRecVerify.value = "";
+    ["popupRecKeyInput", "popupRecNewPass", "popupRecConfirmPass", "popupRecNewKeyDisplay", "popupRecNewKeyVerifyInput"].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.value = "";
+    });
+    const recNewSaved = document.getElementById("popupRecNewKeySavedChk");
+    if (recNewSaved) recNewSaved.checked = false;
     document.body.classList.add("vault-locked");
     if (badge) {
       badge.textContent = extT("locked");
@@ -1595,7 +1900,7 @@ function setExtensionLockedState(locked) {
   } else {
     document.body.classList.remove("vault-locked");
     if (badge) {
-      badge.textContent = "Unlocked";
+      badge.textContent = extT("unlocked");
       badge.className = "badge unlocked";
     }
     unauthenticatedInertEls.forEach(el => {
@@ -1618,10 +1923,10 @@ function handleLockVault() {
   setExtensionLockedState(true);
   if (window.chrome?.runtime?.sendMessage) {
     chrome.runtime.sendMessage({ action: "lock" }, () => {
-      showToast("Vault locked");
+      showToast(extT("vault_locked_toast"));
     });
   } else {
-    showToast("Vault locked");
+    showToast(extT("vault_locked_toast"));
   }
 }
 
@@ -1681,14 +1986,14 @@ function handlePopupUnlock(e) {
     const password = passInput ? passInput.value : "";
     if (!password) {
       clearSensitiveAuthInputs();
-      showUnlockError("Master password missing. Please unlock again.");
+      showUnlockError(extT("err_pw_missing"));
       return;
     }
 
     if (popupUseBackup2fa) {
       const backupCode = (backupInput ? backupInput.value : "").trim();
       if (!backupCode) {
-        showUnlockError("Please enter an unused 2FA backup code");
+        showUnlockError(extT("err_enter_backup"));
         backupInput?.focus();
         return;
       }
@@ -1714,7 +2019,7 @@ function handlePopupUnlock(e) {
             ? `ยืนยันด้วยรหัสสำรองแล้ว (เหลือ ${res.remaining_count ?? "?"} รหัส)`
             : `Signed in with backup code (${res.remaining_count ?? "?"} remaining)`);
         } else {
-          const msg = runtimeErr?.message || res?.error || "Invalid backup code";
+          const msg = runtimeErr?.message || res?.error || extT("err_invalid_backup");
           if (/expired|password/i.test(msg)) {
             clearSensitiveAuthInputs();
           }
@@ -1727,7 +2032,7 @@ function handlePopupUnlock(e) {
 
     const code = (totpInput ? totpInput.value : "").trim();
     if (!code) {
-      showUnlockError("Please enter the 6-digit 2FA code");
+      showUnlockError(extT("err_enter_totp"));
       totpInput?.focus();
       return;
     }
@@ -1752,7 +2057,7 @@ function handlePopupUnlock(e) {
       if (!runtimeErr && res && res.success) {
         completeAuthUnlockSuccess(res.data?.username || pending2faUsername || username);
       } else {
-        const msg = runtimeErr?.message || res?.error || "Invalid 2FA code";
+        const msg = runtimeErr?.message || res?.error || extT("err_invalid_totp");
         if (/expired|password/i.test(msg)) {
           clearSensitiveAuthInputs();
         }
@@ -1773,13 +2078,13 @@ function handlePopupUnlock(e) {
   if (authMode === "register") {
     const confirmPass = confirmInput ? confirmInput.value : "";
     if (!USERNAME_PATTERN.test(username)) {
-      showUnlockError("Username must be 3-32 characters (letters, numbers, _, -, .)");
+      showUnlockError(extT("err_username_invalid"));
       userInput?.classList.add("input-error");
       userInput?.focus();
       return;
     }
     if (!password) {
-      showUnlockError("Please enter a master password");
+      showUnlockError(extT("err_enter_pw"));
       passInput?.classList.add("input-error");
       passInput?.focus();
       return;
@@ -1848,7 +2153,7 @@ function handlePopupUnlock(e) {
           btnUnlock.textContent = extT("unlock_btn");
           completeAuthUnlockSuccess(res.data?.username || username);
         } else {
-          showUnlockError(runtimeErr?.message || res?.error || "Account creation failed");
+          showUnlockError(runtimeErr?.message || res?.error || extT("err_create_failed"));
         }
       });
     } else {
@@ -1859,14 +2164,14 @@ function handlePopupUnlock(e) {
 
   // Unlock Mode
   if (!isSingleUserServer && !username) {
-    showUnlockError("Please enter your username");
+    showUnlockError(extT("err_enter_username"));
     userInput?.classList.add("input-error");
     userInput?.focus();
     return;
   }
 
   if (!password) {
-    showUnlockError("Please enter your master password");
+    showUnlockError(extT("err_enter_pw"));
     passInput?.classList.add("input-error");
     passInput?.focus();
     return;
@@ -1898,7 +2203,7 @@ function handlePopupUnlock(e) {
         const modeBtn = document.getElementById("btnTogglePopup2faMode");
         if (backupWrap) backupWrap.style.display = "none";
         if (modeBtn) modeBtn.textContent = extT("use_backup_code");
-        showUnlockError("2FA enabled: enter your 6-digit Authenticator code and press Unlock.");
+        showUnlockError(extT("prompt_2fa_unlock"));
         return;
       }
 
@@ -1906,7 +2211,7 @@ function handlePopupUnlock(e) {
 
       if (!runtimeErr && res && (res.legacy_upgrade_required || res.mode === "legacy_upgrade_required")) {
         showUnlockError(
-          res.error || "This account hasn't enabled Zero-Knowledge extension auth yet. Sign in once on the Web Vault to upgrade your account automatically, then unlock here.",
+          res.error || extT("err_legacy_upgrade"),
           { legacyServerUrl: res.serverUrl }
         );
         return;
@@ -1915,7 +2220,7 @@ function handlePopupUnlock(e) {
       if (!runtimeErr && res && res.success) {
         completeAuthUnlockSuccess(res.data?.username || username);
       } else {
-        showUnlockError(runtimeErr?.message || res?.error || "Incorrect username or master password");
+        showUnlockError(runtimeErr?.message || res?.error || extT("err_bad_creds"));
       }
     });
   } else {
@@ -2384,7 +2689,7 @@ document.addEventListener("DOMContentLoaded", () => {
       document.getElementById("popupSettingsRecSetupPanel").style.display = "none";
       popupRecoveryState = res.state || popupRecoveryState;
       renderPopupRecoveryBadges();
-      showToast(action === "rotateRecovery" ? "Recovery Key rotated" : "Recovery Key enrolled");
+      showToast(extT(action === "rotateRecovery" ? "rec_rotated_toast" : "rec_enrolled_toast"));
     });
   });
   document.getElementById("btnPopupRevokeRec")?.addEventListener("click", () => {
@@ -2398,7 +2703,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       popupRecoveryState = res.state || popupRecoveryState;
       renderPopupRecoveryBadges();
-      showToast("Recovery Key revoked");
+      showToast(extT("rec_revoked_toast"));
     });
   });
   document.getElementById("btnPopupStageBackupCodes")?.addEventListener("click", () => {
@@ -2424,7 +2729,7 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   document.getElementById("btnCopyPopupBakAll")?.addEventListener("click", () => {
     if (!popupStagedBackup?.codes) return;
-    copyToClipboard(popupStagedBackup.codes.map((c, i) => `${i + 1}. ${c.codeString}`).join("\n"), "Backup Codes");
+    copyToClipboard(popupStagedBackup.codes.map((c, i) => `${i + 1}. ${c.codeString}`).join("\n"), extT("field_bak_label"));
   });
   document.getElementById("btnActivatePopupBakStage")?.addEventListener("click", () => {
     if (!popupStagedBackup) return;
@@ -2447,7 +2752,7 @@ document.addEventListener("DOMContentLoaded", () => {
       document.getElementById("popupSettingsBakVerifyInput").value = "";
       popupRecoveryState = res.state || popupRecoveryState;
       renderPopupRecoveryBadges();
-      showToast("Backup codes activated");
+      showToast(extT("bak_activated_toast"));
     });
   });
   document.getElementById("btnCancelPopupBakStage")?.addEventListener("click", () => {

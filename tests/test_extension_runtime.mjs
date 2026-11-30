@@ -470,6 +470,8 @@ function createAutofillHarness({ origin = "http://localhost:8765", href = "http:
   let onMessageListener = null;
   let querySelectorAllImpl = () => [];
   const clipboardWrites = [];
+  const storageData = {};
+  const storageListeners = [];
 
   const bodyEl = {
     appendChild(el) {
@@ -513,6 +515,31 @@ function createAutofillHarness({ origin = "http://localhost:8765", href = "http:
   windowMock.top = windowMock;
 
   const chromeMock = {
+    storage: {
+      local: {
+        get(keys, cb) {
+          if (typeof keys === "string") {
+            cb({ [keys]: storageData[keys] });
+          } else {
+            cb({ ...storageData });
+          }
+        },
+        set(obj, cb) {
+          const changes = {};
+          for (const [k, v] of Object.entries(obj || {})) {
+            changes[k] = { oldValue: storageData[k], newValue: v };
+            storageData[k] = v;
+          }
+          storageListeners.forEach(fn => fn(changes, "local"));
+          if (cb) cb();
+        }
+      },
+      onChanged: {
+        addListener(fn) {
+          storageListeners.push(fn);
+        }
+      }
+    },
     runtime: {
       id: "test-extension-id",
       get lastError() {
@@ -559,6 +586,8 @@ function createAutofillHarness({ origin = "http://localhost:8765", href = "http:
     appendedToBody,
     sentMessages,
     clipboardWrites,
+    chromeMock,
+    storageData,
     getOnMessageListener: () => onMessageListener,
     setQuerySelectorAll(fn) { querySelectorAllImpl = fn; },
     setRuntimeLastError(err) { runtimeLastError = err; },
@@ -2403,6 +2432,115 @@ async function main() {
     pop.sandbox.handlePopupUnlock({ preventDefault() {} });
     assert.equal(regCalled, false, "Signup must block master password < 12 chars before sending register");
     assert.match(pop.getEl("popupUnlockError").textContent, /12/);
+  });
+
+  await test("popup lock clears stale recovery/backup DOM panels & inputs", async () => {
+    const pop = createPopupHarness();
+    pop.sandbox.setExtensionLockedState(false);
+    assert.equal(pop.getEl("vaultStatusBadge").textContent, "Unlocked");
+
+    pop.getEl("popupSettingsBakList").innerHTML = "<div>au1bc1_secret_backup_code</div>";
+    pop.getEl("popupSettingsBakVerifyInput").value = "au1bc1_secret_backup_code";
+    pop.getEl("popupSettingsBakStagePanel").style.display = "block";
+    pop.getEl("popupSettingsRecDisplay").value = "au1rk1_secret_recovery_key";
+    pop.getEl("popupSettingsRecDisplay").type = "text";
+    pop.getEl("popupSettingsRecVerifyInput").value = "au1rk1_secret_recovery_key";
+    pop.getEl("popupSettingsRecSavedChk").checked = true;
+    pop.getEl("popupSettingsRecSetupPanel").style.display = "block";
+    pop.getEl("popupRecKeyInput").value = "au1rk1_old_recovery_key";
+    pop.getEl("popupRecNewKeyDisplay").value = "au1rk1_replacement_key";
+    pop.getEl("popupRecNewKeyVerifyInput").value = "au1rk1_replacement_key";
+    pop.getEl("popupRecNewKeySavedChk").checked = true;
+
+    pop.sandbox.setExtensionLockedState(true);
+    assert.equal(pop.getEl("popupSettingsBakList").innerHTML, "");
+    assert.equal(pop.getEl("popupSettingsBakStagePanel").style.display, "none");
+    assert.equal(pop.getEl("popupSettingsBakVerifyInput").value, "");
+    assert.equal(pop.getEl("popupSettingsRecDisplay").value, "");
+    assert.equal(pop.getEl("popupSettingsRecDisplay").type, "password");
+    assert.equal(pop.getEl("popupSettingsRecSetupPanel").style.display, "none");
+    assert.equal(pop.getEl("popupSettingsRecVerifyInput").value, "");
+    assert.equal(pop.getEl("popupSettingsRecSavedChk").checked, false);
+    assert.equal(pop.getEl("popupRecKeyInput").value, "");
+    assert.equal(pop.getEl("popupRecNewKeyDisplay").value, "");
+    assert.equal(pop.getEl("popupRecNewKeyVerifyInput").value, "");
+    assert.equal(pop.getEl("popupRecNewKeySavedChk").checked, false);
+  });
+
+  await test("th/en i18n switches popup cards, sync tab, drawer, lock status, and autofill messages", async () => {
+    const pop = createPopupHarness();
+    pop.setSendMessageResponder((msg, cb) => {
+      if (msg.action === "getSyncStatus") {
+        return cb({
+          success: true,
+          data: {
+            active_provider: "gdrive",
+            providers: { gdrive: { connected: true, name: "Google Drive", target_folder: "appDataFolder" } }
+          }
+        });
+      }
+      if (msg.action === "lock") return cb({ success: true });
+      cb({ success: false, error: "Denied" });
+    });
+
+    pop.sandbox.setPopupLanguage("th");
+    pop.sandbox.setExtensionLockedState(false);
+    assert.equal(pop.getEl("vaultStatusBadge").textContent, "ปลดล็อกแล้ว");
+
+    const loginCard = await pop.sandbox.createItemCard(
+      { id: "c-login", type: "login", title: "KBank", username: "u", password: "dup" },
+      true,
+      new Set(["dup"])
+    );
+    assert.ok(loginCard.innerHTML.includes("ซ้ำ"), "Reused badge should be Thai in th mode");
+    assert.ok(loginCard.innerHTML.includes("กรอก"), "Fill button should be Thai in th mode");
+    assert.ok(loginCard.innerHTML.includes("คัดลอก"), "Copy button should be Thai in th mode");
+
+    const noteCard = await pop.sandbox.createItemCard({ id: "c-note", type: "note", title: "SecretNote", notes: "abc" }, false, null);
+    assert.ok(noteCard.innerHTML.includes("คัดลอกบันทึก"), "Copy Note should be Thai in th mode");
+
+    const pkCard = await pop.sandbox.createItemCard({ id: "c-pk", type: "passkey", title: "GitHub Passkey", rpId: "github.com" }, false, null);
+    assert.ok(pkCard.innerHTML.includes("พาสคีย์"), "Passkey button should be Thai in th mode");
+
+    pop.sandbox.loadSyncStatus(false);
+    assert.ok(pop.getEl("syncStatusBadge").textContent.includes("เชื่อมต่อแล้ว"));
+    assert.equal(pop.getEl("syncCardTitle").textContent, "ซิงค์ข้อมูลขึ้นคลาวด์อัตโนมัติ");
+
+    pop.getEl("editItemId").value = "c-login";
+    pop.sandbox.applyPopupI18n();
+    assert.equal(pop.getEl("drawerTitle").textContent, "แก้ไขรายการในคลัง");
+    assert.equal(pop.getEl("btnCopyEditUser").textContent, "คัดลอก");
+
+    pop.sandbox.handleLockVault();
+    assert.equal(pop.getEl("toast").textContent, "ล็อกคลังแล้ว");
+
+    pop.sandbox.setPopupLanguage("en");
+    pop.sandbox.setExtensionLockedState(false);
+    assert.equal(pop.getEl("vaultStatusBadge").textContent, "Unlocked");
+    assert.equal(pop.getEl("drawerTitle").textContent, "Edit Vault Item");
+    pop.sandbox.handleLockVault();
+    assert.equal(pop.getEl("toast").textContent, "Vault locked");
+
+    // Autofill content script th/en parity via chrome.storage
+    const af = createAutofillHarness({ origin: "https://shop.example", href: "https://shop.example/login" });
+    af.chromeMock.storage.local.set({ extLang: "th" });
+    af.setSendMessageResponder((_msg, cb) => cb({ success: false, error: "คลังล็อกอยู่" }));
+    af.exports.showSmartSaveBanner({ title: "Shop", username: "a@b.c", password: "Secret!123456", host: "shop.example", actionType: "save" });
+    const thBanner = af.byId.get("au1-save-banner");
+    assert.ok(thBanner.innerHTML.includes("บันทึกรหัสผ่านใน Au1Password?"));
+    assert.ok(thBanner.innerHTML.includes("ไม่ใช่ตอนนี้"));
+    const listener = af.getOnMessageListener();
+    let thFillResp = null;
+    await new Promise(resolve => {
+      listener({ action: "fillCredentials", host: "other.example" }, {}, (resp) => { thFillResp = resp; resolve(); });
+    });
+    assert.equal(thFillResp.error, "เว็บไซต์เปลี่ยนแปลงก่อนทำการกรอกอัตโนมัติ");
+
+    af.chromeMock.storage.local.set({ extLang: "en" });
+    af.exports.showSmartSaveBanner({ title: "Shop", username: "a@b.c", password: "Secret!123456", host: "shop.example", actionType: "save" });
+    const enBanner = af.byId.get("au1-save-banner");
+    assert.ok(enBanner.innerHTML.includes("Save Password to Au1Password?"));
+    assert.ok(enBanner.innerHTML.includes("Never"));
   });
 
   console.log(`\nExtension Runtime QA Summary: ${passed} passed, ${failed} failed`);

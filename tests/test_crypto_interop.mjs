@@ -492,7 +492,9 @@ import json, sys
 sys.path.insert(0, ${JSON.stringify(repoRoot)})
 from app.recovery import challenge_message, encode_base64url
 p = json.loads(sys.stdin.read())
-msg = challenge_message("recovery-proof", p["account_id"], 1, p["challenge_id"], p["nonce"])
+msg = challenge_message("recovery-proof", p["account_id"], 0, p["challenge_id"], p["nonce"])
+msg_alt_gen = challenge_message("recovery-proof", p["account_id"], 9, p["challenge_id"], p["nonce"])
+assert msg == msg_alt_gen, "recovery-proof challenge bytes must not vary with generation"
 print(json.dumps({"message_b64u": encode_base64url(msg)}))
 `
   ], {
@@ -525,7 +527,7 @@ from app.recovery import challenge_message, decode_base64url, validate_p256_publ
 
 p = json.loads(sys.stdin.read())
 pub = validate_p256_public_key(p["public_key_b64u"])
-msg = challenge_message("recovery-proof", p["account_id"], 1, p["challenge_id"], p["nonce"])
+msg = challenge_message("recovery-proof", p["account_id"], 0, p["challenge_id"], p["nonce"])
 sig_ok = verify_p256_signature(pub, p["signature_b64u"], msg)
 w = validate_recovery_wrapper(p["wrapper"], 1)
 scalar = decode_base64url(p["scalar_b64u"], "scalar", 32)

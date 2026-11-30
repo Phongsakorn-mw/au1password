@@ -967,38 +967,152 @@ def run_tests():
                 assert sentinel not in log_text, f"Secret sentinel leaked in server logs: {sentinel[:8]}..."
 
         def test_username_recovery_challenge_parity_and_verify():
-            enrolled_acc = _new_account(base_url, username=f"rec_user_{secrets.token_hex(4)}")
+            # 1. Signup-enrolled account (account_version=1, recovery_generation=1)
+            signup_uname = f"SigEnr_{secrets.token_hex(4)}"
+            reg_st, reg_ch = _http_json(
+                f"{base_url}/api/auth/zk/registration-challenge",
+                "POST",
+                {"username": signup_uname},
+            )
+            assert reg_st == 200, f"registration-challenge failed ({reg_st})"
+            signup_key = ec.generate_private_key(ec.SECP256R1())
+            signup_salt = os.urandom(32)
+            signup_env, _, _ = encrypt_vault({"version": 1, "items": []}, password="SignEnr!Pass123", iterations=100_000)
+            su_reg_st, su_reg = _http_json(
+                f"{base_url}/api/auth/zk/register",
+                "POST",
+                {
+                    "username": signup_uname,
+                    "auth_salt_base64": base64.b64encode(signup_salt).decode("ascii"),
+                    "auth_proof_base64": base64.b64encode(derive_key("SignEnr!Pass123", signup_salt, 100_000)).decode("ascii"),
+                    "kdf_iterations": 100_000,
+                    "envelope": signup_env,
+                    "account_id": reg_ch["account_id"],
+                    "registration_challenge_id": reg_ch["challenge_id"],
+                    "recovery_public_key_base64url": _public_key(signup_key),
+                    "recovery_wrapper": _new_wrapper(1),
+                },
+            )
+            assert su_reg_st == 200, f"zk/register with recovery failed ({su_reg_st})"
+
+            # 2. Post-signup enrolled account (account_version=2, recovery_generation=1)
+            enrolled_acc = _new_account(base_url, username=f"RecUser_{secrets.token_hex(4)}")
             enroll_st, _, rec_priv = _enroll_recovery(base_url, enrolled_acc)
             assert enroll_st == 200
-            unenrolled_acc = _new_account(base_url, username=f"norec_user_{secrets.token_hex(4)}")
-            ghost_username = f"nonexistent_{secrets.token_hex(4)}"
 
-            c_real_status, c_real = _http_json(
-                f"{base_url}/api/recovery/challenge",
+            # 3. Rotated recovery account (account_version>=3, recovery_generation=2)
+            rotated_acc = _new_account(base_url, username=f"RotUser_{secrets.token_hex(4)}")
+            _, _, rot_key_1 = _enroll_recovery(base_url, rotated_acc)
+            rot_ch = _challenge(base_url, rotated_acc, "recovery_rotate", rotated_acc["headers"])
+            rot_key_2 = ec.generate_private_key(ec.SECP256R1())
+            rot_st, rot_res = _http_json(
+                f"{base_url}/api/recovery/rotate",
                 "POST",
-                {"username": enrolled_acc["username"], "purpose": "recovery"},
+                _signature_body(
+                    rot_ch,
+                    rot_key_2,
+                    {
+                        "expected_version": rotated_acc["version"],
+                        "expected_etag": rotated_acc["etag"],
+                        "new_recovery_public_key_base64url": _public_key(rot_key_2),
+                        "new_recovery_wrapper": _new_wrapper(2),
+                    },
+                ),
+                rotated_acc["headers"],
             )
-            c_un_status, c_un = _http_json(
-                f"{base_url}/api/recovery/challenge",
+            assert rot_st == 200 and rot_res["recovery_generation"] == 2
+
+            # 4. Backup-enrolled account (account_version>=4, recovery_generation=1)
+            backup_acc = _new_account(base_url, username=f"BakUser_{secrets.token_hex(4)}")
+            _, _, bak_rec_key = _enroll_recovery(base_url, backup_acc)
+            bak_code_0 = ec.generate_private_key(ec.SECP256R1())
+            bak_codes = [{"code_id": str(uuid.uuid4()), "public_key_base64url": _public_key(bak_code_0)}] + [
+                {"code_id": str(uuid.uuid4()), "public_key_base64url": _public_key(ec.generate_private_key(ec.SECP256R1()))}
+                for _ in range(9)
+            ]
+            bak_set_id = str(uuid.uuid4())
+            bst, bstage = _http_json(
+                f"{base_url}/api/backup-codes/stage",
                 "POST",
-                {"username": unenrolled_acc["username"], "purpose": "recovery"},
+                {"account_id": backup_acc["account_id"], "expected_version": backup_acc["version"], "expected_etag": backup_acc["etag"], "set_id": bak_set_id, "codes": bak_codes},
+                backup_acc["headers"],
             )
-            c_ghost1_status, c_ghost1 = _http_json(
-                f"{base_url}/api/recovery/challenge",
+            assert bst == 200
+            backup_acc["version"], backup_acc["etag"] = bstage["account_version"], bstage["account_etag"]
+            bch = _challenge(base_url, backup_acc, "backup_activate", backup_acc["headers"], set_id=bak_set_id, code_id=bak_codes[0]["code_id"])
+            act_st, _ = _http_json(
+                f"{base_url}/api/backup-codes/activate",
                 "POST",
-                {"username": ghost_username, "purpose": "recovery"},
+                _signature_body(bch, bak_code_0, {"set_id": bak_set_id, "code_id": bak_codes[0]["code_id"], "expected_version": backup_acc["version"], "expected_etag": backup_acc["etag"]}),
+                backup_acc["headers"],
             )
-            c_ghost2_status, c_ghost2 = _http_json(
-                f"{base_url}/api/recovery/challenge",
+            assert act_st == 200
+
+            # 5. Revoked recovery account
+            revoked_acc = _new_account(base_url, username=f"RevUser_{secrets.token_hex(4)}")
+            _enroll_recovery(base_url, revoked_acc)
+            rev_st, _ = _http_json(
+                f"{base_url}/api/recovery/revoke",
                 "POST",
-                {"username": ghost_username, "purpose": "recovery"},
+                {"account_id": revoked_acc["account_id"], "expected_version": revoked_acc["version"], "expected_etag": revoked_acc["etag"]},
+                revoked_acc["headers"],
             )
-            assert c_real_status == c_un_status == c_ghost1_status == c_ghost2_status == 200
-            assert set(c_real.keys()) == set(c_un.keys()) == set(c_ghost1.keys())
+            assert rev_st == 200
+
+            # 6. Unenrolled ZK account, 7. Legacy account, 8. Unknown username, 9. account_id queries
+            unenrolled_acc = _new_account(base_url, username=f"NoRecUser_{secrets.token_hex(4)}")
+            legacy_uname = f"LegUser_{secrets.token_hex(4)}"
+            leg_st, _ = _http_json(f"{base_url}/api/auth/register", "POST", {"username": legacy_uname, "password": "Legacy!Pass123"})
+            assert leg_st in (200, 201)
+            ghost_username = f"GhostUser_{secrets.token_hex(4)}"
+            unknown_acc_id = str(uuid.uuid4())
+
+            probes = [
+                ("signup", {"username": signup_uname, "purpose": "recovery"}),
+                ("post_signup", {"username": enrolled_acc["username"].lower(), "purpose": "recovery"}),
+                ("rotated", {"username": rotated_acc["username"].upper(), "purpose": "recovery"}),
+                ("backup", {"username": backup_acc["username"], "purpose": "recovery"}),
+                ("revoked", {"username": revoked_acc["username"], "purpose": "recovery"}),
+                ("unenrolled", {"username": unenrolled_acc["username"], "purpose": "recovery"}),
+                ("legacy", {"username": legacy_uname, "purpose": "recovery"}),
+                ("ghost1", {"username": ghost_username, "purpose": "recovery"}),
+                ("ghost2", {"username": ghost_username, "purpose": "recovery"}),
+                ("id_rotated", {"account_id": rotated_acc["account_id"], "purpose": "recovery"}),
+                ("id_unknown", {"account_id": unknown_acc_id, "purpose": "recovery"}),
+            ]
+            expected_keys = {"success", "purpose", "account_id", "challenge_id", "nonce_base64url", "expires_at", "message_base64url"}
+            results = {}
+            for label, payload in probes:
+                st, body = _http_json(f"{base_url}/api/recovery/challenge", "POST", payload)
+                assert st == 200, f"Probe {label} failed with {st}"
+                assert set(body.keys()) == expected_keys, f"Probe {label} leaked keys: {set(body.keys())}"
+                for forbidden in ("generation", "account_version", "account_etag"):
+                    assert forbidden not in body, f"Probe {label} leaked {forbidden}"
+                decoded_msg = _decode_b64u(body["message_base64url"])
+                msg_parts = decoded_msg.split(b"\x00", 3)
+                assert (
+                    len(msg_parts) == 4
+                    and msg_parts[0] == b"au1password/recovery-proof/v1"
+                    and len(msg_parts[3]) == 32
+                ), f"Unexpected message parts for {label}"
+                assert len(decoded_msg) == 136, f"Message byte length varied for {label}: {len(decoded_msg)}"
+                results[label] = body
+
+            c_real = results["post_signup"]
+            c_un = results["unenrolled"]
+            c_rev = results["revoked"]
+            c_leg = results["legacy"]
+            c_ghost1 = results["ghost1"]
+            c_ghost2 = results["ghost2"]
+
+            assert results["signup"]["account_id"] == reg_ch["account_id"]
             assert c_real["account_id"] == enrolled_acc["account_id"]
+            assert results["rotated"]["account_id"] == rotated_acc["account_id"]
+            assert results["backup"]["account_id"] == backup_acc["account_id"]
             assert c_ghost1["account_id"] == c_ghost2["account_id"]
-            assert c_ghost1["account_etag"] == c_ghost2["account_etag"]
             assert c_un["account_id"] != unenrolled_acc["account_id"], "Unenrolled account must mask real account_id with synthetic parity id"
+            assert c_rev["account_id"] != revoked_acc["account_id"], "Revoked account must mask real account_id with synthetic parity id"
+            assert c_leg["account_id"] != unknown_acc_id
 
             # Ghost signature fails closed with generic 401
             ghost_sig = _sign(rec_priv, _decode_b64u(c_ghost1["message_base64url"]))
@@ -1013,7 +1127,7 @@ def run_tests():
             )
             assert ghost_ver_st == 401
 
-            # Enrolled username challenge signs cleanly and retrieves recovery material
+            # Case-insensitive enrolled username challenge verifies and reveals metadata ONLY after proof
             real_sig = _sign(rec_priv, _decode_b64u(c_real["message_base64url"]))
             ver_st, ver_body = _http_json(
                 f"{base_url}/api/recovery/verify",
@@ -1025,11 +1139,58 @@ def run_tests():
                 },
             )
             assert ver_st == 200 and ver_body.get("recovery_token")
+            assert ver_body.get("account_version") == enrolled_acc["version"]
+            assert ver_body.get("account_etag") == enrolled_acc["etag"]
+            assert ver_body.get("recovery_generation") == 1
             mat_st, mat = _http_json(
                 f"{base_url}/api/recovery/material?account_id={urllib.parse.quote(ver_body['account_id'])}&expected_version={ver_body['account_version']}&expected_etag={urllib.parse.quote(ver_body['account_etag'])}",
                 headers={"Authorization": f"Bearer {ver_body['recovery_token']}"},
             )
             assert mat_st == 200 and mat.get("recovery_wrapper") and mat.get("envelope")
+
+            # account_id-only rotated challenge rejects stale key and accepts generation-2 key
+            id_rot_ch = results["id_rotated"]
+            stale_ver_st, _ = _http_json(
+                f"{base_url}/api/recovery/verify",
+                "POST",
+                {"account_id": id_rot_ch["account_id"], "challenge_id": id_rot_ch["challenge_id"], "signature_base64url": _sign(rot_key_1, _decode_b64u(id_rot_ch["message_base64url"]))},
+            )
+            assert stale_ver_st == 401, "Rotated account unexpectedly verified old key"
+            id_rot_ch2_st, id_rot_ch2 = _http_json(
+                f"{base_url}/api/recovery/challenge",
+                "POST",
+                {"account_id": rotated_acc["account_id"], "purpose": "recovery"},
+            )
+            assert id_rot_ch2_st == 200
+            rot_ver_st, rot_ver = _http_json(
+                f"{base_url}/api/recovery/verify",
+                "POST",
+                {"account_id": id_rot_ch2["account_id"], "challenge_id": id_rot_ch2["challenge_id"], "signature_base64url": _sign(rot_key_2, _decode_b64u(id_rot_ch2["message_base64url"]))},
+            )
+            assert rot_ver_st == 200 and rot_ver["recovery_generation"] == 2 and rot_ver["account_version"] == rot_res["account_version"]
+
+            # Case-insensitive ZK login & duplicate-case registration guard
+            log_st, log_upper = _http_json(
+                f"{base_url}/api/auth/zk/login",
+                "POST",
+                {
+                    "username": enrolled_acc["username"].upper(),
+                    "auth_proof_base64": base64.b64encode(enrolled_acc["auth_proof"]).decode("ascii"),
+                },
+            )
+            assert log_st == 200 and (log_upper.get("session_token") or log_upper.get("token")), f"Case-insensitive ZK login failed ({log_st})"
+            dup_st, _ = _http_json(
+                f"{base_url}/api/auth/zk/register",
+                "POST",
+                {
+                    "username": enrolled_acc["username"].lower(),
+                    "auth_salt_base64": base64.b64encode(signup_salt).decode("ascii"),
+                    "auth_proof_base64": base64.b64encode(enrolled_acc["auth_proof"]).decode("ascii"),
+                    "kdf_iterations": 100_000,
+                    "envelope": signup_env,
+                },
+            )
+            assert dup_st == 409, f"Case-variant duplicate registration unexpectedly succeeded ({dup_st})"
 
         for case_name, case_fn in (
             ("registration, signature verification, and recovery-scoped material access", test_registration_has_uuid_and_recovery_crypto_binding),

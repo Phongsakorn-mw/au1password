@@ -28,6 +28,93 @@
 
   const BADGE_ATTR = "data-au1-injected";
   let activeDropdown = null;
+  let afLang = "en";
+
+  const AU1_AF_I18N = {
+    en: {
+      autofilled_2fa: "Autofilled 2FA code: {code}",
+      autofilled_captcha: "Credentials filled! Please complete the human verification prompt.",
+      autofilled_item: "Autofilled {title}!",
+      requested_account: "Requested Account",
+      default_credentials: "credentials",
+      err_site_changed: "Active website changed before autofill",
+      err_no_fields: "No login fields found on page",
+      err_autofill_failed: "Autofill failed on page",
+      gen_password_btn: "⚡ Generate Password",
+      gen_user_btn: "👤 User",
+      gen_pw_filled: "Generated Strong Password & Filled",
+      gen_user_filled: "Generated Username: {user}",
+      update_pw_title: "Update Password in Au1Password?",
+      save_pw_title: "Save Password to Au1Password?",
+      update_btn: "Update",
+      save_btn: "Save",
+      never_btn: "Never",
+      no_username: "No username",
+      save_failed_prefix: "Save failed: {err}",
+      save_failed_default: "Failed to save password",
+      pw_saved: "Password Saved to Au1Password!"
+    },
+    th: {
+      autofilled_2fa: "กรอกรหัส 2FA แล้ว: {code}",
+      autofilled_captcha: "กรอกข้อมูลแล้ว! กรุณายืนยันตัวตน (CAPTCHA)",
+      autofilled_item: "กรอกข้อมูลสำหรับ {title} แล้ว!",
+      requested_account: "บัญชีที่เลือก",
+      default_credentials: "ข้อมูลเข้าสู่ระบบ",
+      err_site_changed: "เว็บไซต์เปลี่ยนแปลงก่อนทำการกรอกอัตโนมัติ",
+      err_no_fields: "ไม่พบช่องเข้าสู่ระบบบนหน้าเว็บนี้",
+      err_autofill_failed: "ไม่สามารถกรอกข้อมูลบนหน้านี้ได้",
+      gen_password_btn: "⚡ สุ่มรหัสผ่าน",
+      gen_user_btn: "👤 ชื่อผู้ใช้",
+      gen_pw_filled: "สุ่มรหัสผ่านที่ปลอดภัยและกรอกแล้ว",
+      gen_user_filled: "สุ่มชื่อผู้ใช้แล้ว: {user}",
+      update_pw_title: "อัปเดตรหัสผ่านใน Au1Password?",
+      save_pw_title: "บันทึกรหัสผ่านใน Au1Password?",
+      update_btn: "อัปเดต",
+      save_btn: "บันทึก",
+      never_btn: "ไม่ใช่ตอนนี้",
+      no_username: "ไม่มีชื่อผู้ใช้",
+      save_failed_prefix: "บันทึกไม่สำเร็จ: {err}",
+      save_failed_default: "ไม่สามารถบันทึกรหัสผ่านได้",
+      pw_saved: "บันทึกรหัสผ่านใน Au1Password แล้ว!"
+    }
+  };
+
+  function afT(key, vars = {}) {
+    const dict = AU1_AF_I18N[afLang] || AU1_AF_I18N.en;
+    let s = dict[key] || AU1_AF_I18N.en[key] || key;
+    for (const [k, v] of Object.entries(vars)) {
+      s = s.replaceAll(`{${k}}`, String(v));
+    }
+    return s;
+  }
+
+  function setAutofillLanguage(lang) {
+    if (lang === "th" || lang === "en") {
+      afLang = lang;
+    }
+  }
+
+  function syncAutofillLanguage() {
+    if (window.chrome?.storage?.local?.get) {
+      try {
+        chrome.storage.local.get("extLang", (data) => {
+          if (data && (data.extLang === "th" || data.extLang === "en")) {
+            afLang = data.extLang;
+          }
+        });
+      } catch (_) {}
+    }
+    if (window.chrome?.storage?.onChanged?.addListener) {
+      try {
+        chrome.storage.onChanged.addListener((changes, areaName) => {
+          if (areaName === "local" && changes && changes.extLang) {
+            setAutofillLanguage(changes.extLang.newValue);
+          }
+        });
+      } catch (_) {}
+    }
+  }
+  syncAutofillLanguage();
 
   // The A1P Monogram (A + 1 + P in Classic Tech Blue & White)
   const SHIELD_SVG = `
@@ -518,7 +605,7 @@
           visibleOtp.dispatchEvent(new Event("input", { bubbles: true }));
           visibleOtp.dispatchEvent(new Event("change", { bubbles: true }));
           filledAny = true;
-          showInlineToast(`Autofilled 2FA code: ${td.otp.slice(0, 3)} ${td.otp.slice(3)}`);
+          showInlineToast(afT("autofilled_2fa", { code: `${td.otp.slice(0, 3)} ${td.otp.slice(3)}` }));
           filledOtpToast = true;
         }
       }
@@ -531,10 +618,10 @@
     // Check for CAPTCHA
     const captchaFrame = document.querySelector('iframe[src*="recaptcha"], iframe[src*="turnstile"], iframe[src*="hcaptcha"], .g-recaptcha, .cf-turnstile');
     if (captchaFrame) {
-      showInlineToast("Credentials filled! Please complete the human verification prompt.");
+      showInlineToast(afT("autofilled_captcha"));
       captchaFrame.scrollIntoView({ behavior: "smooth", block: "center" });
     } else if (!filledOtpToast) {
-      showInlineToast(`Autofilled ${item.title || "credentials"}!`);
+      showInlineToast(afT("autofilled_item", { title: item.title || afT("default_credentials") }));
     }
     return true;
   }
@@ -592,24 +679,30 @@
 
   // Listen for background messages
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (msg.action === "setLanguage") {
+      setAutofillLanguage(msg.lang);
+      sendResponse({ success: true, lang: afLang });
+      return;
+    }
     if (msg.action === "fillCredentials") {
+      if (msg.lang === "th" || msg.lang === "en") setAutofillLanguage(msg.lang);
       const requestedHost = typeof msg.host === "string" ? msg.host.toLowerCase() : "";
       const currentHost = (window.location.hostname || "").toLowerCase();
       if (!requestedHost || requestedHost !== currentHost) {
-        sendResponse({ filled: false, error: "Active website changed before autofill" });
+        sendResponse({ filled: false, error: afT("err_site_changed") });
         return;
       }
 
-      Promise.resolve(fillAccount({ username: msg.username, password: msg.password, totp: msg.totp, title: "Requested Account" }))
+      Promise.resolve(fillAccount({ username: msg.username, password: msg.password, totp: msg.totp, title: afT("requested_account") }))
         .then((didFill) => {
           if (!didFill) {
-            sendResponse({ filled: false, error: "No login fields found on page" });
+            sendResponse({ filled: false, error: afT("err_no_fields") });
           } else {
             sendResponse({ filled: true });
           }
         })
         .catch(() => {
-          sendResponse({ filled: false, error: "Autofill failed on page" });
+          sendResponse({ filled: false, error: afT("err_autofill_failed") });
         });
       return true;
     }
@@ -685,7 +778,7 @@
     btnRow.style.gap = "6px";
 
     const btnGen = document.createElement("button");
-    btnGen.innerHTML = `⚡ Generate Password`;
+    btnGen.textContent = afT("gen_password_btn");
     Object.assign(btnGen.style, {
       flex: "1",
       padding: "7px 10px",
@@ -703,7 +796,7 @@
     });
 
     const btnUser = document.createElement("button");
-    btnUser.innerHTML = `👤 User`;
+    btnUser.textContent = afT("gen_user_btn");
     Object.assign(btnUser.style, {
       padding: "7px 10px",
       background: "#1e293b",
@@ -720,7 +813,7 @@
       const generated = generatePassword(20, true);
       fillGeneratedCredential(generated, targetInput, "password");
       closeDropdown();
-      showInlineToast("Generated Strong Password & Filled");
+      showInlineToast(afT("gen_pw_filled"));
     });
 
     btnUser.addEventListener("click", (e) => {
@@ -728,7 +821,7 @@
       const generated = generateUsername();
       fillGeneratedCredential(generated, targetInput, "username");
       closeDropdown();
-      showInlineToast(`Generated Username: ${generated}`);
+      showInlineToast(afT("gen_user_filled", { user: generated }));
     });
 
     btnRow.appendChild(btnGen);
@@ -815,8 +908,8 @@
     });
 
     const isUpdate = suggestion.actionType === "update";
-    const titleText = isUpdate ? "Update Password in Au1Password?" : "Save Password to Au1Password?";
-    const actionBtnText = isUpdate ? "Update" : "Save";
+    const titleText = afT(isUpdate ? "update_pw_title" : "save_pw_title");
+    const actionBtnText = afT(isUpdate ? "update_btn" : "save_btn");
 
     banner.innerHTML = `
       <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 8px;">
@@ -827,22 +920,22 @@
             <path d="M15 7.5H19.5C22 7.5 24 9.5 24 12C24 14.5 22 16.5 19.5 16.5H15" stroke="#3B82F6" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
             <path d="M11 17.5H15" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round"/>
           </svg>
-          <span style="font-size: 13px; font-weight: 700; color: #f4f4f5;">${titleText}</span>
+          <span style="font-size: 13px; font-weight: 700; color: #f4f4f5;">${escapeHtml(titleText)}</span>
         </div>
         <button id="btnDismissAu1Save" style="background: transparent; border: none; color: #64748b; font-size: 16px; cursor: pointer; padding: 0 4px;">&times;</button>
       </div>
 
       <div style="font-size: 12px; color: #94a3b8; margin-bottom: 12px; line-height: 1.4;">
-        <div style="color: #cbd5e1; font-weight: 600;">${escapeHtml(suggestion.username || "No username")}</div>
+        <div style="color: #cbd5e1; font-weight: 600;">${escapeHtml(suggestion.username || afT("no_username"))}</div>
         <div style="font-size: 11px; color: #64748b;">${escapeHtml(suggestion.host)}</div>
       </div>
 
       <div style="display: flex; gap: 8px;">
         <button id="btnConfirmAu1Save" style="flex: 1; padding: 7px 12px; background: #3b82f6; border: none; color: #ffffff; border-radius: 6px; font-size: 12px; font-weight: 700; cursor: pointer;">
-          ${actionBtnText}
+          ${escapeHtml(actionBtnText)}
         </button>
         <button id="btnIgnoreAu1Save" style="padding: 7px 12px; background: #131622; border: 1px solid #1e2638; color: #94a3b8; border-radius: 6px; font-size: 12px; cursor: pointer;">
-          Never
+          ${escapeHtml(afT("never_btn"))}
         </button>
       </div>
     `;
@@ -871,17 +964,18 @@
 
       chrome.runtime.sendMessage({ action: "saveItem", item: itemToSave }, (resp) => {
         if (chrome.runtime.lastError || !resp || !resp.success) {
-          const errMsg = chrome.runtime.lastError?.message || resp?.error || "Failed to save password";
-          showInlineToast(`Save failed: ${errMsg}`, true);
+          const errMsg = chrome.runtime.lastError?.message || resp?.error || afT("save_failed_default");
+          showInlineToast(afT("save_failed_prefix", { err: errMsg }), true);
           return;
         }
+        const savedText = afT("pw_saved");
         banner.innerHTML = `
           <div style="display: flex; align-items: center; gap: 8px; color: #3b82f6; font-weight: 700; font-size: 12.5px; padding: 4px 0;">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#3b82f6" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-            <span>Password Saved to Au1Password!</span>
+            <span>${escapeHtml(savedText)}</span>
           </div>
         `;
-        showInlineToast("Password Saved to Au1Password!");
+        showInlineToast(savedText);
         setTimeout(() => banner.remove(), 2200);
       });
     });
