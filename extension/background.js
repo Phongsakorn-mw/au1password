@@ -1,5 +1,135 @@
-// Au1Password Chrome Extension - Background Service Worker
+// Au1Password Chrome Extension - Zero-Knowledge MV3 Background Service Worker
+if (typeof Au1Crypto === "undefined" && typeof importScripts === "function") {
+  importScripts("scripts/crypto.js");
+}
+
 const DEFAULT_SERVER_URL = "https://au1password.onrender.com";
+const AUTO_LOCK_ALARM_NAME = "au1_auto_lock";
+const DEFAULT_AUTO_LOCK_MINS = 15;
+const ALLOWED_AUTO_LOCK_MINS = new Set([0, 5, 15, 30, 60]);
+const USERNAME_PATTERN = /^[a-zA-Z0-9_.-]{3,32}$/;
+const MAX_CONFLICT_RETRIES = 2;
+const PENDING_SAVE_TTL_MS = 60_000;
+const PENDING_UNLOCK_TTL_MS = 5 * 60_000;
+const POPUP_ONLY_ACTIONS = new Set([
+  "lock",
+  "register",
+  "unlock",
+  "verify2faAndDecrypt",
+  "useBackupCodeAndDecrypt",
+  "getRecoveryState",
+  "enrollRecovery",
+  "rotateRecovery",
+  "revokeRecovery",
+  "stageBackupCodes",
+  "activateBackupCodes",
+  "cancelBackupCodes",
+  "startRecoveryRestore",
+  "completeRecoveryRestore",
+  "cancelRecoveryRestore",
+  "generateRecoveryKeyPair",
+  "getItems",
+  "deleteItem",
+  "setServerUrl",
+  "setAutoLockMins",
+  "getSyncStatus",
+  "syncPush",
+  "syncPull",
+  "autofill"
+]);
+
+const VAULT_SESSION_SECRET_KEYS = [
+  "vaultKeyB64",
+  "encryptedEnvelope",
+  "vaultEtag",
+  "vaultSessionToken",
+  "autoLockDeadline",
+  "lastUsername",
+  "vaultAccountId",
+  "lockState",
+  "lastLockReason"
+];
+
+const SESSION_SECRET_KEYS = [
+  ...VAULT_SESSION_SECRET_KEYS,
+  "pendingLoginSaves",
+  "pendingUnlockTab"
+];
+
+// Ephemeral RAM state (wiped on MV3 SW suspension; re-hydrated from chrome.storage.session)
+let extensionSessionToken = null;
+let inMemoryVault = null;
+let inMemoryKey = null;
+let inMemoryEnvelope = null;
+let inMemoryEtag = null;
+let inMemoryAutoLockDeadline = null;
+let inMemoryUsername = "";
+let inMemoryAccountId = null;
+let unlockInFlight = false;
+let inMemoryRecoveryContext = null;
+let unlockPopupWindowId = null;
+
+function zeroBytesArray(arr) {
+  if (arr && typeof arr.fill === "function") {
+    try { arr.fill(0); } catch (_) {}
+  }
+}
+
+function wipeInMemoryRecoveryContext() {
+  if (inMemoryRecoveryContext?.replacementKey?.scalarBytes) {
+    zeroBytesArray(inMemoryRecoveryContext.replacementKey.scalarBytes);
+  }
+  inMemoryRecoveryContext = null;
+}
+
+// Enforce TRUSTED_CONTEXTS so content scripts can never read chrome.storage.session
+function enforceSessionAccessLevel() {
+  try {
+    const res = chrome.storage?.session?.setAccessLevel?.({ accessLevel: "TRUSTED_CONTEXTS" });
+    if (res && typeof res.catch === "function") {
+      res.catch(() => {});
+    }
+  } catch (e) {
+    // Ignore in environments without setAccessLevel
+  }
+}
+
+enforceSessionAccessLevel();
+
+function setLockBadge(locked) {
+  try {
+    chrome.action?.setBadgeText?.({ text: locked ? "Locked" : "" });
+  } catch (e) {
+    // Ignore in restricted contexts
+  }
+}
+
+async function sessionGet(keys) {
+  if (!chrome.storage?.session) return {};
+  try {
+    return (await chrome.storage.session.get(keys)) || {};
+  } catch (e) {
+    return {};
+  }
+}
+
+async function sessionSet(values) {
+  if (!chrome.storage?.session) return;
+  try {
+    await chrome.storage.session.set(values);
+  } catch (e) {
+    // Ignore storage errors in restricted contexts
+  }
+}
+
+async function sessionRemove(keys) {
+  if (!chrome.storage?.session) return;
+  try {
+    await chrome.storage.session.remove(keys);
+  } catch (e) {
+    // Ignore storage errors in restricted contexts
+  }
+}
 
 async function getServerUrl() {
   try {
@@ -15,12 +145,26 @@ async function getServerUrl() {
   return DEFAULT_SERVER_URL;
 }
 
+async function getAutoLockMins() {
+  try {
+    if (chrome.storage?.local) {
+      const data = await chrome.storage.local.get("autoLockMins");
+      const val = Number(data?.autoLockMins);
+      if (Number.isInteger(val) && ALLOWED_AUTO_LOCK_MINS.has(val)) {
+        return val;
+      }
+    }
+  } catch (e) {
+    // Ignore storage errors
+  }
+  return DEFAULT_AUTO_LOCK_MINS;
+}
+
 async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetchWithTimeout(url, { ...options, signal: controller.signal });
-    return res;
+    return await fetch(url, { ...options, signal: controller.signal });
   } catch (err) {
     if (err.name === "AbortError") {
       throw new Error("Connection timed out (server may be waking up, please retry)");
@@ -31,38 +175,21 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
   }
 }
 
-let extensionSessionToken = null;
-
-// Persistent Session Token Manager (Survives MV3 Service Worker Inactivity Termination)
-async function getSessionToken() {
-  if (extensionSessionToken) return extensionSessionToken;
+async function readJsonSafe(res) {
   try {
-    if (chrome.storage?.session) {
-      const data = await chrome.storage.session.get("vaultSessionToken");
-      if (data && data.vaultSessionToken) {
-        extensionSessionToken = data.vaultSessionToken;
-        return extensionSessionToken;
-      }
-    }
+    return await res.json();
   } catch (e) {
-    // Ignore storage errors in restricted contexts
+    return {};
   }
-  return extensionSessionToken;
 }
 
-async function setSessionToken(token) {
-  extensionSessionToken = token;
-  try {
-    if (chrome.storage?.session) {
-      if (token) {
-        await chrome.storage.session.set({ vaultSessionToken: token });
-      } else {
-        await chrome.storage.session.remove("vaultSessionToken");
-      }
-    }
-  } catch (e) {
-    // Ignore storage errors in restricted contexts
+async function getSessionToken() {
+  if (extensionSessionToken) return extensionSessionToken;
+  const data = await sessionGet("vaultSessionToken");
+  if (data && data.vaultSessionToken) {
+    extensionSessionToken = data.vaultSessionToken;
   }
+  return extensionSessionToken;
 }
 
 async function getAuthHeaders(extra = {}) {
@@ -75,7 +202,338 @@ async function getAuthHeaders(extra = {}) {
   return h;
 }
 
-// Strict hostname extractor (RFC standard)
+function isExtensionInternalSender(sender) {
+  if (!chrome.runtime?.id || sender?.id !== chrome.runtime.id || typeof sender.url !== "string") {
+    return false;
+  }
+  try {
+    const senderUrl = new URL(sender.url);
+    return senderUrl.protocol === "chrome-extension:" && senderUrl.host === chrome.runtime.id;
+  } catch (e) {
+    return false;
+  }
+}
+
+function clearAutoLockAlarm() {
+  try {
+    const res = chrome.alarms?.clear?.(AUTO_LOCK_ALARM_NAME);
+    if (res && typeof res.catch === "function") {
+      res.catch(() => {});
+    }
+  } catch (e) {
+    // Ignore in mocks without alarms
+  }
+}
+
+async function refreshAutoLock(minsOverride) {
+  const mins = minsOverride !== undefined ? minsOverride : await getAutoLockMins();
+  const deadline = mins > 0 ? Date.now() + mins * 60_000 : 0;
+  inMemoryAutoLockDeadline = deadline;
+  await sessionSet({ autoLockDeadline: deadline });
+
+  if (mins > 0) {
+    try {
+      chrome.alarms?.create?.(AUTO_LOCK_ALARM_NAME, { delayInMinutes: mins });
+    } catch (e) {
+      // Ignore in restricted contexts
+    }
+  } else {
+    clearAutoLockAlarm();
+  }
+  return deadline;
+}
+
+async function clearSessionSecrets(reason = "locked", { preservePendingFlows = false } = {}) {
+  extensionSessionToken = null;
+  inMemoryVault = null;
+  inMemoryKey = null;
+  inMemoryEnvelope = null;
+  inMemoryEtag = null;
+  inMemoryAutoLockDeadline = null;
+  inMemoryUsername = "";
+  inMemoryAccountId = null;
+  if (!preservePendingFlows) {
+    unlockPopupWindowId = null;
+  }
+  wipeInMemoryRecoveryContext();
+
+  clearAutoLockAlarm();
+  await sessionRemove(preservePendingFlows ? VAULT_SESSION_SECRET_KEYS : SESSION_SECRET_KEYS);
+
+  if (reason === "auto_locked" || reason === "key_rotated") {
+    await sessionSet({
+      lockState: reason === "auto_locked" ? "auto_locked" : "locked",
+      lastLockReason: reason
+    });
+  }
+  setLockBadge(true);
+}
+
+async function performLock({ reason = "locked", notifyServer = true } = {}) {
+  let lockRequest = null;
+  if (notifyServer) {
+    const [token, serverUrl] = await Promise.all([getSessionToken(), getServerUrl()]);
+    if (token) {
+      lockRequest = {
+        url: `${serverUrl}/api/vault/lock`,
+        options: {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+            "X-Vault-Token": token
+          }
+        }
+      };
+    }
+  }
+
+  await clearSessionSecrets(reason);
+
+  if (lockRequest) {
+    try {
+      await fetchWithTimeout(lockRequest.url, lockRequest.options);
+    } catch (e) {
+      // Local lock is authoritative if server notification fails.
+    }
+  }
+}
+
+async function commitUnlockedSession({
+  vault,
+  key,
+  rawKeyB64,
+  envelope,
+  etag,
+  token,
+  username,
+  accountId
+}) {
+  inMemoryVault = vault;
+  inMemoryKey = key;
+  inMemoryEnvelope = envelope;
+  inMemoryEtag = etag || null;
+  extensionSessionToken = token || null;
+  inMemoryUsername = username || "";
+  inMemoryAccountId = accountId || null;
+
+  const mins = await getAutoLockMins();
+  const deadline = mins > 0 ? Date.now() + mins * 60_000 : 0;
+  inMemoryAutoLockDeadline = deadline;
+
+  const sessionPayload = {
+    vaultKeyB64: rawKeyB64,
+    encryptedEnvelope: envelope,
+    vaultEtag: etag || null,
+    autoLockDeadline: deadline,
+    lockState: "unlocked",
+    lastUsername: inMemoryUsername,
+    vaultAccountId: inMemoryAccountId
+  };
+  if (token) {
+    sessionPayload.vaultSessionToken = token;
+  }
+
+  await sessionRemove(["lastLockReason", "vaultSessionToken"]);
+  await sessionSet(sessionPayload);
+
+  if (mins > 0) {
+    try {
+      chrome.alarms?.create?.(AUTO_LOCK_ALARM_NAME, { delayInMinutes: mins });
+    } catch (e) {
+      // Ignore in restricted contexts
+    }
+  } else {
+    clearAutoLockAlarm();
+  }
+  setLockBadge(false);
+}
+
+async function persistUpdatedVault(vault, envelope, etag) {
+  inMemoryVault = vault;
+  inMemoryEnvelope = envelope;
+  inMemoryEtag = etag || null;
+  await sessionSet({
+    encryptedEnvelope: envelope,
+    vaultEtag: inMemoryEtag
+  });
+  await refreshAutoLock();
+}
+
+function isDeadlineExpired(deadline) {
+  if (deadline === undefined || deadline === null || typeof deadline !== "number") {
+    return true;
+  }
+  return deadline > 0 && Date.now() >= deadline;
+}
+
+/**
+ * Ensure the extension holds an active decrypted vault in SW RAM,
+ * transparently re-hydrating from chrome.storage.session after MV3 SW suspension.
+ */
+async function ensureUnlockedSession({ refreshTimer = true } = {}) {
+  if (inMemoryVault && inMemoryKey && inMemoryEnvelope) {
+    if (isDeadlineExpired(inMemoryAutoLockDeadline)) {
+      await performLock({ reason: "auto_locked", notifyServer: true });
+      throw new Error("Vault is locked");
+    }
+    if (refreshTimer) {
+      await refreshAutoLock();
+    }
+    return {
+      vault: inMemoryVault,
+      key: inMemoryKey,
+      envelope: inMemoryEnvelope,
+      etag: inMemoryEtag,
+      username: inMemoryUsername,
+      accountId: inMemoryAccountId
+    };
+  }
+
+  const data = await sessionGet([
+    "vaultKeyB64",
+    "encryptedEnvelope",
+    "vaultEtag",
+    "vaultSessionToken",
+    "autoLockDeadline",
+    "lockState",
+    "lastUsername",
+    "vaultAccountId"
+  ]);
+
+  if (!data.vaultKeyB64 || !data.encryptedEnvelope || data.lockState !== "unlocked") {
+    throw new Error("Vault is locked");
+  }
+
+  if (isDeadlineExpired(data.autoLockDeadline)) {
+    await performLock({ reason: "auto_locked", notifyServer: true });
+    throw new Error("Vault is locked");
+  }
+
+  const key = await Au1Crypto.importVaultKeyFromB64(data.vaultKeyB64, false);
+  const { vault } = await Au1Crypto.decryptVaultEnvelope(data.encryptedEnvelope, key);
+
+  inMemoryKey = key;
+  inMemoryVault = vault;
+  inMemoryEnvelope = data.encryptedEnvelope;
+  inMemoryEtag = data.vaultEtag || null;
+  inMemoryAutoLockDeadline = data.autoLockDeadline;
+  extensionSessionToken = data.vaultSessionToken || null;
+  inMemoryUsername = data.lastUsername || "";
+  inMemoryAccountId = data.vaultAccountId || null;
+
+  if (refreshTimer) {
+    await refreshAutoLock();
+  }
+
+  return {
+    vault: inMemoryVault,
+    key: inMemoryKey,
+    envelope: inMemoryEnvelope,
+    etag: inMemoryEtag,
+    username: inMemoryUsername,
+    accountId: inMemoryAccountId
+  };
+}
+
+async function refreshAutoLockIfUnlocked() {
+  if (inMemoryKey && inMemoryVault && !isDeadlineExpired(inMemoryAutoLockDeadline)) {
+    await refreshAutoLock();
+    return;
+  }
+  const data = await sessionGet(["vaultKeyB64", "lockState", "autoLockDeadline"]);
+  if (data.vaultKeyB64 && data.lockState === "unlocked" && !isDeadlineExpired(data.autoLockDeadline)) {
+    await refreshAutoLock();
+  }
+}
+
+// Startup & Alarm Lifecycle Listeners
+if (chrome.runtime?.onStartup?.addListener) {
+  chrome.runtime.onStartup.addListener(() => {
+    clearSessionSecrets("locked").catch(() => {});
+  });
+}
+
+if (chrome.alarms?.onAlarm?.addListener) {
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm && alarm.name === AUTO_LOCK_ALARM_NAME) {
+      performLock({ reason: "auto_locked", notifyServer: true }).catch(() => {});
+    }
+  });
+}
+
+if (chrome.tabs?.onRemoved?.addListener) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    wipePendingLoginSaveForTab(tabId).catch(() => {});
+  });
+}
+
+if (chrome.tabs?.onUpdated?.addListener) {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (!changeInfo || changeInfo.status !== "complete") return;
+    handleTabNavigationComplete(tabId, tab).catch(() => {});
+  });
+}
+
+if (chrome.windows?.onRemoved?.addListener) {
+  chrome.windows.onRemoved.addListener((winId) => {
+    if (unlockPopupWindowId === winId) {
+      unlockPopupWindowId = null;
+    }
+  });
+}
+
+// URL & Domain Validation Helpers
+function isLoopbackHost(hostname) {
+  const hostLower = String(hostname || "").toLowerCase();
+  return hostLower === "localhost" || hostLower === "127.0.0.1" || hostLower === "[::1]";
+}
+
+function isLoopbackServerUrl(urlStr) {
+  try {
+    return isLoopbackHost(new URL(urlStr).hostname);
+  } catch (e) {
+    return false;
+  }
+}
+
+function validateServerUrlInput(rawInput) {
+  const input = rawInput === undefined || rawInput === null
+    ? DEFAULT_SERVER_URL
+    : String(rawInput);
+  const rawTrimmed = input.trim();
+  if (!rawTrimmed || !/^https?:\/\//i.test(rawTrimmed)) {
+    return {
+      ok: false,
+      error: "Invalid server URL: must start with https:// (or http:// for localhost, 127.0.0.1, or [::1])"
+    };
+  }
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(rawTrimmed);
+  } catch (e) {
+    return { ok: false, error: "Invalid server URL format" };
+  }
+  if (parsedUrl.username || parsedUrl.password) {
+    return { ok: false, error: "Server URL must not include credentials" };
+  }
+  if (parsedUrl.search || parsedUrl.hash || rawTrimmed.includes("?") || rawTrimmed.includes("#")) {
+    return { ok: false, error: "Server URL must not include query parameters or fragments" };
+  }
+  const hostLower = (parsedUrl.hostname || "").toLowerCase();
+  if (!hostLower) {
+    return { ok: false, error: "Server URL must include a valid hostname" };
+  }
+  if (parsedUrl.protocol !== "https:" && !(parsedUrl.protocol === "http:" && isLoopbackHost(hostLower))) {
+    return {
+      ok: false,
+      error: "Unsupported protocol: use https:// for remote servers (http:// is allowed only for localhost, 127.0.0.1, or [::1])"
+    };
+  }
+  const cleanPath = parsedUrl.pathname.replace(/\/+$/, "");
+  return { ok: true, serverUrl: `${parsedUrl.origin}${cleanPath}` };
+}
+
 function extractDomainHostname(urlStr) {
   try {
     if (!urlStr) return "";
@@ -87,398 +545,2137 @@ function extractDomainHostname(urlStr) {
   }
 }
 
-// Strict domain matching (Prevent loose substring and phishing cross-domain matches)
 function domainMatches(itemUrl, targetHost) {
   const itemHost = extractDomainHostname(itemUrl);
   if (!itemHost || !targetHost) return false;
-  if (itemHost === targetHost) return true;
-  // Subdomain matching: e.g. login.live.com matches live.com or vice-versa
-  if (itemHost.endsWith("." + targetHost) || targetHost.endsWith("." + itemHost)) return true;
-  return false;
+  return itemHost === targetHost;
 }
 
-chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-  // Wrap async execution inside an immediately-invoked function expression
-  (async () => {
+function itemMatchesHost(item, targetHost) {
+  if (!item || !targetHost) return false;
+  if (domainMatches(item.url, targetHost)) return true;
+  if (Array.isArray(item.urls) && item.urls.some(url => domainMatches(url, targetHost))) return true;
+  return Boolean(typeof item.rpId === "string" && item.rpId.toLowerCase() === targetHost);
+}
+
+function unsupportedZkResponse(serverUrl) {
+  return {
+    success: false,
+    unsupported_zk_server: true,
+    serverUrl,
+    error: "This server does not support Zero-Knowledge E2EE endpoints (/api/auth/zk/*). Upgrade the backend or switch servers."
+  };
+}
+
+function getTabById(tabId) {
+  return new Promise((resolve) => {
+    if (!chrome.tabs?.get) return resolve(null);
+    let settled = false;
+    const done = (tab) => {
+      if (settled) return;
+      settled = true;
+      resolve(tab || null);
+    };
+    try {
+      const ret = chrome.tabs.get(tabId, (tab) => {
+        if (chrome.runtime?.lastError) return done(null);
+        done(tab);
+      });
+      if (ret && typeof ret.then === "function") {
+        ret.then(done, () => done(null));
+      }
+    } catch (_) {
+      done(null);
+    }
+  });
+}
+
+function getActiveTabInCurrentWindow() {
+  return new Promise((resolve, reject) => {
+    if (!chrome.tabs?.query) return reject(new Error("Tab query API unavailable"));
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      if (chrome.runtime?.lastError) {
+        return reject(new Error(chrome.runtime.lastError.message || "Failed to query active tab"));
+      }
+      resolve(tabs?.[0] || null);
+    });
+  });
+}
+
+function resolveVerifiedTabContext(sender, requestedHost = "") {
+  if (sender?.id && chrome.runtime?.id && sender.id !== chrome.runtime.id) {
+    return { ok: false, error: "External extension sender rejected" };
+  }
+  const tabId = sender?.tab?.id;
+  if (tabId === undefined || tabId === null || typeof tabId !== "number" || !Number.isInteger(tabId) || tabId < 0) {
+    return { ok: false, error: "Missing sender tab id" };
+  }
+  const resolved = resolveVerifiedSenderHost(sender, requestedHost);
+  if (!resolved.ok) return resolved;
+  if (resolved.isExtensionInternal) {
+    return { ok: false, error: "Tab page sender required" };
+  }
+  let tabUrl;
+  try {
+    tabUrl = new URL(sender.tab.url);
+  } catch (_) {
+    return { ok: false, error: "Invalid tab URL" };
+  }
+  if (tabUrl.protocol !== "http:" && tabUrl.protocol !== "https:") {
+    return { ok: false, error: "Unsupported tab protocol" };
+  }
+  return {
+    ok: true,
+    tabId,
+    windowId: sender.tab.windowId,
+    origin: tabUrl.origin,
+    host: resolved.host,
+    tabUrl: tabUrl.href
+  };
+}
+
+async function readPendingLoginSaves() {
+  const data = await sessionGet("pendingLoginSaves");
+  const rawMap = data?.pendingLoginSaves && typeof data.pendingLoginSaves === "object"
+    ? data.pendingLoginSaves
+    : {};
+  const now = Date.now();
+  const cleanMap = {};
+  let pruned = false;
+  for (const [k, entry] of Object.entries(rawMap)) {
+    if (
+      entry &&
+      typeof entry === "object" &&
+      typeof entry.origin === "string" &&
+      typeof entry.password === "string" &&
+      Number(entry.expiresAt) > now
+    ) {
+      cleanMap[k] = entry;
+    } else {
+      pruned = true;
+    }
+  }
+  if (pruned) {
+    await writePendingLoginSaves(cleanMap);
+  }
+  return cleanMap;
+}
+
+async function writePendingLoginSaves(map) {
+  if (!map || Object.keys(map).length === 0) {
+    await sessionRemove(["pendingLoginSaves"]);
+  } else {
+    await sessionSet({ pendingLoginSaves: map });
+  }
+}
+
+async function wipePendingLoginSaveForTab(tabId) {
+  const key = String(tabId);
+  const map = await readPendingLoginSaves();
+  if (Object.prototype.hasOwnProperty.call(map, key)) {
+    delete map[key];
+    await writePendingLoginSaves(map);
+  }
+}
+
+async function handleTabNavigationComplete(tabId, tab) {
+  const map = await readPendingLoginSaves();
+  const entry = map[String(tabId)];
+  if (!entry) return;
+  let currentOrigin = "";
+  try {
+    currentOrigin = tab?.url ? new URL(tab.url).origin : "";
+  } catch (_) {
+    currentOrigin = "";
+  }
+  if (!currentOrigin || currentOrigin !== entry.origin) return;
+  if (typeof chrome.tabs?.sendMessage === "function") {
+    try {
+      chrome.tabs.sendMessage(tabId, { action: "checkPendingLoginSave" }, () => {
+        void chrome.runtime?.lastError;
+      });
+    } catch (_) {}
+  }
+}
+
+async function isNeverSaveOrigin(origin) {
+  if (!origin || !chrome.storage?.local) return false;
+  try {
+    const data = await chrome.storage.local.get("neverSaveOrigins");
+    return Boolean(data?.neverSaveOrigins && data.neverSaveOrigins[origin] === true);
+  } catch (_) {
+    return false;
+  }
+}
+
+async function markNeverSaveOrigin(origin) {
+  if (!origin || !chrome.storage?.local) return;
+  const data = await chrome.storage.local.get("neverSaveOrigins");
+  const existing = data?.neverSaveOrigins && typeof data.neverSaveOrigins === "object"
+    ? { ...data.neverSaveOrigins }
+    : {};
+  existing[origin] = true;
+  await chrome.storage.local.set({ neverSaveOrigins: existing });
+}
+
+async function buildSafePendingMetadata(entry) {
+  const fallbackTitle = entry.host ? entry.host.charAt(0).toUpperCase() + entry.host.slice(1) : "Account";
+  try {
+    const session = await ensureUnlockedSession({ refreshTimer: false });
+    const suggestion = buildLoginSuggestion(
+      session.vault?.items,
+      { username: entry.username, password: entry.password },
+      entry.host
+    );
+    if (!suggestion) {
+      return { alreadySaved: true, locked: false };
+    }
+    return {
+      alreadySaved: false,
+      locked: false,
+      eligible: true,
+      actionType: suggestion.actionType,
+      host: entry.host,
+      username: entry.username,
+      title: suggestion.title
+    };
+  } catch (_) {
+    return {
+      alreadySaved: false,
+      locked: true,
+      eligible: true,
+      actionType: "new",
+      host: entry.host,
+      username: entry.username,
+      title: fallbackTitle
+    };
+  }
+}
+
+async function openUnlockPopupForTab(tabCtx) {
+  if (tabCtx.windowId === undefined || tabCtx.windowId === null) {
+    throw new Error("Missing sender tab windowId");
+  }
+  const now = Date.now();
+  const prevPending = (await sessionGet("pendingUnlockTab"))?.pendingUnlockTab;
+  const existingWinId = unlockPopupWindowId || prevPending?.popupWindowId || null;
+
+  const pendingUnlock = {
+    tabId: tabCtx.tabId,
+    windowId: tabCtx.windowId,
+    origin: tabCtx.origin,
+    host: tabCtx.host,
+    createdAt: now,
+    expiresAt: now + PENDING_UNLOCK_TTL_MS,
+    popupWindowId: null
+  };
+  await sessionSet({ pendingUnlockTab: pendingUnlock });
+
+  if (typeof chrome.windows?.update === "function") {
+    try { await chrome.windows.update(tabCtx.windowId, { focused: true }); } catch (_) {}
+  }
+
+  if (typeof chrome.action?.openPopup === "function") {
+    try {
+      await chrome.action.openPopup({ windowId: tabCtx.windowId });
+      pendingUnlock.launchedVia = "action_popup";
+      await sessionSet({ pendingUnlockTab: pendingUnlock });
+      return { success: true, launchedVia: "action_popup" };
+    } catch (_) {
+      // Fallback to single tracked popup window below
+    }
+  }
+
+  if (existingWinId && typeof chrome.windows?.get === "function") {
+    try {
+      await chrome.windows.get(existingWinId);
+      if (prevPending?.tabId === tabCtx.tabId && typeof chrome.windows?.update === "function") {
+        await chrome.windows.update(existingWinId, { focused: true });
+        unlockPopupWindowId = existingWinId;
+        pendingUnlock.popupWindowId = existingWinId;
+        await sessionSet({ pendingUnlockTab: pendingUnlock });
+        return { success: true, launchedVia: "popup_window" };
+      }
+      if (typeof chrome.windows?.remove === "function") {
+        await chrome.windows.remove(existingWinId).catch(() => {});
+      }
+    } catch (_) {
+      // Existing popup window no longer open
+    }
+  }
+
+  if (typeof chrome.windows?.create !== "function") {
+    throw new Error("Extension popup launcher is unavailable");
+  }
+
+  const relPath = `popup/popup.html?from=dropdown&tabId=${encodeURIComponent(tabCtx.tabId)}`;
+  const popupUrl = typeof chrome.runtime?.getURL === "function"
+    ? chrome.runtime.getURL(relPath)
+    : `chrome-extension://${chrome.runtime.id}/${relPath}`;
+
+  const win = await chrome.windows.create({
+    url: popupUrl,
+    type: "popup",
+    width: 400,
+    height: 640,
+    focused: true
+  });
+  if (!win?.id) {
+    throw new Error("Failed to open unlock popup window");
+  }
+  unlockPopupWindowId = win.id;
+  pendingUnlock.popupWindowId = win.id;
+  await sessionSet({ pendingUnlockTab: pendingUnlock });
+  return { success: true, launchedVia: "popup_window" };
+}
+
+async function notifyPendingUnlockTab() {
+  try {
+    const data = await sessionGet(["pendingUnlockTab"]);
+    const pending = data?.pendingUnlockTab;
+    if (!pending) return;
+    await sessionRemove(["pendingUnlockTab"]);
+    const popupWinId = pending.popupWindowId || unlockPopupWindowId;
+    unlockPopupWindowId = null;
+
+    if (pending.expiresAt && Date.now() <= pending.expiresAt && pending.tabId) {
+      let sameOrigin = true;
+      if (typeof chrome.tabs?.get === "function") {
+        const tab = await getTabById(pending.tabId);
+        let tabOrigin = "";
+        try {
+          tabOrigin = tab?.url ? new URL(tab.url).origin : "";
+        } catch (_) {
+          tabOrigin = "";
+        }
+        sameOrigin = Boolean(tabOrigin && tabOrigin === pending.origin);
+      }
+      if (sameOrigin && typeof chrome.tabs?.sendMessage === "function") {
+        try {
+          chrome.tabs.sendMessage(pending.tabId, { action: "vaultUnlocked" }, () => {
+            void chrome.runtime?.lastError;
+          });
+        } catch (_) {}
+      }
+    }
+
+    if (popupWinId && typeof chrome.windows?.remove === "function") {
+      try { await chrome.windows.remove(popupWinId); } catch (_) {}
+    }
+    if (popupWinId && pending.windowId && typeof chrome.windows?.update === "function") {
+      try { await chrome.windows.update(pending.windowId, { focused: true }); } catch (_) {}
+    }
+  } catch (_) {}
+}
+
+function resolveVerifiedSenderHost(sender, requestedHost = "") {
+  const requested = String(requestedHost || "").toLowerCase().trim();
+  const reqHost = extractDomainHostname(requested) || requested;
+  const isExtensionInternal = Boolean(sender?.url && sender.url.startsWith("chrome-extension://"));
+
+  if (isExtensionInternal) {
+    return {
+      ok: true,
+      isExtensionInternal: true,
+      host: extractDomainHostname(reqHost) || reqHost
+    };
+  }
+
+  if (!(sender && sender.tab && sender.tab.url)) {
+    return { ok: false, error: "Missing sender tab URL" };
+  }
+
+  let tabUrl;
+  try {
+    tabUrl = new URL(sender.tab.url);
+  } catch (e) {
+    return { ok: false, error: "Invalid tab URL" };
+  }
+
+  const tabHost = (tabUrl.hostname || "").toLowerCase().trim();
+  if (!tabHost) {
+    return { ok: false, error: "Invalid tab host" };
+  }
+
+  if (sender.url && sender.url !== "null") {
+    let frameUrl;
+    try {
+      frameUrl = new URL(sender.url);
+    } catch (e) {
+      return { ok: false, error: "Invalid sender frame URL" };
+    }
+    if (frameUrl.origin !== "null" && frameUrl.origin !== tabUrl.origin) {
+      return { ok: false, error: "Security violation: Frame origin mismatch with tab origin" };
+    }
+  }
+
+  if (reqHost && tabHost !== reqHost) {
+    console.warn(`[Security Alert] Rejected spoofed credential query. Tab origin: ${tabHost}, Requested host: ${reqHost}`);
+    return { ok: false, error: "Security violation: Host mismatch between tab and query" };
+  }
+
+  return { ok: true, isExtensionInternal: false, host: tabHost };
+}
+
+// Pure Vault Mutation & Merge Helpers
+function cloneJson(obj) {
+  return JSON.parse(JSON.stringify(obj));
+}
+
+function generateItemId() {
+  const idBytes = new Uint8Array(6);
+  crypto.getRandomValues(idBytes);
+  const idHex = Array.from(idBytes, b => b.toString(16).padStart(2, "0")).join("");
+  return `item_${Date.now()}_${idHex}`;
+}
+
+function applyItemSave(vault, itemInput, nowSec = Math.floor(Date.now() / 1000)) {
+  const nextVault = cloneJson(vault || { version: 1, items: [] });
+  const items = Array.isArray(nextVault.items) ? nextVault.items : [];
+  const itemToSave = cloneJson(itemInput || {});
+  if (!itemToSave.id) {
+    itemToSave.id = generateItemId();
+  }
+  itemToSave.updated_at = nowSec;
+
+  const idx = items.findIndex(it => it && it.id === itemToSave.id);
+  if (idx >= 0) {
+    items[idx] = Object.assign({}, items[idx], itemToSave);
+  } else {
+    items.push(itemToSave);
+  }
+
+  nextVault.items = items;
+  nextVault.updated_at = nowSec;
+  return { vault: nextVault, item: idx >= 0 ? items[idx] : itemToSave };
+}
+
+function applyItemDelete(vault, itemId, permanent, nowSec = Math.floor(Date.now() / 1000)) {
+  const nextVault = cloneJson(vault || { version: 1, items: [] });
+  const items = Array.isArray(nextVault.items) ? nextVault.items : [];
+  const idx = items.findIndex(it => it && it.id === itemId);
+  if (idx >= 0) {
+    if (permanent) {
+      items.splice(idx, 1);
+    } else {
+      items[idx] = Object.assign({}, items[idx], {
+        trashed: true,
+        trashed_at: nowSec,
+        updated_at: nowSec
+      });
+    }
+  }
+  nextVault.items = items;
+  nextVault.updated_at = nowSec;
+  return { vault: nextVault };
+}
+
+function itemTimestamp(item) {
+  return Math.max(Number(item?.updated_at) || 0, Number(item?.trashed_at) || 0);
+}
+
+function mergeVaultsLWW(baseVault, remoteVault) {
+  const merged = Object.assign({}, baseVault || {}, remoteVault || {});
+  merged.version = remoteVault?.version ?? baseVault?.version ?? 1;
+  if (baseVault?.created_at !== undefined && merged.created_at === undefined) {
+    merged.created_at = baseVault.created_at;
+  }
+
+  // Ordered union of folders
+  const folderSet = new Set();
+  const mergedFolders = [];
+  for (const list of [remoteVault?.folders, baseVault?.folders]) {
+    if (!Array.isArray(list)) continue;
+    for (const f of list) {
+      if (typeof f === "string" && !folderSet.has(f)) {
+        folderSet.add(f);
+        mergedFolders.push(f);
+      }
+    }
+  }
+  if (mergedFolders.length > 0 || Array.isArray(remoteVault?.folders) || Array.isArray(baseVault?.folders)) {
+    merged.folders = mergedFolders;
+  }
+
+  // Deterministic LWW merge by item id
+  const byId = new Map();
+  const order = [];
+  for (const it of Array.isArray(remoteVault?.items) ? remoteVault.items : []) {
+    if (!it || !it.id) continue;
+    byId.set(it.id, cloneJson(it));
+    order.push(it.id);
+  }
+  for (const it of Array.isArray(baseVault?.items) ? baseVault.items : []) {
+    if (!it || !it.id) continue;
+    if (!byId.has(it.id)) {
+      byId.set(it.id, cloneJson(it));
+      order.push(it.id);
+    } else {
+      const remoteItem = byId.get(it.id);
+      if (itemTimestamp(it) > itemTimestamp(remoteItem)) {
+        byId.set(it.id, cloneJson(it));
+      }
+    }
+  }
+
+  merged.items = order.map(id => byId.get(id));
+  return merged;
+}
+
+function matchLoginsForHost(items, targetHost) {
+  return (Array.isArray(items) ? items : []).filter(it => {
+    if (!it || it.trashed || it.archived) return false;
+    return itemMatchesHost(it, targetHost);
+  });
+}
+
+function buildLoginSuggestion(items, creds, host) {
+  const inputUser = (creds.username || "").toLowerCase();
+  const matches = (Array.isArray(items) ? items : []).filter(it => {
+    if (!it || it.trashed || it.archived) return false;
+    return itemMatchesHost(it, host);
+  });
+
+  if (matches.length === 0) {
+    return {
+      actionType: "new",
+      host,
+      username: creds.username,
+      password: creds.password,
+      title: host.charAt(0).toUpperCase() + host.slice(1)
+    };
+  }
+
+  const sameUser = matches.find(m => (m.username || m.user || "").toLowerCase() === inputUser);
+  if (sameUser) {
+    if (sameUser.password === creds.password) return null;
+    return {
+      actionType: "update",
+      id: sameUser.id,
+      host,
+      username: creds.username,
+      password: creds.password,
+      title: sameUser.title
+    };
+  }
+
+  return {
+    actionType: "add_account",
+    host,
+    username: creds.username,
+    password: creds.password,
+    title: host.charAt(0).toUpperCase() + host.slice(1)
+  };
+}
+
+// Single-flight guard for auth & PBKDF2 key derivation
+async function withUnlockLock(fn) {
+  if (unlockInFlight) {
+    throw new Error("Unlock already in progress. Please wait.");
+  }
+  unlockInFlight = true;
+  try {
+    return await fn();
+  } finally {
+    unlockInFlight = false;
+  }
+}
+
+function hasKdfChanged(prevEnvelope, nextEnvelope) {
+  if (!prevEnvelope?.kdf || !nextEnvelope?.kdf) return false;
+  return (
+    prevEnvelope.kdf.salt_base64 !== nextEnvelope.kdf.salt_base64 ||
+    prevEnvelope.kdf.iterations !== nextEnvelope.kdf.iterations
+  );
+}
+
+async function fetchBlobAndDecrypt({ serverUrl, token, password, username, accountId = null }) {
+  const headers = token
+    ? { Authorization: `Bearer ${token}`, "X-Vault-Token": token }
+    : await getAuthHeaders();
+
+  const blobRes = await fetchWithTimeout(`${serverUrl}/api/vault/blob`, { headers });
+  const blobData = await readJsonSafe(blobRes);
+  if (!blobRes.ok || blobData.error || !blobData.envelope) {
+    throw new Error(blobData.error || "Failed to retrieve encrypted vault blob");
+  }
+
+  let decrypted;
+  try {
+    decrypted = await Au1Crypto.decryptVaultEnvelope(blobData.envelope, password);
+  } catch (err) {
+    throw new Error("Incorrect master password or corrupted vault envelope");
+  }
+
+  let resolvedAccountId = accountId || blobData.account_id || null;
+  if (!resolvedAccountId && token) {
+    try {
+      const stRes = await fetchWithTimeout(`${serverUrl}/api/vault/status`, { headers });
+      if (stRes.ok) {
+        const stData = await readJsonSafe(stRes);
+        if (stData?.account_id) resolvedAccountId = stData.account_id;
+      }
+    } catch (_) {}
+  }
+
+  await commitUnlockedSession({
+    vault: decrypted.vault,
+    key: decrypted.key,
+    rawKeyB64: decrypted.rawKeyB64,
+    envelope: blobData.envelope,
+    etag: blobData.etag || null,
+    token: token || null,
+    username: username || "",
+    accountId: resolvedAccountId
+  });
+
+  return {
+    success: true,
+    unlocked: true,
+    data: {
+      unlocked: true,
+      username: username || "",
+      account_id: resolvedAccountId || undefined,
+      mode: blobData.mode || (username ? "multi_user" : "single_user"),
+      item_count: Array.isArray(decrypted.vault?.items) ? decrypted.vault.items.length : 0
+    },
+    serverUrl
+  };
+}
+
+async function handleZkRegister(serverUrl, request) {
+  const username = typeof request.username === "string" ? request.username.trim() : "";
+  const password = typeof request.password === "string" ? request.password : "";
+  if (!USERNAME_PATTERN.test(username)) {
+    throw new Error("Username must be 3-32 characters (letters, numbers, _, -, .)");
+  }
+  if (!password) {
+    throw new Error("Master password is required");
+  }
+  if (password.length < 12) {
+    throw new Error("Master password must be at least 12 characters");
+  }
+  if (request.confirmPassword !== undefined && request.confirmPassword !== password) {
+    throw new Error("Passwords do not match");
+  }
+
+  let parsedRecovery = null;
+  if (typeof request.recoveryKeyString === "string" && request.recoveryKeyString.trim()) {
+    parsedRecovery = await Au1Crypto.parseRecoveryKeyString(request.recoveryKeyString.trim());
+  }
+
+  try {
+    const iterations = Au1Crypto.DEFAULT_KDF_ITERATIONS;
+    const authSaltB64 = Au1Crypto.bytesToBase64(Au1Crypto.randomBytes(32));
+    const authProofB64 = await Au1Crypto.deriveAuthProofBase64(password, authSaltB64, iterations);
+    const created = await Au1Crypto.createEmptyEncryptedVault(password, iterations);
+
+    const regPayload = {
+      username,
+      auth_salt_base64: authSaltB64,
+      auth_proof_base64: authProofB64,
+      kdf_iterations: iterations,
+      envelope: created.envelope
+    };
+
+    if (parsedRecovery) {
+      const chRes = await fetchWithTimeout(`${serverUrl}/api/auth/zk/registration-challenge`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username })
+      });
+      if (chRes.status === 404 || chRes.status === 405) {
+        return unsupportedZkResponse(serverUrl);
+      }
+      const chData = await readJsonSafe(chRes);
+      if (!chRes.ok || !chData.account_id || !chData.challenge_id) {
+        throw new Error(chData.error || "Failed to initiate recovery registration challenge");
+      }
+      const wrapper = await Au1Crypto.wrapVaultKeyWithRecovery({
+        scalarBytes: parsedRecovery.scalarBytes,
+        accountId: chData.account_id,
+        generation: 1,
+        rawVaultKeyB64: created.rawKeyB64
+      });
+      regPayload.account_id = chData.account_id;
+      regPayload.registration_challenge_id = chData.challenge_id;
+      regPayload.recovery_public_key_base64url = parsedRecovery.publicKeyB64u;
+      regPayload.recovery_wrapper = wrapper;
+    }
+
+    const res = await fetchWithTimeout(`${serverUrl}/api/auth/zk/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(regPayload)
+    });
+    if (res.status === 404 || res.status === 405) {
+      return unsupportedZkResponse(serverUrl);
+    }
+    const data = await readJsonSafe(res);
+    if (!res.ok || data.error) {
+      throw new Error(data.error || "Account registration failed");
+    }
+
+    const token = data.token || data.session_token;
+    if (!token) {
+      throw new Error("Server did not return a session token");
+    }
+
+    wipeInMemoryRecoveryContext();
+    await commitUnlockedSession({
+      vault: created.vault,
+      key: created.key,
+      rawKeyB64: created.rawKeyB64,
+      envelope: created.envelope,
+      etag: data.etag || null,
+      token,
+      username: data.username || username,
+      accountId: data.account_id || regPayload.account_id || null
+    });
+
+    return {
+      success: true,
+      unlocked: true,
+      data: {
+        unlocked: true,
+        username: data.username || username,
+        account_id: data.account_id || regPayload.account_id || undefined,
+        item_count: 0
+      },
+      serverUrl
+    };
+  } finally {
+    zeroBytesArray(parsedRecovery?.scalarBytes);
+  }
+}
+
+async function handleZkUnlock(serverUrl, request) {
+  const password = typeof request.password === "string" ? request.password : "";
+  if (!password) {
+    throw new Error("Master password is required");
+  }
+  const rawUsername = typeof request.username === "string" ? request.username.trim() : "";
+  const totpCode = typeof request.totp_code === "string" ? request.totp_code.trim() : "";
+  const loopback = isLoopbackServerUrl(serverUrl);
+
+  // Single-user loopback check when no username is supplied
+  if (!rawUsername || rawUsername === "Local Vault") {
+    if (!loopback) {
+      throw new Error("Username is required for remote servers");
+    }
+    const statusRes = await fetchWithTimeout(`${serverUrl}/api/vault/status`, {
+      headers: await getAuthHeaders()
+    });
+    if (statusRes.status === 404 || statusRes.status === 405) {
+      return unsupportedZkResponse(serverUrl);
+    }
+    const statusData = await readJsonSafe(statusRes);
+    if (!statusRes.ok) {
+      throw new Error(statusData.error || "Local vault server unavailable");
+    }
+    if (statusData.user_count === 0 || statusData.mode === "single_user") {
+      if (statusData.exists === false) {
+        throw new Error("No local vault initialized yet. Create an account or initialize the local vault first.");
+      }
+      const lsRes = await fetchWithTimeout(`${serverUrl}/api/auth/zk/local-session`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}"
+      });
+      if (lsRes.status === 404 || lsRes.status === 405) {
+        return unsupportedZkResponse(serverUrl);
+      }
+      const lsData = await readJsonSafe(lsRes);
+      const localToken = lsData.token || lsData.session_token;
+      if (!lsRes.ok || !localToken) {
+        throw new Error(lsData.error || "Failed to establish local single-user session");
+      }
+      return await fetchBlobAndDecrypt({
+        serverUrl,
+        token: localToken,
+        password,
+        username: ""
+      });
+    }
+    throw new Error("Username is required");
+  }
+
+  // Multi-user / remote Zero-Knowledge login
+  const preRes = await fetchWithTimeout(`${serverUrl}/api/auth/zk/prelogin`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username: rawUsername })
+  });
+  if (preRes.status === 404 || preRes.status === 405) {
+    return unsupportedZkResponse(serverUrl);
+  }
+  const preData = await readJsonSafe(preRes);
+  if (!preRes.ok || preData.error) {
+    throw new Error(preData.error || "Pre-login failed");
+  }
+
+  if (preData.mode === "legacy_upgrade_required") {
+    return {
+      success: false,
+      legacy_upgrade_required: true,
+      mode: "legacy_upgrade_required",
+      error: "This account hasn't enabled Zero-Knowledge extension auth yet. Use Migrate Legacy Vault on the Web Vault to migrate offline, then unlock here.",
+      serverUrl
+    };
+  }
+
+  if (!preData.auth_salt_base64) {
+    throw new Error("Server response missing auth_salt_base64");
+  }
+  const iterations = Number(preData.kdf_iterations) || Au1Crypto.DEFAULT_KDF_ITERATIONS;
+  const authProofB64 = await Au1Crypto.deriveAuthProofBase64(password, preData.auth_salt_base64, iterations);
+
+  const loginBody = { username: rawUsername, auth_proof_base64: authProofB64 };
+  if (totpCode) loginBody.totp_code = totpCode;
+
+  const loginRes = await fetchWithTimeout(`${serverUrl}/api/auth/zk/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(loginBody)
+  });
+  if (loginRes.status === 404 || loginRes.status === 405) {
+    return unsupportedZkResponse(serverUrl);
+  }
+  const loginData = await readJsonSafe(loginRes);
+  if (!loginRes.ok || loginData.error) {
+    throw new Error(loginData.error || "Incorrect master password or username");
+  }
+
+  if (loginData.requires_2fa) {
+    await clearSessionSecrets("locked", { preservePendingFlows: true });
+    return {
+      success: true,
+      requires_2fa: true,
+      temp_token: loginData.temp_token,
+      username: loginData.username || rawUsername,
+      account_id: loginData.account_id || null,
+      serverUrl
+    };
+  }
+
+  const token = loginData.token || loginData.session_token;
+  if (!token) {
+    throw new Error("Server did not return a session token");
+  }
+
+  wipeInMemoryRecoveryContext();
+  return await fetchBlobAndDecrypt({
+    serverUrl,
+    token,
+    password,
+    username: loginData.username || rawUsername,
+    accountId: loginData.account_id || null
+  });
+}
+
+async function handleVerify2faAndDecrypt(serverUrl, request) {
+  const tempToken = typeof request.temp_token === "string" ? request.temp_token.trim() : "";
+  const totpCode = typeof request.totp_code === "string" ? request.totp_code.trim() : "";
+  const password = typeof request.password === "string" ? request.password : "";
+  const username = typeof request.username === "string" ? request.username.trim() : "";
+
+  if (!tempToken || !totpCode) {
+    throw new Error("2FA token and verification code are required");
+  }
+  if (!password) {
+    throw new Error("Master password is required to decrypt vault locally");
+  }
+
+  const res = await fetchWithTimeout(`${serverUrl}/api/auth/2fa/verify`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ temp_token: tempToken, totp_code: totpCode })
+  });
+  const data = await readJsonSafe(res);
+  if (!res.ok || data.error) {
+    throw new Error(data.error || "Invalid 2FA code");
+  }
+
+  const token = data.token || data.session_token;
+  if (!token) {
+    throw new Error("Server did not return a session token after 2FA");
+  }
+
+  wipeInMemoryRecoveryContext();
+  return await fetchBlobAndDecrypt({
+    serverUrl,
+    token,
+    password,
+    username: data.username || username,
+    accountId: data.account_id || request.account_id || null
+  });
+}
+
+async function resolveActiveAccountId(serverUrl, session) {
+  if (session?.accountId) return session.accountId;
+  const stRes = await fetchWithTimeout(`${serverUrl}/api/vault/status`, {
+    headers: await getAuthHeaders()
+  });
+  const stData = await readJsonSafe(stRes);
+  if (stRes.ok && stData?.account_id) {
+    inMemoryAccountId = stData.account_id;
+    await sessionSet({ vaultAccountId: stData.account_id });
+    return stData.account_id;
+  }
+  return null;
+}
+
+async function handleGetRecoveryState(serverUrl) {
+  const session = await ensureUnlockedSession({ refreshTimer: false });
+  const accountId = await resolveActiveAccountId(serverUrl, session);
+  if (!accountId) {
+    return { success: true, unsupported: true, state: null, twofa_enabled: false };
+  }
+  const headers = await getAuthHeaders();
+  const [stRes, tfaRes] = await Promise.all([
+    fetchWithTimeout(`${serverUrl}/api/recovery/state?account_id=${encodeURIComponent(accountId)}`, { headers }),
+    fetchWithTimeout(`${serverUrl}/api/auth/2fa/status`, { headers }).catch(() => null)
+  ]);
+  if (stRes.status === 401) {
+    await clearSessionSecrets("locked");
+    throw new Error("Vault session expired. Please unlock again.");
+  }
+  const stData = await readJsonSafe(stRes);
+  if (!stRes.ok || !stData.success) {
+    throw new Error(stData.error || "Failed to fetch recovery state");
+  }
+  const tfaData = tfaRes && tfaRes.ok ? await readJsonSafe(tfaRes) : {};
+  return {
+    success: true,
+    state: stData,
+    twofa_enabled: Boolean(tfaData?.enabled)
+  };
+}
+
+async function handleRecoveryStateError(res, errMsg) {
+  if (res.status === 401) {
     try {
       const serverUrl = await getServerUrl();
+      const session = await ensureUnlockedSession({ refreshTimer: false });
+      const aid = session?.accountId;
+      if (aid) {
+        const probe = await fetchWithTimeout(`${serverUrl}/api/recovery/state?account_id=${encodeURIComponent(aid)}`, {
+          headers: await getAuthHeaders()
+        });
+        if (probe.ok) {
+          throw new Error("Step-up security requires signing in within the last 5 minutes. Please lock and unlock again.");
+        }
+      }
+    } catch (inner) {
+      if (inner.message.includes("Step-up security")) throw inner;
+    }
+    await clearSessionSecrets("locked");
+    throw new Error("Vault session expired. Please unlock again.");
+  }
+  throw new Error(errMsg || "Recovery operation failed");
+}
 
-      // Server configuration actions
+async function handleEnrollRecovery(serverUrl, request) {
+  const session = await ensureUnlockedSession({ refreshTimer: false });
+  const accountId = await resolveActiveAccountId(serverUrl, session);
+  const { vaultKeyB64 } = await sessionGet(["vaultKeyB64"]);
+  if (!accountId || !vaultKeyB64) throw new Error("Recovery enrollment unavailable for this vault");
+  const parsed = await Au1Crypto.parseRecoveryKeyString(request.recoveryKeyString);
+  try {
+    const stRes = await fetchWithTimeout(`${serverUrl}/api/recovery/state?account_id=${encodeURIComponent(accountId)}`, {
+      headers: await getAuthHeaders()
+    });
+    const stData = await readJsonSafe(stRes);
+    if (!stRes.ok || !stData.success) {
+      await handleRecoveryStateError(stRes, stData.error);
+    }
+    const wrapper = await Au1Crypto.wrapVaultKeyWithRecovery({
+      scalarBytes: parsed.scalarBytes,
+      accountId,
+      generation: (Number(stData.recovery_generation) || 0) + 1,
+      rawVaultKeyB64: vaultKeyB64
+    });
+    const putRes = await fetchWithTimeout(`${serverUrl}/api/recovery/enrollment`, {
+      method: "PUT",
+      headers: await getAuthHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        account_id: accountId,
+        expected_version: stData.account_version,
+        expected_etag: stData.account_etag,
+        recovery_public_key_base64url: parsed.publicKeyB64u,
+        recovery_wrapper: wrapper
+      })
+    });
+    const putData = await readJsonSafe(putRes);
+    if (!putRes.ok || !putData.success) {
+      await handleRecoveryStateError(putRes, putData.error || "Failed to enroll recovery key");
+    }
+    return { success: true, state: putData };
+  } finally {
+    zeroBytesArray(parsed.scalarBytes);
+  }
+}
+
+async function handleRotateRecovery(serverUrl, request) {
+  const session = await ensureUnlockedSession({ refreshTimer: false });
+  const accountId = await resolveActiveAccountId(serverUrl, session);
+  const { vaultKeyB64 } = await sessionGet(["vaultKeyB64"]);
+  if (!accountId || !vaultKeyB64) throw new Error("Recovery rotation unavailable");
+  const parsed = await Au1Crypto.parseRecoveryKeyString(request.recoveryKeyString);
+  try {
+    const stRes = await fetchWithTimeout(`${serverUrl}/api/recovery/state?account_id=${encodeURIComponent(accountId)}`, {
+      headers: await getAuthHeaders()
+    });
+    const stData = await readJsonSafe(stRes);
+    if (!stRes.ok || !stData.success) {
+      await handleRecoveryStateError(stRes, stData.error);
+    }
+    const chRes = await fetchWithTimeout(`${serverUrl}/api/recovery/challenge`, {
+      method: "POST",
+      headers: await getAuthHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        account_id: accountId,
+        purpose: "recovery_rotate",
+        expected_version: stData.account_version,
+        expected_etag: stData.account_etag,
+        expected_generation: stData.recovery_generation
+      })
+    });
+    const chData = await readJsonSafe(chRes);
+    if (!chRes.ok || !chData.challenge_id || !chData.message_base64url) {
+      await handleRecoveryStateError(chRes, chData.error || "Failed to create rotation challenge");
+    }
+    const sigB64u = await Au1Crypto.signChallengeBase64Url(parsed.privateKey, chData.message_base64url);
+    const newGen = Number(stData.recovery_generation) + 1;
+    const newWrapper = await Au1Crypto.wrapVaultKeyWithRecovery({
+      scalarBytes: parsed.scalarBytes,
+      accountId,
+      generation: newGen,
+      rawVaultKeyB64: vaultKeyB64
+    });
+    const rotRes = await fetchWithTimeout(`${serverUrl}/api/recovery/rotate`, {
+      method: "POST",
+      headers: await getAuthHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        account_id: accountId,
+        expected_version: chData.account_version,
+        expected_etag: chData.account_etag,
+        challenge_id: chData.challenge_id,
+        signature_base64url: sigB64u,
+        new_recovery_public_key_base64url: parsed.publicKeyB64u,
+        new_recovery_wrapper: newWrapper
+      })
+    });
+    const rotData = await readJsonSafe(rotRes);
+    if (!rotRes.ok || !rotData.success) {
+      await handleRecoveryStateError(rotRes, rotData.error || "Failed to rotate recovery key");
+    }
+    return { success: true, state: rotData };
+  } finally {
+    zeroBytesArray(parsed.scalarBytes);
+  }
+}
+
+async function handleRevokeRecovery(serverUrl) {
+  const session = await ensureUnlockedSession({ refreshTimer: false });
+  const accountId = await resolveActiveAccountId(serverUrl, session);
+  if (!accountId) throw new Error("Recovery revocation unavailable");
+  const stRes = await fetchWithTimeout(`${serverUrl}/api/recovery/state?account_id=${encodeURIComponent(accountId)}`, {
+    headers: await getAuthHeaders()
+  });
+  const stData = await readJsonSafe(stRes);
+  if (!stRes.ok || !stData.success) {
+    await handleRecoveryStateError(stRes, stData.error);
+  }
+  const revRes = await fetchWithTimeout(`${serverUrl}/api/recovery/revoke`, {
+    method: "POST",
+    headers: await getAuthHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({
+      account_id: accountId,
+      expected_version: stData.account_version,
+      expected_etag: stData.account_etag
+    })
+  });
+  const revData = await readJsonSafe(revRes);
+  if (!revRes.ok || !revData.success) {
+    await handleRecoveryStateError(revRes, revData.error || "Failed to revoke recovery key");
+  }
+  return { success: true, state: revData };
+}
+
+async function handleStageBackupCodes(serverUrl) {
+  const session = await ensureUnlockedSession({ refreshTimer: false });
+  const accountId = await resolveActiveAccountId(serverUrl, session);
+  if (!accountId) throw new Error("Backup codes require an authenticated ZK account");
+  const stRes = await fetchWithTimeout(`${serverUrl}/api/recovery/state?account_id=${encodeURIComponent(accountId)}`, {
+    headers: await getAuthHeaders()
+  });
+  const stData = await readJsonSafe(stRes);
+  if (!stRes.ok || !stData.success) {
+    await handleRecoveryStateError(stRes, stData.error);
+  }
+  const generated = await Au1Crypto.generateBackupCodeSet(10);
+  const stageRes = await fetchWithTimeout(`${serverUrl}/api/backup-codes/stage`, {
+    method: "POST",
+    headers: await getAuthHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({
+      account_id: accountId,
+      expected_version: stData.account_version,
+      expected_etag: stData.account_etag,
+      set_id: generated.setId,
+      codes: generated.codes.map(c => ({ code_id: c.codeId, public_key_base64url: c.publicKeyB64u }))
+    })
+  });
+  const stageData = await readJsonSafe(stageRes);
+  if (!stageRes.ok || !stageData.success) {
+    await handleRecoveryStateError(stageRes, stageData.error || "Failed to stage backup codes");
+  }
+  return {
+    success: true,
+    set_id: generated.setId,
+    codes: generated.codes.map(c => ({ codeId: c.codeId, codeString: c.codeString })),
+    state: stageData
+  };
+}
+
+async function handleActivateBackupCodes(serverUrl, request) {
+  const session = await ensureUnlockedSession({ refreshTimer: false });
+  const accountId = await resolveActiveAccountId(serverUrl, session);
+  if (!accountId) throw new Error("Backup code activation unavailable");
+  const setId = typeof request.setId === "string" ? request.setId : "";
+  const parsed = await Au1Crypto.parseBackupCodeString(request.backupCodeString);
+  try {
+    const stRes = await fetchWithTimeout(`${serverUrl}/api/recovery/state?account_id=${encodeURIComponent(accountId)}`, {
+      headers: await getAuthHeaders()
+    });
+    const stData = await readJsonSafe(stRes);
+    if (!stRes.ok || !stData.success) {
+      await handleRecoveryStateError(stRes, stData.error);
+    }
+    const chRes = await fetchWithTimeout(`${serverUrl}/api/recovery/challenge`, {
+      method: "POST",
+      headers: await getAuthHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        account_id: accountId,
+        purpose: "backup_activate",
+        expected_version: stData.account_version,
+        expected_etag: stData.account_etag,
+        set_id: setId,
+        code_id: parsed.codeId
+      })
+    });
+    const chData = await readJsonSafe(chRes);
+    if (!chRes.ok || !chData.challenge_id || !chData.message_base64url) {
+      await handleRecoveryStateError(chRes, chData.error || "Failed to create backup activation challenge");
+    }
+    const sigB64u = await Au1Crypto.signChallengeBase64Url(parsed.privateKey, chData.message_base64url);
+    const actRes = await fetchWithTimeout(`${serverUrl}/api/backup-codes/activate`, {
+      method: "POST",
+      headers: await getAuthHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        account_id: accountId,
+        expected_version: chData.account_version,
+        expected_etag: chData.account_etag,
+        set_id: setId,
+        code_id: parsed.codeId,
+        challenge_id: chData.challenge_id,
+        signature_base64url: sigB64u
+      })
+    });
+    const actData = await readJsonSafe(actRes);
+    if (!actRes.ok || !actData.success) {
+      await handleRecoveryStateError(actRes, actData.error || "Failed to activate backup codes");
+    }
+    return { success: true, state: actData };
+  } finally {
+    zeroBytesArray(parsed.scalarBytes);
+  }
+}
+
+async function handleCancelBackupCodes(serverUrl, request) {
+  const session = await ensureUnlockedSession({ refreshTimer: false });
+  const accountId = await resolveActiveAccountId(serverUrl, session);
+  const setId = typeof request.setId === "string" ? request.setId : "";
+  if (!accountId || !setId) return { success: true };
+  const stRes = await fetchWithTimeout(`${serverUrl}/api/recovery/state?account_id=${encodeURIComponent(accountId)}`, {
+    headers: await getAuthHeaders()
+  });
+  const stData = await readJsonSafe(stRes);
+  if (!stRes.ok || !stData.success) {
+    return { success: false };
+  }
+  const canRes = await fetchWithTimeout(`${serverUrl}/api/backup-codes/cancel`, {
+    method: "POST",
+    headers: await getAuthHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({
+      account_id: accountId,
+      expected_version: stData.account_version,
+      expected_etag: stData.account_etag,
+      set_id: setId
+    })
+  });
+  const canData = await readJsonSafe(canRes);
+  return { success: Boolean(canRes.ok && canData.success), state: canData };
+}
+
+async function handleUseBackupCodeAndDecrypt(serverUrl, request) {
+  const tempToken = typeof request.temp_token === "string" ? request.temp_token.trim() : "";
+  const accountId = typeof request.account_id === "string" ? request.account_id.trim() : "";
+  const backupCode = typeof request.backup_code === "string" ? request.backup_code.trim() : "";
+  const password = typeof request.password === "string" ? request.password : "";
+  const username = typeof request.username === "string" ? request.username.trim() : "";
+  if (!tempToken || !accountId) {
+    throw new Error("2FA backup session expired. Please sign in again.");
+  }
+  if (!password) {
+    throw new Error("Master password is required to decrypt vault locally");
+  }
+  const parsed = await Au1Crypto.parseBackupCodeString(backupCode);
+  try {
+    const pendingHeaders = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${tempToken}`,
+      "X-Vault-Token": tempToken
+    };
+    const stRes = await fetchWithTimeout(`${serverUrl}/api/recovery/state?account_id=${encodeURIComponent(accountId)}`, {
+      headers: pendingHeaders
+    });
+    const stData = await readJsonSafe(stRes);
+    if (!stRes.ok || !stData.success) {
+      throw new Error(stData.error || "2FA backup verification failed");
+    }
+    const chRes = await fetchWithTimeout(`${serverUrl}/api/recovery/challenge`, {
+      method: "POST",
+      headers: pendingHeaders,
+      body: JSON.stringify({
+        account_id: stData.account_id,
+        purpose: "backup_use",
+        expected_version: stData.account_version,
+        expected_etag: stData.account_etag,
+        code_id: parsed.codeId
+      })
+    });
+    const chData = await readJsonSafe(chRes);
+    if (!chRes.ok || !chData.challenge_id || !chData.message_base64url) {
+      throw new Error(chData.error || "Invalid or unused backup code required");
+    }
+    const sigB64u = await Au1Crypto.signChallengeBase64Url(parsed.privateKey, chData.message_base64url);
+    const useRes = await fetchWithTimeout(`${serverUrl}/api/backup-codes/use`, {
+      method: "POST",
+      headers: pendingHeaders,
+      body: JSON.stringify({
+        account_id: stData.account_id,
+        expected_version: chData.account_version,
+        expected_etag: chData.account_etag,
+        code_id: parsed.codeId,
+        challenge_id: chData.challenge_id,
+        signature_base64url: sigB64u
+      })
+    });
+    const useData = await readJsonSafe(useRes);
+    if (!useRes.ok || (!useData.token && !useData.session_token)) {
+      throw new Error(useData.error || "Invalid backup code");
+    }
+    const token = useData.token || useData.session_token;
+    wipeInMemoryRecoveryContext();
+    const unlocked = await fetchBlobAndDecrypt({
+      serverUrl,
+      token,
+      password,
+      username: useData.username || username,
+      accountId: useData.account_id || accountId
+    });
+    unlocked.remaining_count = useData.remaining_count;
+    return unlocked;
+  } finally {
+    zeroBytesArray(parsed.scalarBytes);
+  }
+}
+
+async function handleStartRecoveryRestore(serverUrl, request) {
+  const username = typeof request.username === "string" ? request.username.trim() : "";
+  const rawKey = typeof request.recoveryKeyString === "string" ? request.recoveryKeyString.trim() : "";
+  if (!USERNAME_PATTERN.test(username)) {
+    throw new Error("Please enter a valid username");
+  }
+  const parsed = await Au1Crypto.parseRecoveryKeyString(rawKey);
+  try {
+    wipeInMemoryRecoveryContext();
+    const chRes = await fetchWithTimeout(`${serverUrl}/api/recovery/challenge`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, purpose: "recovery" })
+    });
+    const chData = await readJsonSafe(chRes);
+    if (!chRes.ok || !chData.account_id || !chData.challenge_id || !chData.message_base64url) {
+      throw new Error(chData.error || "Unable to verify recovery key");
+    }
+    const sigB64u = await Au1Crypto.signChallengeBase64Url(parsed.privateKey, chData.message_base64url);
+    const verRes = await fetchWithTimeout(`${serverUrl}/api/recovery/verify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        account_id: chData.account_id,
+        challenge_id: chData.challenge_id,
+        signature_base64url: sigB64u
+      })
+    });
+    const verData = await readJsonSafe(verRes);
+    if (!verRes.ok || !verData.recovery_token) {
+      throw new Error(verData.error || "Unable to verify recovery key");
+    }
+    const recHeaders = {
+      Authorization: `Bearer ${verData.recovery_token}`,
+      "X-Vault-Token": verData.recovery_token
+    };
+    const matUrl = `${serverUrl}/api/recovery/material?account_id=${encodeURIComponent(verData.account_id)}&expected_version=${encodeURIComponent(verData.account_version)}&expected_etag=${encodeURIComponent(verData.account_etag)}`;
+    const matRes = await fetchWithTimeout(matUrl, { headers: recHeaders });
+    const matData = await readJsonSafe(matRes);
+    if (!matRes.ok || !matData.envelope || !matData.recovery_wrapper) {
+      throw new Error(matData.error || "Failed to retrieve encrypted recovery material");
+    }
+    const unwrapped = await Au1Crypto.unwrapVaultKeyWithRecovery({
+      scalarBytes: parsed.scalarBytes,
+      accountId: matData.account_id,
+      wrapper: matData.recovery_wrapper
+    });
+    const decrypted = await Au1Crypto.decryptVaultEnvelope(matData.envelope, unwrapped.vaultKey);
+    const replacementKey = await Au1Crypto.generateRecoveryKeyPair();
+    inMemoryRecoveryContext = {
+      username,
+      accountId: matData.account_id,
+      recoveryToken: verData.recovery_token,
+      recoveryGeneration: matData.recovery_generation,
+      accountVersion: matData.account_version,
+      accountEtag: matData.account_etag,
+      vault: decrypted.vault,
+      replacementKey
+    };
+    return {
+      success: true,
+      username,
+      item_count: Array.isArray(decrypted.vault?.items) ? decrypted.vault.items.length : 0,
+      replacementRecoveryKeyString: replacementKey.recoveryKeyString
+    };
+  } finally {
+    zeroBytesArray(parsed.scalarBytes);
+  }
+}
+
+async function handleCompleteRecoveryRestore(serverUrl, request) {
+  if (!inMemoryRecoveryContext) {
+    throw new Error("Recovery session expired. Please verify your Recovery Key again.");
+  }
+  const newPassword = typeof request.newPassword === "string" ? request.newPassword : "";
+  const verifyTyped = typeof request.replacementVerifyString === "string"
+    ? request.replacementVerifyString.replace(/\s+/g, "")
+    : "";
+  if (newPassword.length < 12) {
+    throw new Error("Master password must be at least 12 characters");
+  }
+  if (verifyTyped !== inMemoryRecoveryContext.replacementKey.recoveryKeyString) {
+    throw new Error("Replacement Recovery Key verification does not match");
+  }
+
+  try {
+    const ctx = inMemoryRecoveryContext;
+    const iterations = Au1Crypto.DEFAULT_KDF_ITERATIONS;
+    const newAuthSaltB64 = Au1Crypto.bytesToBase64(Au1Crypto.randomBytes(32));
+    const newAuthProofB64 = await Au1Crypto.deriveAuthProofBase64(newPassword, newAuthSaltB64, iterations);
+    const newVaultSalt = Au1Crypto.randomBytes(32);
+    const newVaultKdf = {
+      algorithm: "PBKDF2-HMAC-SHA256",
+      salt_base64: Au1Crypto.bytesToBase64(newVaultSalt),
+      iterations
+    };
+    const derivedNew = await Au1Crypto.deriveVaultKeyWithRaw(newPassword, newVaultSalt, iterations);
+    const restoredVault = {
+      ...ctx.vault,
+      version: 1,
+      updated_at: Math.floor(Date.now() / 1000)
+    };
+    const newEnvelope = await Au1Crypto.encryptVaultEnvelope(restoredVault, derivedNew.key, newVaultKdf);
+    const newWrapper = await Au1Crypto.wrapVaultKeyWithRecovery({
+      scalarBytes: ctx.replacementKey.scalarBytes,
+      accountId: ctx.accountId,
+      generation: ctx.recoveryGeneration + 1,
+      rawVaultKeyB64: derivedNew.rawB64
+    });
+
+    const compRes = await fetchWithTimeout(`${serverUrl}/api/recovery/complete`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ctx.recoveryToken}`,
+        "X-Vault-Token": ctx.recoveryToken
+      },
+      body: JSON.stringify({
+        account_id: ctx.accountId,
+        expected_version: ctx.accountVersion,
+        expected_etag: ctx.accountEtag,
+        new_auth_salt_base64: newAuthSaltB64,
+        new_auth_proof_base64: newAuthProofB64,
+        new_kdf_iterations: iterations,
+        new_envelope: newEnvelope,
+        recovery_public_key_base64url: ctx.replacementKey.publicKeyB64u,
+        recovery_wrapper: newWrapper
+      })
+    });
+    const compData = await readJsonSafe(compRes);
+    if (!compRes.ok || !compData.success) {
+      throw new Error(compData.error || "Failed to complete account recovery");
+    }
+
+    const recUsername = ctx.username;
+    const recAccountId = ctx.accountId;
+    wipeInMemoryRecoveryContext();
+
+    // Auto-unlock cleanly via fresh ZK prelogin/login
+    const preRes = await fetchWithTimeout(`${serverUrl}/api/auth/zk/prelogin`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: recUsername })
+    });
+    const preData = await readJsonSafe(preRes);
+    if (preRes.ok && preData.mode === "zk" && preData.auth_salt_base64) {
+      const loginProof = await Au1Crypto.deriveAuthProofBase64(newPassword, preData.auth_salt_base64, Number(preData.kdf_iterations) || iterations);
+      const loginRes = await fetchWithTimeout(`${serverUrl}/api/auth/zk/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: recUsername, auth_proof_base64: loginProof })
+      });
+      const loginData = await readJsonSafe(loginRes);
+      const tok = loginData.token || loginData.session_token;
+      if (loginRes.ok && tok) {
+        return await fetchBlobAndDecrypt({
+          serverUrl,
+          token: tok,
+          password: newPassword,
+          username: recUsername,
+          accountId: recAccountId
+        });
+      }
+    }
+    return { success: true, unlocked: false, username: recUsername, serverUrl };
+  } catch (err) {
+    throw err;
+  }
+}
+
+/**
+ * Mutate the local vault, encrypt locally with cached K_vault + rotated IV,
+ * and PUT /api/vault/blob with deterministic 409 LWW conflict resolution.
+ */
+async function commitVaultMutation(serverUrl, mutateFn) {
+  const session = await ensureUnlockedSession();
+  const baseVault = cloneJson(session.vault);
+  let candidateVault = mutateFn(baseVault);
+  let workingEnvelope = session.envelope;
+  let workingEtag = session.etag;
+
+  for (let attempt = 0; attempt <= MAX_CONFLICT_RETRIES; attempt += 1) {
+    const newEnvelope = await Au1Crypto.encryptVaultEnvelope(
+      candidateVault,
+      session.key,
+      workingEnvelope.kdf
+    );
+    const putPayload = { envelope: newEnvelope };
+    if (workingEtag) {
+      putPayload.expected_etag = workingEtag;
+    }
+
+    const putHeaders = await getAuthHeaders({ "Content-Type": "application/json" });
+    const putRes = await fetchWithTimeout(`${serverUrl}/api/vault/blob`, {
+      method: "PUT",
+      headers: putHeaders,
+      body: JSON.stringify(putPayload)
+    });
+
+    if (putRes.status === 401) {
+      await clearSessionSecrets("locked");
+      throw new Error("Vault session expired. Please unlock again.");
+    }
+
+    if (putRes.status === 409) {
+      if (attempt >= MAX_CONFLICT_RETRIES) {
+        throw new Error("Sync conflict: vault was modified concurrently. Please retry.");
+      }
+
+      const getRes = await fetchWithTimeout(`${serverUrl}/api/vault/blob`, {
+        headers: await getAuthHeaders()
+      });
+      if (getRes.status === 401) {
+        await clearSessionSecrets("locked");
+        throw new Error("Vault session expired. Please unlock again.");
+      }
+      const remoteData = await readJsonSafe(getRes);
+      if (!getRes.ok || !remoteData.envelope) {
+        throw new Error(remoteData.error || "Failed to fetch latest vault during conflict merge");
+      }
+
+      if (hasKdfChanged(workingEnvelope, remoteData.envelope)) {
+        await performLock({ reason: "key_rotated", notifyServer: false });
+        throw new Error("Vault encryption key changed remotely. Please unlock again.");
+      }
+
+      let decryptedRemote;
+      try {
+        decryptedRemote = await Au1Crypto.decryptVaultEnvelope(remoteData.envelope, session.key);
+      } catch (err) {
+        await performLock({ reason: "key_rotated", notifyServer: false });
+        throw new Error("Vault encryption key changed remotely. Please unlock again.");
+      }
+
+      const merged = mergeVaultsLWW(baseVault, decryptedRemote.vault);
+      candidateVault = mutateFn(merged);
+      workingEnvelope = remoteData.envelope;
+      workingEtag = remoteData.etag || null;
+      continue;
+    }
+
+    const putJson = await readJsonSafe(putRes);
+    if (!putRes.ok || putJson.error) {
+      throw new Error(putJson.error || `Failed to save vault (${putRes.status})`);
+    }
+
+    const nextEtag = putJson.etag || workingEtag;
+    await persistUpdatedVault(candidateVault, newEnvelope, nextEtag);
+    return { data: putJson, vault: candidateVault };
+  }
+
+  throw new Error("Failed to save vault after conflict retries");
+}
+
+async function fetchWithFallback(serverUrl, primaryPath, fallbackPath, options = {}) {
+  const headers = await getAuthHeaders(options.headers || {});
+  const res = await fetchWithTimeout(`${serverUrl}${primaryPath}`, { ...options, headers });
+  if (res.status === 401) {
+    await clearSessionSecrets("locked");
+    throw new Error("Vault session expired. Please unlock again.");
+  }
+  const data = await readJsonSafe(res);
+  if (res.ok && (!options.requireSuccessField || data.success)) {
+    return { res, data };
+  }
+  if (res.status !== 404) {
+    if (data.error) throw new Error(data.error);
+    if (!res.ok) throw new Error(`Request failed (${res.status})`);
+    return { res, data };
+  }
+
+  const fbRes = await fetchWithTimeout(`${serverUrl}${fallbackPath}`, { ...options, headers });
+  if (fbRes.status === 401) {
+    await clearSessionSecrets("locked");
+    throw new Error("Vault session expired. Please unlock again.");
+  }
+  const fbData = await readJsonSafe(fbRes);
+  if (!fbRes.ok || fbData.error) {
+    throw new Error(fbData.error || `Request failed (${fbRes.status})`);
+  }
+  return { res: fbRes, data: fbData };
+}
+
+async function refreshVaultAfterSyncPull(serverUrl, pullData) {
+  const session = await ensureUnlockedSession({ refreshTimer: false });
+  const blobRes = await fetchWithTimeout(`${serverUrl}/api/vault/blob`, {
+    headers: await getAuthHeaders()
+  });
+  if (blobRes.status === 401) {
+    await clearSessionSecrets("locked");
+    throw new Error("Vault session expired. Please unlock again.");
+  }
+  const blobData = await readJsonSafe(blobRes);
+  if (!blobRes.ok || !blobData.envelope) {
+    throw new Error(blobData.error || "Failed to fetch vault blob after sync pull");
+  }
+
+  if (hasKdfChanged(session.envelope, blobData.envelope)) {
+    await performLock({ reason: "key_rotated", notifyServer: false });
+    throw new Error("Cloud vault encryption key changed. Please unlock again.");
+  }
+
+  let decrypted;
+  try {
+    decrypted = await Au1Crypto.decryptVaultEnvelope(blobData.envelope, session.key);
+  } catch (err) {
+    await performLock({ reason: "key_rotated", notifyServer: false });
+    throw new Error("Cloud vault encryption key changed. Please unlock again.");
+  }
+
+  await persistUpdatedVault(decrypted.vault, blobData.envelope, blobData.etag || null);
+  const out = { ...pullData };
+  if (out.item_count === undefined) {
+    out.item_count = Array.isArray(decrypted.vault?.items) ? decrypted.vault.items.length : 0;
+  }
+  return out;
+}
+
+// Chrome Runtime Message Dispatcher
+chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  (async () => {
+    try {
+      if (POPUP_ONLY_ACTIONS.has(request.action) && !isExtensionInternalSender(sender)) {
+        sendResponse({ success: false, error: "This action is available only to extension pages" });
+        return;
+      }
+
+      const serverUrl = await getServerUrl();
+
       if (request.action === "getServerUrl") {
         sendResponse({ success: true, serverUrl });
         return;
       }
 
       if (request.action === "setServerUrl") {
-        const newUrl = (request.serverUrl || DEFAULT_SERVER_URL).trim().replace(/\/+$/, "");
+        const check = validateServerUrlInput(request.serverUrl);
+        if (!check.ok) {
+          sendResponse({ success: false, error: check.error });
+          return;
+        }
         if (chrome.storage?.local) {
-          await chrome.storage.local.set({ serverUrl: newUrl });
+          await chrome.storage.local.set({ serverUrl: check.serverUrl });
         }
-        await setSessionToken(null);
-        sendResponse({ success: true, serverUrl: newUrl });
+        await clearSessionSecrets("locked");
+        sendResponse({ success: true, serverUrl: check.serverUrl });
         return;
       }
 
-      // 1. Get Vault Status
+      if (request.action === "getAutoLockMins") {
+        const autoLockMins = await getAutoLockMins();
+        sendResponse({ success: true, autoLockMins });
+        return;
+      }
+
+      if (request.action === "setAutoLockMins") {
+        const val = Number(request.autoLockMins);
+        if (!Number.isInteger(val) || !ALLOWED_AUTO_LOCK_MINS.has(val)) {
+          sendResponse({ success: false, error: "Invalid auto-lock timeout" });
+          return;
+        }
+        if (chrome.storage?.local) {
+          await chrome.storage.local.set({ autoLockMins: val });
+        }
+        const sessionData = await sessionGet(["vaultKeyB64", "lockState"]);
+        if ((inMemoryKey && inMemoryVault) || (sessionData.vaultKeyB64 && sessionData.lockState === "unlocked")) {
+          await refreshAutoLock(val);
+        }
+        sendResponse({ success: true, autoLockMins: val });
+        return;
+      }
+
       if (request.action === "getStatus") {
-        const headers = await getAuthHeaders();
-        const res = await fetchWithTimeout(`${serverUrl}/api/vault/status`, { headers });
-        const data = await res.json();
-        if (data && data.unlocked && data.session_token) {
-          await setSessionToken(data.session_token);
-        } else if (data && !data.unlocked) {
-          await setSessionToken(null);
+        let localSession = null;
+        try {
+          localSession = await ensureUnlockedSession({ refreshTimer: false });
+        } catch (e) {
+          localSession = null;
         }
-        sendResponse({ success: true, data, serverUrl });
-        return;
-      }
 
-      // 2. Unlock Vault
-      if (request.action === "unlock") {
-        const payload = { password: request.password };
-        if (request.username) payload.username = request.username.trim();
-        if (request.totp_code) payload.totp_code = request.totp_code.trim();
-
-        const res = await fetchWithTimeout(`${serverUrl}/api/vault/unlock`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload)
-        });
-        const data = await res.json();
-        if (!res.ok || data.error) throw new Error(data.error || "Incorrect master password or username");
-        if (data.requires_2fa) {
+        if (localSession) {
+          setLockBadge(false);
+          let serverMeta = {};
+          try {
+            const res = await fetchWithTimeout(`${serverUrl}/api/vault/status`, {
+              headers: await getAuthHeaders()
+            });
+            if (res.ok) serverMeta = await readJsonSafe(res);
+          } catch (e) {
+            serverMeta = { offline: true };
+          }
           sendResponse({
             success: true,
-            requires_2fa: true,
-            temp_token: data.temp_token,
-            username: data.username,
+            data: {
+              ...serverMeta,
+              unlocked: true,
+              username: localSession.username || undefined,
+              account_id: localSession.accountId || serverMeta.account_id || undefined,
+              lastLockReason: null
+            },
             serverUrl
           });
           return;
         }
-        if (data.token) {
-          await setSessionToken(data.token);
-        }
-        sendResponse({ success: true, data, serverUrl });
-        return;
-      }
 
-      // 2b. Verify 2FA Code
-      if (request.action === "verify2fa") {
-        const res = await fetchWithTimeout(`${serverUrl}/api/auth/2fa/verify`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            temp_token: request.temp_token,
-            totp_code: request.totp_code
-          })
+        const sessionMeta = await sessionGet(["lastLockReason"]);
+        const res = await fetchWithTimeout(`${serverUrl}/api/vault/status`, {
+          headers: await getAuthHeaders()
         });
-        const data = await res.json();
-        if (!res.ok || data.error) throw new Error(data.error || "Invalid 2FA code");
-        if (data.token) {
-          await setSessionToken(data.token);
-        }
-        sendResponse({ success: true, data, serverUrl });
-        return;
-      }
-
-      // 3. Lock Vault
-      if (request.action === "lock") {
-        const headers = await getAuthHeaders({ "Content-Type": "application/json" });
-        try {
-          const res = await fetchWithTimeout(`${serverUrl}/api/vault/lock`, {
-            method: "POST",
-            headers
-          });
-          const data = await res.json();
-          await setSessionToken(null);
-          sendResponse({ success: true, data });
-        } catch (err) {
-          await setSessionToken(null);
-          sendResponse({ success: true, message: "Locked locally" });
-        }
-        return;
-      }
-
-      // 4. Get All Vault Items
-      if (request.action === "getItems") {
-        const headers = await getAuthHeaders();
-        const res = await fetchWithTimeout(`${serverUrl}/api/vault/items`, { headers });
-        if (res.status === 401) {
-          await setSessionToken(null);
-          throw new Error("Vault session expired. Please unlock again.");
-        }
-        if (!res.ok) throw new Error("Vault is locked or unavailable");
-        const data = await res.json();
-        sendResponse({ success: true, items: data.items || [] });
-        return;
-      }
-
-      // 5. Save Item (Create or Update item & auto-sync to cloud)
-      if (request.action === "saveItem") {
-        const headers = await getAuthHeaders();
-        const res = await fetchWithTimeout(`${serverUrl}/api/vault/items`, { headers });
-        if (!res.ok) throw new Error("Vault is locked. Unlock before saving.");
-        const data = await res.json();
-
-        let items = data.items || [];
-        const itemToSave = request.item;
-        if (!itemToSave.id) {
-          itemToSave.id = "item_" + Date.now() + "_" + Math.random().toString(36).substr(2, 6);
-        }
-        itemToSave.updated_at = Math.floor(Date.now() / 1000);
-
-        const idx = items.findIndex(it => it.id === itemToSave.id);
-        if (idx >= 0) {
-          items[idx] = Object.assign({}, items[idx], itemToSave);
-        } else {
-          items.push(itemToSave);
-        }
-
-        const saveHeaders = await getAuthHeaders({ "Content-Type": "application/json" });
-        const saveRes = await fetchWithTimeout(`${serverUrl}/api/vault/save`, {
-          method: "POST",
-          headers: saveHeaders,
-          body: JSON.stringify({ items })
+        const serverData = await readJsonSafe(res);
+        // Never treat server-reported unlocked/session_token as an unlocked local ZK session
+        sendResponse({
+          success: true,
+          data: {
+            exists: serverData.exists,
+            mode: serverData.mode,
+            zk_supported: serverData.zk_supported,
+            user_count: serverData.user_count,
+            unlocked: false,
+            lastLockReason: sessionMeta.lastLockReason || null
+          },
+          serverUrl
         });
-        const saveJson = await saveRes.json();
-        if (saveJson.error) throw new Error(saveJson.error);
-        sendResponse({ success: true, data: saveJson });
         return;
       }
 
-      // 6. Delete Item (Soft-delete or trash & auto-sync)
-      if (request.action === "deleteItem") {
-        const headers = await getAuthHeaders();
-        const res = await fetchWithTimeout(`${serverUrl}/api/vault/items`, { headers });
-        if (!res.ok) throw new Error("Vault is locked");
-        const data = await res.json();
-
-        let items = data.items || [];
-        const itemId = request.id;
-        const idx = items.findIndex(it => it.id === itemId);
-        if (idx >= 0) {
-          if (request.permanent) {
-            items.splice(idx, 1);
-          } else {
-            items[idx].trashed = true;
-            items[idx].trashed_at = Math.floor(Date.now() / 1000);
-            items[idx].updated_at = Math.floor(Date.now() / 1000);
-          }
+      const sendUnlockResult = async (result) => {
+        let closeActionPopup = false;
+        if (result?.success && result?.unlocked) {
+          const pending = (await sessionGet(["pendingUnlockTab"]))?.pendingUnlockTab;
+          closeActionPopup = pending?.launchedVia === "action_popup";
         }
-
-        const saveHeaders = await getAuthHeaders({ "Content-Type": "application/json" });
-        const delRes = await fetchWithTimeout(`${serverUrl}/api/vault/save`, {
-          method: "POST",
-          headers: saveHeaders,
-          body: JSON.stringify({ items })
-        });
-        const delJson = await delRes.json();
-        if (delJson.error) throw new Error(delJson.error);
-        sendResponse({ success: true, data: delJson });
-        return;
-      }
-
-      // 7. Get Logins For Specific Host
-      if (request.action === "getLoginsForHost") {
-        let targetHost = (request.host || "").toLowerCase().trim();
-
-        // Check if query comes from extension popup/internal page vs external web tab
-        const isExtensionInternal = (sender?.url && sender.url.startsWith("chrome-extension://")) ||
-                                    (sender?.tab?.url && sender.tab.url.startsWith("chrome-extension://"));
-
-        if (!isExtensionInternal && sender.tab && sender.tab.url) {
-          try {
-            const tabHost = new URL(sender.tab.url).hostname.toLowerCase().trim();
-            // Disallow a tab on evil.com from asking credentials for bank.com
-            if (targetHost && tabHost !== targetHost && !tabHost.endsWith("." + targetHost) && !targetHost.endsWith("." + tabHost)) {
-              console.warn(`[Security Alert] Rejected spoofed credential query. Tab origin: ${tabHost}, Requested host: ${targetHost}`);
-              sendResponse({ success: false, error: "Security violation: Host mismatch between tab and query", matched: [] });
-              return;
-            }
-            targetHost = tabHost;
-          } catch (e) {
-            sendResponse({ success: false, error: "Invalid tab URL", matched: [] });
-            return;
-          }
+        sendResponse(closeActionPopup ? { ...result, closeActionPopup: true } : result);
+        if (result?.success && result?.unlocked) {
+          await notifyPendingUnlockTab();
         }
+      };
 
-        const headers = await getAuthHeaders();
-        const res = await fetchWithTimeout(`${serverUrl}/api/vault/items`, { headers });
-        if (!res.ok) throw new Error("Vault locked");
-        const data = await res.json();
-        const items = data.items || [];
-        const matched = items.filter(it => {
-          if (it.trashed || it.archived) return false;
-          // Strict URL/RP domain matching (NO loose substring in path, query, or title)
-          if (domainMatches(it.url, targetHost)) return true;
-          if (Array.isArray(it.urls) && it.urls.some(u => domainMatches(u, targetHost))) return true;
-          if (it.rpId && (it.rpId.toLowerCase() === targetHost || targetHost.endsWith("." + it.rpId.toLowerCase()))) return true;
-          return false;
-        });
-
-        sendResponse({ success: true, matched, total: items.length });
+      if (request.action === "register") {
+        await sendUnlockResult(await withUnlockLock(() => handleZkRegister(serverUrl, request)));
         return;
       }
 
-      // 8. Multi-Cloud Sync Status (Google Drive, GitHub, GitLab, SafeHost)
-      if (request.action === "getSyncStatus") {
-        try {
-          const res = await fetchWithTimeout(`${serverUrl}/api/sync/status`);
-          if (res.ok) {
-            const data = await res.json();
-            sendResponse({ success: true, data });
-            return;
-          }
-        } catch (e) {}
-        // Fallback to legacy gdrive status
-        const res = await fetchWithTimeout(`${serverUrl}/api/gdrive/status`);
-        const data = await res.json();
-        sendResponse({ success: true, data });
+      if (request.action === "unlock") {
+        await sendUnlockResult(await withUnlockLock(() => handleZkUnlock(serverUrl, request)));
         return;
       }
 
-      // 9. Multi-Cloud Push (Upload Zero-Knowledge Vault to Active Provider)
-      if (request.action === "syncPush") {
-        const headers = await getAuthHeaders({ "Content-Type": "application/json" });
-        try {
-          const res = await fetchWithTimeout(`${serverUrl}/api/sync/push`, { method: "POST", headers });
-          const data = await res.json();
-          if (res.ok && data.success) {
-            sendResponse({ success: true, data });
-            return;
-          }
-          if (data.error && !res.ok && res.status !== 404) throw new Error(data.error);
-        } catch (e) {
-          if (!e.message?.includes("404")) throw e;
-        }
-        // Fallback to gdrive
-        const res = await fetchWithTimeout(`${serverUrl}/api/gdrive/sync-push`, { method: "POST", headers });
-        const data = await res.json();
-        if (data.error) throw new Error(data.error);
-        sendResponse({ success: true, data });
+      if (request.action === "verify2faAndDecrypt") {
+        await sendUnlockResult(await withUnlockLock(() => handleVerify2faAndDecrypt(serverUrl, request)));
         return;
       }
 
-      // 10. Multi-Cloud Pull (Download Zero-Knowledge Vault from Active Provider)
-      if (request.action === "syncPull") {
-        const headers = await getAuthHeaders({ "Content-Type": "application/json" });
-        try {
-          const res = await fetchWithTimeout(`${serverUrl}/api/sync/pull`, { method: "POST", headers });
-          const data = await res.json();
-          if (res.ok && data.success) {
-            sendResponse({ success: true, data });
-            return;
-          }
-          if (data.error && !res.ok && res.status !== 404) throw new Error(data.error);
-        } catch (e) {
-          if (!e.message?.includes("404")) throw e;
-        }
-        // Fallback to gdrive
-        const res = await fetchWithTimeout(`${serverUrl}/api/gdrive/sync-pull`, { method: "POST", headers });
-        const data = await res.json();
-        if (data.error) throw new Error(data.error);
-        sendResponse({ success: true, data });
+      if (request.action === "useBackupCodeAndDecrypt") {
+        await sendUnlockResult(await withUnlockLock(() => handleUseBackupCodeAndDecrypt(serverUrl, request)));
         return;
       }
 
-      // 11. Autofill Credentials in Webpage
-      if (request.action === "autofill") {
-        chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-          if (tabs && tabs[0]?.id) {
-            chrome.tabs.sendMessage(tabs[0].id, {
-              action: "fillCredentials",
-              username: request.username,
-              password: request.password,
-              totp: request.totp
-            }, () => {
-              if (chrome.runtime.lastError) {
-                // Ignore tab error if content script not loaded
-              }
-            });
-          }
-        });
+      if (request.action === "getRecoveryState") {
+        sendResponse(await handleGetRecoveryState(serverUrl));
+        return;
+      }
+
+      if (request.action === "enrollRecovery") {
+        sendResponse(await handleEnrollRecovery(serverUrl, request));
+        return;
+      }
+
+      if (request.action === "rotateRecovery") {
+        sendResponse(await handleRotateRecovery(serverUrl, request));
+        return;
+      }
+
+      if (request.action === "revokeRecovery") {
+        sendResponse(await handleRevokeRecovery(serverUrl));
+        return;
+      }
+
+      if (request.action === "stageBackupCodes") {
+        sendResponse(await handleStageBackupCodes(serverUrl));
+        return;
+      }
+
+      if (request.action === "activateBackupCodes") {
+        sendResponse(await handleActivateBackupCodes(serverUrl, request));
+        return;
+      }
+
+      if (request.action === "cancelBackupCodes") {
+        sendResponse(await handleCancelBackupCodes(serverUrl, request));
+        return;
+      }
+
+      if (request.action === "startRecoveryRestore") {
+        sendResponse(await withUnlockLock(() => handleStartRecoveryRestore(serverUrl, request)));
+        return;
+      }
+
+      if (request.action === "completeRecoveryRestore") {
+        await sendUnlockResult(await withUnlockLock(() => handleCompleteRecoveryRestore(serverUrl, request)));
+        return;
+      }
+
+      if (request.action === "cancelRecoveryRestore") {
+        wipeInMemoryRecoveryContext();
         sendResponse({ success: true });
         return;
       }
 
-      // 12. Inspect Login Submit for Smart Save Suggestion
+      if (request.action === "generateRecoveryKeyPair") {
+        const kp = await Au1Crypto.generateRecoveryKeyPair();
+        zeroBytesArray(kp.scalarBytes);
+        sendResponse({ success: true, recoveryKeyString: kp.recoveryKeyString, publicKeyB64u: kp.publicKeyB64u });
+        return;
+      }
+
+      if (request.action === "lock") {
+        await performLock({ reason: "locked", notifyServer: true });
+        sendResponse({ success: true, data: { locked: true } });
+        return;
+      }
+
+      if (request.action === "getItems") {
+        const session = await ensureUnlockedSession();
+        sendResponse({
+          success: true,
+          items: Array.isArray(session.vault?.items) ? session.vault.items : []
+        });
+        return;
+      }
+
+      if (request.action === "saveItem") {
+        if (!request.item || typeof request.item !== "object") {
+          throw new Error("Invalid vault item payload");
+        }
+        const itemToSave = request.item.id
+          ? request.item
+          : { ...request.item, id: generateItemId() };
+        const saved = await commitVaultMutation(serverUrl, (vault) => {
+          return applyItemSave(vault, itemToSave).vault;
+        });
+        sendResponse({
+          success: true,
+          data: { ...saved.data, saved: true, count: saved.vault.items.length }
+        });
+        return;
+      }
+
+      if (request.action === "deleteItem") {
+        if (!request.id) {
+          throw new Error("Item id is required");
+        }
+        const deleted = await commitVaultMutation(serverUrl, (vault) => {
+          return applyItemDelete(vault, request.id, Boolean(request.permanent)).vault;
+        });
+        sendResponse({
+          success: true,
+          data: { ...deleted.data, saved: true, count: deleted.vault.items.length }
+        });
+        return;
+      }
+
+      if (request.action === "getLoginsForHost") {
+        const resolved = resolveVerifiedSenderHost(sender, request.host);
+        if (!resolved.ok) {
+          sendResponse({ success: false, error: resolved.error, matched: [] });
+          return;
+        }
+        try {
+          const session = await ensureUnlockedSession();
+          const items = Array.isArray(session.vault?.items) ? session.vault.items : [];
+          const matched = matchLoginsForHost(items, resolved.host);
+          sendResponse({ success: true, locked: false, matched, total: items.length });
+        } catch (err) {
+          sendResponse({ success: false, locked: true, error: err?.message || "Vault is locked", matched: [] });
+        }
+        return;
+      }
+
+      if (request.action === "openUnlockPopup") {
+        const tabCtx = resolveVerifiedTabContext(sender, request.host);
+        if (!tabCtx.ok) {
+          sendResponse({ success: false, error: tabCtx.error });
+          return;
+        }
+        sendResponse(await openUnlockPopupForTab(tabCtx));
+        return;
+      }
+
+      if (request.action === "captureLoginCandidate") {
+        const creds = request.creds;
+        if (!creds || typeof creds.password !== "string" || !creds.password) {
+          sendResponse({ success: true, captured: false });
+          return;
+        }
+        const tabCtx = resolveVerifiedTabContext(sender, creds.host);
+        if (!tabCtx.ok) {
+          sendResponse({ success: false, error: tabCtx.error });
+          return;
+        }
+        const key = String(tabCtx.tabId);
+        if (await isNeverSaveOrigin(tabCtx.origin)) {
+          await wipePendingLoginSaveForTab(tabCtx.tabId);
+          sendResponse({ success: true, captured: false, ignored: true });
+          return;
+        }
+        const username = String(creds.username || "").slice(0, 512);
+        try {
+          const session = await ensureUnlockedSession({ refreshTimer: false });
+          const existingSuggestion = buildLoginSuggestion(
+            session.vault?.items,
+            { username, password: creds.password },
+            tabCtx.host
+          );
+          if (!existingSuggestion) {
+            await wipePendingLoginSaveForTab(tabCtx.tabId);
+            sendResponse({ success: true, captured: false, reason: "already_saved" });
+            return;
+          }
+        } catch (_) {
+          // Vault is locked; still keep transient candidate in session storage until post-login confirmation.
+        }
+        const now = Date.now();
+        const map = await readPendingLoginSaves();
+        map[key] = {
+          tabId: tabCtx.tabId,
+          origin: tabCtx.origin,
+          host: tabCtx.host,
+          username,
+          password: String(creds.password),
+          sourceUrl: tabCtx.tabUrl,
+          sourceHadPasswordField: true,
+          createdAt: now,
+          expiresAt: now + PENDING_SAVE_TTL_MS
+        };
+        await writePendingLoginSaves(map);
+        sendResponse({ success: true, captured: true, expiresAt: map[key].expiresAt });
+        return;
+      }
+
+      if (request.action === "getPendingLoginSave") {
+        const tabCtx = resolveVerifiedTabContext(sender);
+        if (!tabCtx.ok) {
+          sendResponse({ success: true, eligible: false });
+          return;
+        }
+        const key = String(tabCtx.tabId);
+        const map = await readPendingLoginSaves();
+        const entry = map[key];
+        if (!entry || entry.origin !== tabCtx.origin || Date.now() > Number(entry.expiresAt || 0)) {
+          sendResponse({ success: true, eligible: false });
+          return;
+        }
+        if (await isNeverSaveOrigin(tabCtx.origin)) {
+          delete map[key];
+          await writePendingLoginSaves(map);
+          sendResponse({ success: true, eligible: false });
+          return;
+        }
+        const outcome = typeof request.outcome === "string" ? request.outcome : "succeeded";
+        if (outcome === "failed" || outcome === "still_on_form") {
+          delete map[key];
+          await writePendingLoginSaves(map);
+          sendResponse({ success: true, eligible: false });
+          return;
+        }
+        if (outcome === "pending_2fa") {
+          sendResponse({ success: true, eligible: false, pending_2fa: true });
+          return;
+        }
+        const meta = await buildSafePendingMetadata(entry);
+        if (meta.alreadySaved) {
+          delete map[key];
+          await writePendingLoginSaves(map);
+          sendResponse({ success: true, eligible: false, reason: "already_saved" });
+          return;
+        }
+        sendResponse({
+          success: true,
+          eligible: true,
+          actionType: meta.actionType,
+          host: meta.host,
+          username: meta.username,
+          title: meta.title,
+          locked: meta.locked
+        });
+        return;
+      }
+
+      if (request.action === "commitPendingLoginSave") {
+        const tabCtx = resolveVerifiedTabContext(sender);
+        if (!tabCtx.ok) {
+          sendResponse({ success: false, error: tabCtx.error });
+          return;
+        }
+        const key = String(tabCtx.tabId);
+        const map = await readPendingLoginSaves();
+        const entry = map[key];
+        if (!entry || entry.origin !== tabCtx.origin || Date.now() > Number(entry.expiresAt || 0)) {
+          sendResponse({ success: false, expired: true, error: "Save prompt expired" });
+          return;
+        }
+        let session;
+        try {
+          session = await ensureUnlockedSession();
+        } catch (err) {
+          sendResponse({ success: false, locked: true, error: err?.message || "Vault is locked" });
+          return;
+        }
+        const suggestion = buildLoginSuggestion(
+          session.vault?.items,
+          { username: entry.username, password: entry.password },
+          entry.host
+        );
+        if (!suggestion) {
+          delete map[key];
+          await writePendingLoginSaves(map);
+          sendResponse({ success: true, already_saved: true });
+          return;
+        }
+        const itemToSave = {
+          id: suggestion.id || generateItemId(),
+          title: suggestion.title,
+          url: entry.origin,
+          username: entry.username,
+          password: entry.password,
+          type: "login",
+          category: "General",
+          folder: "Personal",
+          updated_at: Math.floor(Date.now() / 1000)
+        };
+        const saved = await commitVaultMutation(serverUrl, (vault) => applyItemSave(vault, itemToSave).vault);
+        delete map[key];
+        await writePendingLoginSaves(map);
+        sendResponse({
+          success: true,
+          actionType: suggestion.actionType,
+          data: { ...saved.data, saved: true, count: saved.vault.items.length }
+        });
+        return;
+      }
+
+      if (request.action === "dismissPendingLoginSave") {
+        const tabCtx = resolveVerifiedTabContext(sender);
+        if (!tabCtx.ok) {
+          sendResponse({ success: false, error: tabCtx.error });
+          return;
+        }
+        if (request.neverForSite === true) {
+          await markNeverSaveOrigin(tabCtx.origin);
+        }
+        await wipePendingLoginSaveForTab(tabCtx.tabId);
+        sendResponse({ success: true });
+        return;
+      }
+
+      if (request.action === "getSyncStatus") {
+        const { data } = await fetchWithFallback(serverUrl, "/api/sync/status", "/api/gdrive/status", {
+          method: "GET"
+        });
+        sendResponse({ success: true, data });
+        return;
+      }
+
+      if (request.action === "syncPush") {
+        await ensureUnlockedSession();
+        const { data } = await fetchWithFallback(serverUrl, "/api/sync/push", "/api/gdrive/sync-push", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          requireSuccessField: true
+        });
+        sendResponse({ success: true, data });
+        return;
+      }
+
+      if (request.action === "syncPull") {
+        await ensureUnlockedSession();
+        const { data } = await fetchWithFallback(serverUrl, "/api/sync/pull", "/api/gdrive/sync-pull", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          requireSuccessField: true
+        });
+        const mergedResult = await refreshVaultAfterSyncPull(serverUrl, data);
+        sendResponse({ success: true, data: mergedResult });
+        return;
+      }
+
+      if (request.action === "autofill") {
+        const itemId = typeof request.itemId === "string" ? request.itemId : "";
+        if (!itemId) {
+          sendResponse({ success: false, error: "Item id is required for autofill" });
+          return;
+        }
+        const session = await ensureUnlockedSession();
+        const item = (Array.isArray(session.vault?.items) ? session.vault.items : [])
+          .find(candidate => candidate && candidate.id === itemId && !candidate.trashed && !candidate.archived);
+        if (!item) {
+          sendResponse({ success: false, error: "Vault item is unavailable for autofill" });
+          return;
+        }
+
+        const hasTargetTabId = Number.isInteger(request.targetTabId) && request.targetTabId > 0;
+        const activeTab = hasTargetTabId
+          ? await getTabById(request.targetTabId)
+          : await getActiveTabInCurrentWindow();
+        if (!activeTab?.id) {
+          sendResponse({
+            success: false,
+            error: hasTargetTabId ? "Target tab not found for autofill" : "No active tab found for autofill"
+          });
+          return;
+        }
+
+        let activeHost = "";
+        try {
+          const activeUrl = new URL(activeTab.url);
+          if (activeUrl.protocol === "http:" || activeUrl.protocol === "https:") {
+            activeHost = activeUrl.hostname.toLowerCase();
+          }
+        } catch (e) {
+          activeHost = "";
+        }
+        if (!activeHost) {
+          sendResponse({ success: false, error: "Unable to verify the active website for autofill" });
+          return;
+        }
+
+        const latestSession = await ensureUnlockedSession();
+        const latestItem = (Array.isArray(latestSession.vault?.items) ? latestSession.vault.items : [])
+          .find(candidate => candidate && candidate.id === itemId && !candidate.trashed && !candidate.archived);
+        if (!latestItem) {
+          sendResponse({ success: false, error: "Vault item is unavailable for autofill" });
+          return;
+        }
+        if (!itemMatchesHost(latestItem, activeHost)) {
+          sendResponse({ success: false, error: "This item is not approved for the active website" });
+          return;
+        }
+
+        chrome.tabs.sendMessage(activeTab.id, {
+          action: "fillCredentials",
+          host: activeHost,
+          username: latestItem.username || latestItem.user || "",
+          password: latestItem.password || "",
+          totp: latestItem.totp || ""
+        }, (tabResponse) => {
+          if (chrome.runtime.lastError) {
+            sendResponse({ success: false, error: chrome.runtime.lastError.message || "Content script unavailable on active tab" });
+            return;
+          }
+          if (!tabResponse || tabResponse.filled === false || tabResponse.success === false) {
+            sendResponse({ success: false, error: tabResponse?.error || "Autofill failed in target tab" });
+            return;
+          }
+          sendResponse({ success: true, data: tabResponse });
+        });
+        return;
+      }
+
       if (request.action === "inspectLoginSubmit") {
         const creds = request.creds;
         if (!creds || !creds.password) {
           sendResponse({ success: false });
           return;
         }
-        const headers = await getAuthHeaders();
-        const res = await fetchWithTimeout(`${serverUrl}/api/vault/items`, { headers });
-        if (!res.ok) throw new Error("Vault locked");
-        const data = await res.json();
-        const items = data.items || [];
-        const host = (creds.host || "").toLowerCase();
-        const rootHost = host.split(".").slice(-2).join(".");
-        const inputUser = (creds.username || "").toLowerCase();
-
-        // Find matches for this domain
-        const matches = items.filter(it => {
-          if (it.trashed || it.archived) return false;
-          return domainMatches(it.url, host) || (Array.isArray(it.urls) && it.urls.some(u => domainMatches(u, host)));
-        });
-
-        if (matches.length === 0) {
-          // Completely new site
-          sendResponse({
-            success: true,
-            suggestion: {
-              actionType: "new",
-              host: creds.host,
-              username: creds.username,
-              password: creds.password,
-              title: host.charAt(0).toUpperCase() + host.slice(1)
-            }
-          });
-        } else {
-          // Domain exists: check if same username exists
-          const sameUser = matches.find(m => (m.username || m.user || "").toLowerCase() === inputUser);
-          if (sameUser) {
-            if (sameUser.password === creds.password) {
-              // Identical - no prompt needed
-              sendResponse({ success: true, suggestion: null });
-            } else {
-              // Password changed -> Update suggestion
-              sendResponse({
-                success: true,
-                suggestion: {
-                  actionType: "update",
-                  id: sameUser.id,
-                  host: creds.host,
-                  username: creds.username,
-                  password: creds.password,
-                  title: sameUser.title
-                }
-              });
-            }
-          } else {
-            // New account on existing domain -> Add account suggestion
-            sendResponse({
-              success: true,
-              suggestion: {
-                actionType: "add_account",
-                host: creds.host,
-                username: creds.username,
-                password: creds.password,
-                title: host.charAt(0).toUpperCase() + host.slice(1)
-              }
-            });
-          }
+        const resolved = resolveVerifiedSenderHost(sender, creds.host);
+        if (!resolved.ok) {
+          sendResponse({ success: false, error: resolved.error });
+          return;
         }
+        if (!resolved.host) {
+          sendResponse({ success: false, error: "Invalid host" });
+          return;
+        }
+
+        const session = await ensureUnlockedSession();
+        const suggestion = buildLoginSuggestion(session.vault?.items, creds, resolved.host);
+        sendResponse({ success: true, suggestion });
         return;
       }
 
-      // Default fallback
       sendResponse({ success: false, error: "Unknown action" });
     } catch (err) {
       sendResponse({ success: false, error: err.message || "Execution error" });
     }
   })();
-  return true; // Keep message channel open for async response
+  return true;
 });

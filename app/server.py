@@ -6,6 +6,7 @@ Multi-Cloud Sync (GitHub, GitLab, SafeHost), and local REST API.
 """
 
 import os
+import copy
 import secrets
 import sys
 import json
@@ -21,12 +22,50 @@ import threading
 import re
 import hmac
 import hashlib
+from html import escape as html_escape
+import ipaddress
 import struct
 import urllib.parse
 import urllib.request
 import urllib.error
+from contextlib import contextmanager
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
+
+try:
+    from .recovery import (
+        BACKUP_STAGE_TTL_SECONDS,
+        CHALLENGE_TTL_SECONDS,
+        RECOVERY_RATE_LIMIT,
+        RECOVERY_RATE_WINDOW_SECONDS,
+        RecoveryProtocolError,
+        challenge_message,
+        decode_base64url,
+        encode_base64url,
+        validate_account_id,
+        validate_code_list,
+        validate_p256_public_key,
+        validate_recovery_wrapper,
+        validate_uuid,
+        verify_p256_signature,
+    )
+except ImportError:
+    from recovery import (
+        BACKUP_STAGE_TTL_SECONDS,
+        CHALLENGE_TTL_SECONDS,
+        RECOVERY_RATE_LIMIT,
+        RECOVERY_RATE_WINDOW_SECONDS,
+        RecoveryProtocolError,
+        challenge_message,
+        decode_base64url,
+        encode_base64url,
+        validate_account_id,
+        validate_code_list,
+        validate_p256_public_key,
+        validate_recovery_wrapper,
+        validate_uuid,
+        verify_p256_signature,
+    )
 
 # Paths
 data_dir_env = os.environ.get("AU1_DATA_DIR") or os.environ.get("OTTER_DATA_DIR")
@@ -121,6 +160,8 @@ DB_PATH = DEFAULT_DATA_DIR / "au1password.db"
 active_sessions = {}
 temp_2fa_sessions = {}
 temp_2fa_setups = {}
+oauth_states = {}
+recovery_sessions = {}
 
 def verify_totp(secret: str, code: str, window: int = 1) -> bool:
     """Verify standard RFC 6238 TOTP 6-digit code with +/- window steps."""
@@ -191,6 +232,7 @@ class DBWrapper:
         return self.conn.cursor()
 
 state_lock = threading.RLock()
+_config_lock = threading.RLock()
 _db_lock = threading.RLock()
 _db_initialized = False
 
@@ -238,7 +280,9 @@ def init_db(force=False):
                         created_at DOUBLE PRECISION,
                         updated_at DOUBLE PRECISION,
                         totp_secret TEXT,
-                        totp_enabled INTEGER DEFAULT 0
+                        totp_enabled INTEGER DEFAULT 0,
+                        auth_salt TEXT,
+                        auth_verifier TEXT
                     )
                 """)
                 conn.execute("""
@@ -250,6 +294,42 @@ def init_db(force=False):
                         created_at DOUBLE PRECISION NOT NULL
                     )
                 """)
+                for ddl in (
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_salt TEXT",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_verifier TEXT",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS account_id TEXT",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS account_version INTEGER NOT NULL DEFAULT 1",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS migration_verified INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_generation INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_key_id TEXT",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_public_key TEXT",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_wrapper_json TEXT",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS backup_generation INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS backup_active_set_id TEXT",
+                ):
+                    try:
+                        conn.execute(ddl)
+                    except Exception:
+                        pass
+                for ddl in (
+                    "CREATE UNIQUE INDEX IF NOT EXISTS users_account_id_unique ON users (account_id)",
+                    "CREATE TABLE IF NOT EXISTS recovery_challenges (challenge_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, purpose TEXT NOT NULL, generation INTEGER NOT NULL, account_version INTEGER NOT NULL, account_etag TEXT, nonce_base64url TEXT NOT NULL, context_id TEXT, proof_id TEXT, subject TEXT, expires_at DOUBLE PRECISION NOT NULL, consumed_at DOUBLE PRECISION, created_at DOUBLE PRECISION NOT NULL)",
+                    "CREATE INDEX IF NOT EXISTS recovery_challenges_account_idx ON recovery_challenges (account_id, purpose, expires_at)",
+                    "CREATE TABLE IF NOT EXISTS backup_sets (set_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, generation INTEGER NOT NULL, status TEXT NOT NULL, fingerprint TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL, expires_at DOUBLE PRECISION NOT NULL)",
+                    "CREATE INDEX IF NOT EXISTS backup_sets_account_idx ON backup_sets (account_id, status, expires_at)",
+                    "CREATE TABLE IF NOT EXISTS backup_keys (code_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, set_id TEXT NOT NULL, public_key_base64url TEXT NOT NULL, status TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL, used_at DOUBLE PRECISION)",
+                    "CREATE INDEX IF NOT EXISTS backup_keys_set_idx ON backup_keys (account_id, set_id, status)",
+                    "CREATE TABLE IF NOT EXISTS recovery_rate_limits (account_id TEXT NOT NULL, ip_hash TEXT NOT NULL, window_started_at DOUBLE PRECISION NOT NULL, failure_count INTEGER NOT NULL, PRIMARY KEY (account_id, ip_hash))",
+                ):
+                    conn.execute(ddl)
+                try:
+                    conn.execute("ALTER TABLE recovery_challenges ADD COLUMN IF NOT EXISTS account_etag TEXT")
+                except Exception:
+                    pass
+                try:
+                    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_username_lower_unique ON users (LOWER(username))")
+                except Exception:
+                    pass
             else:
                 conn.execute("""
                     CREATE TABLE IF NOT EXISTS users (
@@ -259,7 +339,9 @@ def init_db(force=False):
                         created_at REAL,
                         updated_at REAL,
                         totp_secret TEXT,
-                        totp_enabled INTEGER DEFAULT 0
+                        totp_enabled INTEGER DEFAULT 0,
+                        auth_salt TEXT,
+                        auth_verifier TEXT
                     )
                 """)
                 conn.execute("""
@@ -271,12 +353,38 @@ def init_db(force=False):
                         created_at REAL NOT NULL
                     )
                 """)
+                for ddl in (
+                    "ALTER TABLE users ADD COLUMN totp_secret TEXT",
+                    "ALTER TABLE users ADD COLUMN totp_enabled INTEGER DEFAULT 0",
+                    "ALTER TABLE users ADD COLUMN auth_salt TEXT",
+                    "ALTER TABLE users ADD COLUMN auth_verifier TEXT",
+                    "ALTER TABLE users ADD COLUMN account_id TEXT",
+                    "ALTER TABLE users ADD COLUMN account_version INTEGER NOT NULL DEFAULT 1",
+                    "ALTER TABLE users ADD COLUMN migration_verified INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE users ADD COLUMN recovery_generation INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE users ADD COLUMN recovery_key_id TEXT",
+                    "ALTER TABLE users ADD COLUMN recovery_public_key TEXT",
+                    "ALTER TABLE users ADD COLUMN recovery_wrapper_json TEXT",
+                    "ALTER TABLE users ADD COLUMN backup_generation INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE users ADD COLUMN backup_active_set_id TEXT",
+                ):
+                    try:
+                        conn.execute(ddl)
+                    except Exception:
+                        pass
+                for ddl in (
+                    "CREATE UNIQUE INDEX IF NOT EXISTS users_account_id_unique ON users (account_id)",
+                    "CREATE TABLE IF NOT EXISTS recovery_challenges (challenge_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, purpose TEXT NOT NULL, generation INTEGER NOT NULL, account_version INTEGER NOT NULL, account_etag TEXT, nonce_base64url TEXT NOT NULL, context_id TEXT, proof_id TEXT, subject TEXT, expires_at REAL NOT NULL, consumed_at REAL, created_at REAL NOT NULL)",
+                    "CREATE INDEX IF NOT EXISTS recovery_challenges_account_idx ON recovery_challenges (account_id, purpose, expires_at)",
+                    "CREATE TABLE IF NOT EXISTS backup_sets (set_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, generation INTEGER NOT NULL, status TEXT NOT NULL, fingerprint TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL)",
+                    "CREATE INDEX IF NOT EXISTS backup_sets_account_idx ON backup_sets (account_id, status, expires_at)",
+                    "CREATE TABLE IF NOT EXISTS backup_keys (code_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, set_id TEXT NOT NULL, public_key_base64url TEXT NOT NULL, status TEXT NOT NULL, created_at REAL NOT NULL, used_at REAL)",
+                    "CREATE INDEX IF NOT EXISTS backup_keys_set_idx ON backup_keys (account_id, set_id, status)",
+                    "CREATE TABLE IF NOT EXISTS recovery_rate_limits (account_id TEXT NOT NULL, ip_hash TEXT NOT NULL, window_started_at REAL NOT NULL, failure_count INTEGER NOT NULL, PRIMARY KEY (account_id, ip_hash))",
+                ):
+                    conn.execute(ddl)
                 try:
-                    conn.execute("ALTER TABLE users ADD COLUMN totp_secret TEXT")
-                except Exception:
-                    pass
-                try:
-                    conn.execute("ALTER TABLE users ADD COLUMN totp_enabled INTEGER DEFAULT 0")
+                    conn.execute("ALTER TABLE recovery_challenges ADD COLUMN account_etag TEXT")
                 except Exception:
                     pass
         _db_initialized = True
@@ -324,6 +432,38 @@ unlock_rate_limiter = {
     "lockout_until": 0.0,
     "last_attempt": 0.0
 }
+
+def check_single_user_rate_limit() -> int:
+    """Thread-safe check for single-user unlock lockout remaining seconds."""
+    now = time.time()
+    with state_lock:
+        if now < unlock_rate_limiter["lockout_until"]:
+            return int(unlock_rate_limiter["lockout_until"] - now) + 1
+        return 0
+
+def record_single_user_failed_attempt() -> int:
+    """Thread-safe failure recorder for single-user unlock; returns lockout penalty seconds if triggered."""
+    now = time.time()
+    with state_lock:
+        if now - unlock_rate_limiter.get("last_attempt", 0.0) > 900:
+            unlock_rate_limiter["failed_attempts"] = 0
+        unlock_rate_limiter["failed_attempts"] += 1
+        unlock_rate_limiter["last_attempt"] = now
+        attempts = unlock_rate_limiter["failed_attempts"]
+        if attempts >= 5:
+            penalty = min(300, 2 ** (attempts - 4) * 5)
+            unlock_rate_limiter["lockout_until"] = now + penalty
+            print(f"[Security Alert] Brute-force threshold reached ({attempts} failed attempts). Locked for {penalty}s.")
+            return penalty
+        return 0
+
+def reset_single_user_rate_limit():
+    """Thread-safe reset for single-user unlock rate limiter."""
+    with state_lock:
+        unlock_rate_limiter["failed_attempts"] = 0
+        unlock_rate_limiter["lockout_until"] = 0.0
+        unlock_rate_limiter["last_attempt"] = 0.0
+
 per_key_rate_limiter = {}
 
 def check_rate_limit(key: str) -> int:
@@ -368,9 +508,19 @@ def prune_expired_sessions():
         expired_setups = [k for k, v in temp_2fa_setups.items() if v.get("expires_at", 0) < now]
         for k in expired_setups:
             temp_2fa_setups.pop(k, None)
-        expired_sess = [k for k, v in active_sessions.items() if now - v.get("token_created_at", now) > 86400]
+        expired_oauth = [k for k, v in oauth_states.items() if v.get("expires_at", 0) < now]
+        for k in expired_oauth:
+            oauth_states.pop(k, None)
+        expired_sess = [
+            k for k, v in active_sessions.items()
+            if (now - v.get("token_created_at", now) > 86400)
+            or (v.get("expires_at") is not None and now > v["expires_at"])
+        ]
         for k in expired_sess:
             active_sessions.pop(k, None)
+        expired_recovery = [k for k, v in recovery_sessions.items() if v.get("expires_at", 0) < now]
+        for k in expired_recovery:
+            recovery_sessions.pop(k, None)
 
 def get_local_ip():
     try:
@@ -385,25 +535,94 @@ def get_local_ip():
         except Exception:
             return "127.0.0.1"
 
+SECRET_CONFIG_KEYS = {
+    "client_secret", "access_token", "refresh_token", "auth_token",
+    "token", "pat", "password", "secret", "api_key", "private_key"
+}
+
+def is_masked_or_empty_secret(val) -> bool:
+    """Return True if secret value is None, empty, or a masked placeholder."""
+    if val is None:
+        return True
+    s = str(val).strip()
+    if not s:
+        return True
+    if "••••" in s or "***" in s or set(s) <= {"*", "•"}:
+        return True
+    return False
+
+def _deep_merge_config(dst: dict, src: dict, preserve_secrets: bool = True) -> dict:
+    """Recursively merge src dict into dst, preserving existing secrets when omitted or masked."""
+    if not isinstance(src, dict):
+        return dst
+    for k, v in src.items():
+        if isinstance(v, dict):
+            if not isinstance(dst.get(k), dict):
+                dst[k] = {}
+            _deep_merge_config(dst[k], v, preserve_secrets=preserve_secrets)
+        elif preserve_secrets and k in SECRET_CONFIG_KEYS:
+            if is_masked_or_empty_secret(v):
+                continue
+            dst[k] = v
+        else:
+            dst[k] = v
+    return dst
+
+def _redact_dict_secrets(obj):
+    if isinstance(obj, dict):
+        res = {}
+        for k, v in obj.items():
+            if k in SECRET_CONFIG_KEYS:
+                is_set = bool(v)
+                res[f"{k}_configured"] = is_set
+                res[k] = "••••••••" if is_set else ""
+            else:
+                res[k] = _redact_dict_secrets(v)
+        return res
+    if isinstance(obj, list):
+        return [_redact_dict_secrets(item) for item in obj]
+    return obj
+
+def redact_config(cfg: dict) -> dict:
+    """Return a deep-copied config with all secrets masked and *_configured flags added."""
+    return _redact_dict_secrets(copy.deepcopy(cfg))
+
 def load_config():
-    if DEFAULT_CONFIG_PATH.exists():
-        try:
-            with open(DEFAULT_CONFIG_PATH, "r", encoding="utf-8") as f:
-                user_cfg = json.load(f)
-                cfg = DEFAULT_CONFIG.copy()
-                for section in ["vault", "gdrive", "security", "appearance"]:
-                    if section in user_cfg:
-                        cfg[section].update(user_cfg[section])
-                return cfg
-        except Exception as e:
-            print(f"[Config] Error loading config: {e}, using defaults")
-    return DEFAULT_CONFIG.copy()
+    with _config_lock:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        if DEFAULT_CONFIG_PATH.exists():
+            try:
+                with open(DEFAULT_CONFIG_PATH, "r", encoding="utf-8") as f:
+                    user_cfg = json.load(f)
+                    if isinstance(user_cfg, dict):
+                        _deep_merge_config(cfg, user_cfg, preserve_secrets=False)
+                    return cfg
+            except Exception as e:
+                print(f"[Config] Error loading config: {e}, using defaults")
+        return cfg
 
 def save_config(cfg):
-    DEFAULT_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    with open(DEFAULT_CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2)
-    return cfg
+    with _config_lock:
+        cfg_dir = DEFAULT_CONFIG_PATH.parent
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".config_", suffix=".tmp", dir=str(cfg_dir))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.chmod(tmp_name, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_name, DEFAULT_CONFIG_PATH)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return cfg
 
 def load_tokens():
     if DEFAULT_TOKEN_PATH.exists():
@@ -551,6 +770,275 @@ def write_envelope_atomically(path: Path, envelope: dict, backup: bool = True):
         shutil.copy2(path, backup_file)
 
     os.replace(temp_path, path)
+
+# ==============================================================================
+# ZERO-KNOWLEDGE AUTH & ENCRYPTED ENVELOPE HELPERS
+# ==============================================================================
+
+USERNAME_RE = re.compile(r"^[a-zA-Z0-9_\-\.]{3,32}$")
+FORBIDDEN_PLAINTEXT_ENVELOPE_KEYS = {"items", "folders", "password", "vault"}
+_ZK_PRELOGIN_KEYS = {}
+_prelogin_rate_limiter = {}
+
+def _get_zk_prelogin_key() -> bytes:
+    """Return a persistent per-install HMAC key for deterministic anti-enumeration fake salts."""
+    key_path = DEFAULT_DATA_DIR / ".zk_prelogin_key"
+    cache_key = str(key_path)
+    with _config_lock:
+        if cache_key in _ZK_PRELOGIN_KEYS:
+            return _ZK_PRELOGIN_KEYS[cache_key]
+        try:
+            if key_path.exists():
+                raw = bytes.fromhex(key_path.read_text(encoding="utf-8").strip())
+                if len(raw) >= 32:
+                    _ZK_PRELOGIN_KEYS[cache_key] = raw[:32]
+                    return _ZK_PRELOGIN_KEYS[cache_key]
+            key_path.parent.mkdir(parents=True, exist_ok=True)
+            new_key = os.urandom(32)
+            fd, tmp_name = tempfile.mkstemp(prefix=".zkkey_", suffix=".tmp", dir=str(key_path.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(new_key.hex())
+                    f.flush()
+                try:
+                    os.chmod(tmp_name, 0o600)
+                except OSError:
+                    pass
+                os.replace(tmp_name, key_path)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+            _ZK_PRELOGIN_KEYS[cache_key] = new_key
+            return new_key
+        except Exception:
+            fallback = os.urandom(32)
+            _ZK_PRELOGIN_KEYS[cache_key] = fallback
+            return fallback
+
+def _check_prelogin_rate_limit(client_ip: str, limit: int = 60, window_secs: int = 60) -> int:
+    now = time.time()
+    key = f"prelogin:{client_ip}"
+    with state_lock:
+        if len(_prelogin_rate_limiter) > 5000:
+            stale = [k for k, v in _prelogin_rate_limiter.items() if not v or now - v[-1] > window_secs]
+            for k in stale:
+                _prelogin_rate_limiter.pop(k, None)
+        timestamps = [ts for ts in _prelogin_rate_limiter.get(key, []) if now - ts < window_secs]
+        if len(timestamps) >= limit:
+            _prelogin_rate_limiter[key] = timestamps
+            return max(1, int(window_secs - (now - timestamps[0])) + 1)
+        timestamps.append(now)
+        _prelogin_rate_limiter[key] = timestamps
+        return 0
+
+def _decode_b64_strict(val, field_name: str) -> bytes:
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"{field_name} must be a non-empty Base64 string")
+    try:
+        return base64.b64decode(val.strip(), validate=True)
+    except Exception:
+        raise ValueError(f"{field_name} is not valid Base64")
+
+def _build_auth_verifier(auth_proof_bytes: bytes) -> str:
+    if not isinstance(auth_proof_bytes, (bytes, bytearray)) or len(auth_proof_bytes) != 32:
+        raise ValueError("auth_proof must be 32 bytes")
+    server_salt = os.urandom(16)
+    iterations = 100_000
+    digest = hashlib.pbkdf2_hmac("sha256", bytes(auth_proof_bytes), server_salt, iterations, dklen=32)
+    return (
+        f"pbkdf2_sha256${iterations}$"
+        f"{base64.b64encode(server_salt).decode('ascii')}$"
+        f"{base64.b64encode(digest).decode('ascii')}"
+    )
+
+def _verify_auth_proof(auth_proof_bytes: bytes, stored_verifier: str) -> bool:
+    if not isinstance(auth_proof_bytes, (bytes, bytearray)) or not isinstance(stored_verifier, str):
+        return False
+    parts = stored_verifier.split("$")
+    if len(parts) != 4 or parts[0] != "pbkdf2_sha256":
+        return False
+    try:
+        iters = int(parts[1])
+        if not (100_000 <= iters <= 5_000_000):
+            return False
+        server_salt = base64.b64decode(parts[2], validate=True)
+        expected_digest = base64.b64decode(parts[3], validate=True)
+    except Exception:
+        return False
+    candidate = hashlib.pbkdf2_hmac("sha256", bytes(auth_proof_bytes), server_salt, iters, dklen=len(expected_digest))
+    return secrets.compare_digest(candidate, expected_digest)
+
+def _derive_legacy_auth_material(password: str, kdf_iterations: int) -> tuple:
+    auth_salt = os.urandom(32)
+    auth_salt_b64 = base64.b64encode(auth_salt).decode("ascii")
+    k_auth = derive_key(password, auth_salt, kdf_iterations)
+    return auth_salt_b64, _build_auth_verifier(k_auth)
+
+def validate_encrypted_envelope(env, allow_legacy_format: bool = False) -> dict:
+    """Validate VaultEnvelope boundary (Spec §3.4): strict au1password-vault-v1, no plaintext keys."""
+    if not isinstance(env, dict):
+        raise ValueError("Envelope must be a JSON object")
+    if any(k in env for k in FORBIDDEN_PLAINTEXT_ENVELOPE_KEYS):
+        raise ValueError("Plaintext vault fields (items, folders, password, vault) are forbidden in encrypted envelope")
+    fmt = env.get("format")
+    if allow_legacy_format:
+        if fmt not in ("au1password-vault-v1", "otter-vault-v1"):
+            raise ValueError("Unsupported envelope format")
+    elif fmt != "au1password-vault-v1":
+        raise ValueError("Envelope format must be 'au1password-vault-v1'")
+
+    version = env.get("version")
+    if isinstance(version, bool) or version != 1:
+        raise ValueError("Envelope version must be 1")
+
+    kdf = env.get("kdf")
+    if not isinstance(kdf, dict) or kdf.get("algorithm") != "PBKDF2-HMAC-SHA256":
+        raise ValueError("Envelope kdf.algorithm must be 'PBKDF2-HMAC-SHA256'")
+    salt_bytes = _decode_b64_strict(kdf.get("salt_base64"), "kdf.salt_base64")
+    if len(salt_bytes) < 16:
+        raise ValueError("Envelope kdf.salt_base64 must decode to at least 16 bytes")
+    iters = kdf.get("iterations")
+    if isinstance(iters, bool) or not isinstance(iters, int) or not (100_000 <= iters <= 5_000_000):
+        raise ValueError("Envelope kdf.iterations must be an integer between 100000 and 5000000")
+
+    cipher = env.get("cipher")
+    if not isinstance(cipher, dict) or cipher.get("algorithm") != "AES-256-GCM":
+        raise ValueError("Envelope cipher.algorithm must be 'AES-256-GCM'")
+    iv_bytes = _decode_b64_strict(cipher.get("iv_base64"), "cipher.iv_base64")
+    if len(iv_bytes) != 12:
+        raise ValueError("Envelope cipher.iv_base64 must decode to 12 bytes")
+    tag_bytes = _decode_b64_strict(cipher.get("tag_base64"), "cipher.tag_base64")
+    if len(tag_bytes) != 16:
+        raise ValueError("Envelope cipher.tag_base64 must decode to 16 bytes")
+
+    ct_bytes = _decode_b64_strict(env.get("ciphertext_base64"), "ciphertext_base64")
+    if len(ct_bytes) == 0:
+        raise ValueError("Envelope ciphertext_base64 must be non-empty")
+    return env
+
+def _compute_envelope_etag(env_or_str) -> str:
+    if isinstance(env_or_str, str):
+        try:
+            parsed = json.loads(env_or_str)
+            canonical = json.dumps(parsed, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        except Exception:
+            canonical = env_or_str.encode("utf-8")
+    elif isinstance(env_or_str, dict):
+        canonical = json.dumps(env_or_str, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    else:
+        canonical = json.dumps(env_or_str, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+def _compute_account_etag(account_id, account_version, envelope):
+    material = "\x00".join((
+        str(account_id),
+        str(account_version),
+        _compute_envelope_etag(envelope or ""),
+    )).encode("utf-8")
+    return hashlib.sha256(material).hexdigest()
+
+_GENERIC_RECOVERY_ERROR = "Unable to process recovery request"
+
+def _generic_recovery_failure(status=401):
+    return {"error": _GENERIC_RECOVERY_ERROR}, status
+
+@contextmanager
+def _db_transaction(conn):
+    prev_autocommit = None
+    if conn.is_pg:
+        prev_autocommit = conn.conn.autocommit
+        conn.conn.autocommit = False
+        conn.execute("BEGIN")
+    else:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        conn.conn.commit()
+    except Exception:
+        conn.conn.rollback()
+        raise
+    finally:
+        if conn.is_pg and prev_autocommit is not None:
+            conn.conn.autocommit = prev_autocommit
+
+def _valid_expected_version(value):
+    return not isinstance(value, bool) and isinstance(value, int) and value > 0
+
+def _validate_expected_state(body):
+    version = body.get("expected_version")
+    etag = body.get("expected_etag")
+    if not _valid_expected_version(version) or not isinstance(etag, str) or not etag:
+        raise RecoveryProtocolError("invalid request")
+    return version, etag
+
+def _account_row_by_id(conn, account_id):
+    return conn.execute(
+        "SELECT username, account_id, account_version, envelope, recovery_generation, recovery_key_id, recovery_public_key, recovery_wrapper_json, backup_generation, backup_active_set_id, auth_salt, auth_verifier, totp_secret, totp_enabled "
+        "FROM users WHERE account_id = ?",
+        (account_id,),
+    ).fetchone()
+
+def _lock_account_row_by_id(conn, account_id):
+    if conn.is_pg:
+        conn.execute("SELECT account_id FROM users WHERE account_id = ? FOR UPDATE", (account_id,)).fetchone()
+    return _account_row_by_id(conn, account_id)
+
+class _RecoveryStateConflict(Exception):
+    pass
+
+def _account_state_payload(row):
+    if not row:
+        return None
+    return {
+        "account_id": row[1],
+        "account_version": int(row[2] or 1),
+        "account_etag": _compute_account_etag(row[1], int(row[2] or 1), row[3]),
+        "recovery_generation": int(row[4] or 0),
+        "recovery_enrolled": bool(row[6] and row[7]),
+        "backup_generation": int(row[8] or 0),
+        "backup_active": bool(row[9]),
+    }
+
+def _recovery_ip_hash(client_ip):
+    return hashlib.sha256(str(client_ip or "unknown").encode("utf-8")).hexdigest()
+
+def _recovery_rate_limited(conn, account_id, ip_hash, now):
+    row = conn.execute(
+        "SELECT window_started_at, failure_count FROM recovery_rate_limits WHERE account_id = ? AND ip_hash = ?",
+        (account_id, ip_hash),
+    ).fetchone()
+    if not row:
+        return False
+    started, failures = float(row[0]), int(row[1])
+    return now - started < RECOVERY_RATE_WINDOW_SECONDS and failures >= RECOVERY_RATE_LIMIT
+
+def _record_recovery_failure(conn, account_id, ip_hash, now):
+    conn.execute(
+        "INSERT INTO recovery_rate_limits (account_id, ip_hash, window_started_at, failure_count) VALUES (?, ?, ?, 1) "
+        "ON CONFLICT (account_id, ip_hash) DO UPDATE SET "
+        "window_started_at = CASE WHEN excluded.window_started_at - recovery_rate_limits.window_started_at >= ? "
+        "THEN excluded.window_started_at ELSE recovery_rate_limits.window_started_at END, "
+        "failure_count = CASE WHEN excluded.window_started_at - recovery_rate_limits.window_started_at >= ? "
+        "THEN 1 ELSE recovery_rate_limits.failure_count + 1 END",
+        (account_id, ip_hash, now, RECOVERY_RATE_WINDOW_SECONDS, RECOVERY_RATE_WINDOW_SECONDS),
+    )
+    row = conn.execute(
+        "SELECT failure_count FROM recovery_rate_limits WHERE account_id = ? AND ip_hash = ?",
+        (account_id, ip_hash),
+    ).fetchone()
+    return int(row[0])
+
+def _clear_recovery_failures(conn, account_id, ip_hash):
+    conn.execute("DELETE FROM recovery_rate_limits WHERE account_id = ? AND ip_hash = ?", (account_id, ip_hash))
+
+def _require_protocol_fields(body, required, optional=()):
+    if not isinstance(body, dict):
+        raise RecoveryProtocolError("invalid request")
+    keys = set(body)
+    if not set(required).issubset(keys) or keys.difference(set(required) | set(optional)):
+        raise RecoveryProtocolError("invalid request")
 
 # ==============================================================================
 # REAL GOOGLE DRIVE V3 & OAUTH 2.0 INTEGRATION
@@ -812,15 +1300,142 @@ def github_download_vault(cfg_gh: dict, vault_path: Path) -> dict:
         write_envelope_atomically(vault_path, envelope, backup=True)
         return envelope
 
+_DISALLOWED_SYNC_HOSTNAMES = {
+    "localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback",
+    "metadata", "metadata.google.internal", "instance-data",
+}
+
+def _is_unsafe_ip(ip_obj) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+        return _is_unsafe_ip(ip_obj.ipv4_mapped)
+    if (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    ):
+        return True
+    if isinstance(ip_obj, ipaddress.IPv4Address):
+        if ip_obj in ipaddress.ip_network("100.64.0.0/10") or ip_obj in ipaddress.ip_network("0.0.0.0/8"):
+            return True
+    return False
+
+def _parse_ip_literal(host: str):
+    clean = host.strip("[]")
+    if "%" in clean:
+        clean = clean.split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(clean)
+    except ValueError:
+        pass
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(clean))
+    except OSError:
+        return None
+
+def validate_sync_url(url: str, resolve_dns: bool = True) -> str:
+    """Validate remote sync URLs against SSRF (HTTPS only, public hosts/IPs)."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("Sync URL is required")
+    cleaned = url.strip()
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme.lower() != "https":
+        raise ValueError("Sync URL must use the https:// scheme")
+    if parsed.username or parsed.password:
+        raise ValueError("Sync URL must not contain embedded credentials")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("Sync URL must include a valid hostname")
+    if (
+        host in _DISALLOWED_SYNC_HOSTNAMES
+        or host.endswith(".local")
+        or host.endswith(".localhost")
+        or host.endswith(".internal")
+        or host.endswith(".arpa")
+    ):
+        raise ValueError(f"Sync URL host '{host}' is disallowed")
+
+    ip_lit = _parse_ip_literal(host)
+    if ip_lit is not None:
+        if _is_unsafe_ip(ip_lit):
+            raise ValueError(f"Sync URL IP '{ip_lit}' is in a disallowed private, loopback, or metadata range")
+        return cleaned
+
+    if resolve_dns:
+        port = parsed.port or 443
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            for info in infos:
+                sockaddr = info[4]
+                if sockaddr:
+                    resolved_ip = _parse_ip_literal(sockaddr[0])
+                    if resolved_ip is not None and _is_unsafe_ip(resolved_ip):
+                        raise ValueError(f"Sync URL host '{host}' resolves to a disallowed IP address")
+        except socket.gaierror:
+            pass
+
+    return cleaned
+
+class _SafeSyncRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        validate_sync_url(newurl, resolve_dns=True)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+_SAFE_SYNC_OPENER = urllib.request.build_opener(_SafeSyncRedirectHandler)
+
+def _safe_sync_urlopen(req, timeout=15):
+    validate_sync_url(req.full_url, resolve_dns=True)
+    return _SAFE_SYNC_OPENER.open(req, timeout=timeout)
+
+def _normalize_sync_provider_fields(provider: str, p_cfg: dict) -> dict:
+    if not isinstance(p_cfg, dict):
+        return {}
+    out = dict(p_cfg)
+    if provider == "github" and "type" in out and "target_type" not in out:
+        out["target_type"] = out.pop("type")
+    elif provider == "gitlab":
+        if "server" in out and "server_url" not in out:
+            out["server_url"] = out.pop("server")
+        if "project" in out and "project_id" not in out:
+            out["project_id"] = out.pop("project")
+    elif provider == "safehost":
+        if "endpoint" in out and "endpoint_url" not in out:
+            out["endpoint_url"] = out.pop("endpoint")
+        if "token" in out and "auth_token" not in out:
+            out["auth_token"] = out.pop("token")
+    return out
+
+def _validate_sync_urls_in_config(sync_section: dict):
+    if not isinstance(sync_section, dict):
+        return
+    gl = sync_section.get("gitlab")
+    if isinstance(gl, dict):
+        raw_gl_url = gl.get("server_url")
+        if raw_gl_url is not None and not isinstance(raw_gl_url, str):
+            raise ValueError("GitLab server_url must be a string")
+        gl_url = (raw_gl_url or "").strip()
+        if gl_url:
+            validate_sync_url(gl_url, resolve_dns=True)
+    sh = sync_section.get("safehost")
+    if isinstance(sh, dict):
+        raw_sh_url = sh.get("endpoint_url")
+        if raw_sh_url is not None and not isinstance(raw_sh_url, str):
+            raise ValueError("SafeHost endpoint_url must be a string")
+        sh_url = (raw_sh_url or "").strip()
+        if sh_url:
+            validate_sync_url(sh_url, resolve_dns=True)
+
 def gitlab_test_connection(server_url: str, token: str) -> dict:
     """Validate GitLab Personal/Project Access Token."""
     if not token:
         raise ValueError("GitLab token is required")
-    base_url = (server_url or "https://gitlab.com").rstrip("/")
+    base_url = validate_sync_url((server_url or "https://gitlab.com").rstrip("/"))
     req = urllib.request.Request(f"{base_url}/api/v4/user")
     req.add_header("PRIVATE-TOKEN", token)
     req.add_header("User-Agent", "Au1Password-Vault/1.0")
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with _safe_sync_urlopen(req, timeout=10) as resp:
         data = json.loads(resp.read().decode("utf-8"))
         return {"username": data.get("username"), "name": data.get("name"), "id": data.get("id")}
 
@@ -836,7 +1451,7 @@ def gitlab_upload_vault(cfg_gl: dict, vault_path: Path) -> dict:
     if not project_id:
         raise ValueError("GitLab Project ID or URL-encoded path is required")
 
-    server_url = (cfg_gl.get("server_url") or "https://gitlab.com").rstrip("/")
+    server_url = validate_sync_url((cfg_gl.get("server_url") or "https://gitlab.com").rstrip("/"))
     branch = cfg_gl.get("branch", "main").strip() or "main"
     file_path = urllib.parse.quote(cfg_gl.get("file_path", "vault.enc").strip() or "vault.enc", safe="")
     encoded_project = urllib.parse.quote(project_id, safe="")
@@ -848,7 +1463,7 @@ def gitlab_upload_vault(cfg_gl: dict, vault_path: Path) -> dict:
         check_req = urllib.request.Request(check_url)
         check_req.add_header("PRIVATE-TOKEN", token)
         check_req.add_header("User-Agent", "Au1Password-Vault/1.0")
-        with urllib.request.urlopen(check_req, timeout=10) as resp:
+        with _safe_sync_urlopen(check_req, timeout=10) as resp:
             exists = True
     except urllib.error.HTTPError as e:
         if e.code == 404:
@@ -869,7 +1484,7 @@ def gitlab_upload_vault(cfg_gl: dict, vault_path: Path) -> dict:
     req.add_header("PRIVATE-TOKEN", token)
     req.add_header("Content-Type", "application/json")
     req.add_header("User-Agent", "Au1Password-Vault/1.0")
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with _safe_sync_urlopen(req, timeout=15) as resp:
         data = json.loads(resp.read().decode("utf-8"))
         return {"file_path": data.get("file_path"), "action": "updated" if exists else "created", "provider": "gitlab"}
 
@@ -882,7 +1497,7 @@ def gitlab_download_vault(cfg_gl: dict, vault_path: Path) -> dict:
     if not project_id:
         raise ValueError("GitLab Project ID is required")
 
-    server_url = (cfg_gl.get("server_url") or "https://gitlab.com").rstrip("/")
+    server_url = validate_sync_url((cfg_gl.get("server_url") or "https://gitlab.com").rstrip("/"))
     branch = cfg_gl.get("branch", "main").strip() or "main"
     file_path = urllib.parse.quote(cfg_gl.get("file_path", "vault.enc").strip() or "vault.enc", safe="")
     encoded_project = urllib.parse.quote(project_id, safe="")
@@ -891,7 +1506,7 @@ def gitlab_download_vault(cfg_gl: dict, vault_path: Path) -> dict:
     req = urllib.request.Request(raw_url)
     req.add_header("PRIVATE-TOKEN", token)
     req.add_header("User-Agent", "Au1Password-Vault/1.0")
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with _safe_sync_urlopen(req, timeout=15) as resp:
         content = resp.read().decode("utf-8")
         envelope = json.loads(content)
         write_envelope_atomically(vault_path, envelope, backup=True)
@@ -905,6 +1520,7 @@ def safehost_upload_vault(cfg_sh: dict, vault_path: Path) -> dict:
     endpoint_url = cfg_sh.get("endpoint_url", "").strip()
     if not endpoint_url:
         raise ValueError("SafeHost endpoint URL is not configured")
+    endpoint_url = validate_sync_url(endpoint_url)
 
     auth_type = cfg_sh.get("auth_type", "bearer").lower()
     auth_token = cfg_sh.get("auth_token", "").strip()
@@ -920,7 +1536,7 @@ def safehost_upload_vault(cfg_sh: dict, vault_path: Path) -> dict:
         elif auth_type == "header":
             req.add_header("X-SafeHost-Key", auth_token)
 
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with _safe_sync_urlopen(req, timeout=15) as resp:
         return {"status": resp.status, "action": "pushed", "provider": "safehost"}
 
 def safehost_download_vault(cfg_sh: dict, vault_path: Path) -> dict:
@@ -928,6 +1544,7 @@ def safehost_download_vault(cfg_sh: dict, vault_path: Path) -> dict:
     endpoint_url = cfg_sh.get("endpoint_url", "").strip()
     if not endpoint_url:
         raise ValueError("SafeHost endpoint URL is not configured")
+    endpoint_url = validate_sync_url(endpoint_url)
 
     auth_type = cfg_sh.get("auth_type", "bearer").lower()
     auth_token = cfg_sh.get("auth_token", "").strip()
@@ -942,7 +1559,7 @@ def safehost_download_vault(cfg_sh: dict, vault_path: Path) -> dict:
         elif auth_type == "header":
             req.add_header("X-SafeHost-Key", auth_token)
 
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with _safe_sync_urlopen(req, timeout=15) as resp:
         content = resp.read().decode("utf-8")
         envelope = json.loads(content)
         write_envelope_atomically(vault_path, envelope, backup=True)
@@ -1191,7 +1808,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         if origin:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Vault-Token")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
             self.send_header("Vary", "Origin")
 
         # Hardened defense-in-depth headers
@@ -1214,13 +1831,31 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
         self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 
+    def _normalize_host_header(self) -> str:
+        """Extract hostname from HTTP Host header, handling bracketed IPv6 literals cleanly."""
+        host = (self.headers.get("Host") or "").strip().lower()
+        if not host:
+            return ""
+        if host.startswith("["):
+            end_bracket = host.find("]")
+            if end_bracket == -1:
+                return host
+            inner = host[1:end_bracket]
+            rest = host[end_bracket + 1:]
+            if not rest or (rest.startswith(":") and rest[1:].isdigit()):
+                return inner
+            return host
+        if host.count(":") > 1:
+            return host
+        return host.split(":", 1)[0]
+
     def _validate_origin_and_host(self) -> tuple:
         """Check Origin and Host against strict whitelist to prevent DNS Rebinding and CSRF/SOP bypass."""
         origin = self.headers.get("Origin")
-        host_header = self.headers.get("Host", "").split(":")[0].lower()
+        host_header = self._normalize_host_header()
 
         # 1. Host Validation (Prevent DNS Rebinding attacks)
-        if host_header and host_header not in ("127.0.0.1", "localhost", "0.0.0.0"):
+        if host_header and host_header not in ("127.0.0.1", "localhost", "0.0.0.0", "::1"):
             cfg = load_config()
             allowed_hosts = set(cfg.get("server", {}).get("allowed_hosts", []))
             env_allowed_hosts = os.environ.get("ALLOWED_HOSTS", "")
@@ -1247,18 +1882,43 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             # Same-origin direct requests, curl, or CLI
             return True, ""
 
-        if origin in self.ALLOWED_ORIGINS or origin.startswith("chrome-extension://"):
+        if origin in self.ALLOWED_ORIGINS:
             return True, origin
 
-        clean_origin = origin.lower()
-        if (
-            clean_origin.endswith(".onrender.com")
-            or clean_origin.endswith(".hf.space")
-            or clean_origin == "https://huggingface.co"
-            or clean_origin.endswith(".huggingface.co")
+        parsed_origin = urllib.parse.urlparse(origin)
+        origin_scheme = (parsed_origin.scheme or "").lower()
+        origin_host = (parsed_origin.hostname or "").lower()
+        origin_netloc = (parsed_origin.netloc or "").strip()
+
+        if origin_scheme == "chrome-extension":
+            if (
+                not origin_netloc
+                or parsed_origin.path not in ("", "/")
+                or parsed_origin.query
+                or parsed_origin.fragment
+                or not re.match(r"^[a-zA-Z0-9_-]{3,64}$", origin_netloc)
+            ):
+                print(f"[Security Alert] Rejected malformed extension origin: {origin}")
+                return False, ""
+            cfg = load_config()
+            allowed_ext_ids = set(cfg.get("server", {}).get("allowed_extension_ids", []))
+            env_ext_ids = os.environ.get("ALLOWED_EXTENSION_IDS", "")
+            if env_ext_ids:
+                allowed_ext_ids.update([e.strip() for e in env_ext_ids.split(",") if e.strip()])
+            if allowed_ext_ids and origin_netloc not in allowed_ext_ids:
+                print(f"[Security Alert] Rejected non-allowlisted extension origin: {origin}")
+                return False, ""
+            return True, origin
+
+        if origin_scheme == "https" and (
+            origin_host.endswith(".onrender.com")
+            or origin_host.endswith(".hf.space")
+            or origin_host == "huggingface.co"
+            or origin_host.endswith(".huggingface.co")
         ):
             return True, origin
 
+        clean_origin = origin.lower()
         cfg = load_config()
         allowed_origins = set(cfg.get("server", {}).get("allowed_origins", []))
         env_allowed_origins = os.environ.get("ALLOWED_ORIGINS", "")
@@ -1268,7 +1928,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         is_origin_allowed = (
             "*" in allowed_origins
             or clean_origin in allowed_origins
-            or any(o.startswith("*.") and clean_origin.endswith(o[1:]) for o in allowed_origins)
+            or any(o.startswith("*.") and origin_host.endswith(o[1:]) for o in allowed_origins)
         )
 
         if is_origin_allowed:
@@ -1286,40 +1946,29 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         return ""
 
     def _is_loopback_host(self) -> bool:
-        host_hdr = self.headers.get("Host", "").split(":")[0].lower()
-        return host_hdr in ("127.0.0.1", "localhost", "::1")
+        return self._normalize_host_header() in ("127.0.0.1", "localhost", "::1")
 
     def _validate_session_token(self) -> bool:
         """Enforce cryptographic Bearer Session Token for sensitive vault operations."""
-        token = self._extract_token()
-        with state_lock:
-            if token and token in active_sessions and active_sessions[token].get("unlocked"):
-                return True
-
-            if not current_session["unlocked"] or not current_session.get("session_token"):
-                return False
-
-            if not token:
-                origin = self.headers.get("Origin", "")
-                if (
-                    origin.startswith("chrome-extension://")
-                    and self._is_loopback_host()
-                    and current_session["unlocked"]
-                    and not current_session.get("username")
-                ):
-                    return True
-                return False
-
-            return secrets.compare_digest(token, current_session["session_token"])
+        return bool(self._get_active_session().get("unlocked"))
 
     def _get_active_session(self) -> dict:
         token = self._extract_token()
+        if not token:
+            return {}
+        now = time.time()
         with state_lock:
-            if token and token in active_sessions:
-                return active_sessions[token]
-            if token:
-                return {}
-            if self._is_loopback_host() and not current_session.get("username"):
+            if token in active_sessions:
+                sess = active_sessions[token]
+                if sess.get("expires_at") is not None and now > sess["expires_at"]:
+                    active_sessions.pop(token, None)
+                    return {}
+                return sess
+            if (
+                current_session.get("unlocked")
+                and current_session.get("session_token")
+                and secrets.compare_digest(token, current_session["session_token"])
+            ):
                 return current_session
             return {}
 
@@ -1338,7 +1987,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             with _db_lock:
                 with get_db() as conn:
                     conn.execute(
-                        "UPDATE users SET envelope = ?, updated_at = ? WHERE username = ?",
+                        "UPDATE users SET envelope = ?, updated_at = ? WHERE LOWER(username) = LOWER(?)",
                         (json.dumps(envelope), time.time(), username)
                     )
                     conn.commit()
@@ -1346,12 +1995,1723 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
             write_envelope_atomically(vault_path, envelope, auto_backup)
 
+    class _BadRequestError(ValueError):
+        pass
+
+    class _PayloadTooLargeError(ValueError):
+        pass
+
+    MAX_BODY_SIZE = 10 * 1024 * 1024
+
+    def _read_json(self) -> dict:
+        cached = getattr(self, "_cached_json_body", None)
+        if cached is not None:
+            return cached
+
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is None or not str(raw_cl).strip():
+            content_len = 0
+        else:
+            try:
+                content_len = int(str(raw_cl).strip())
+            except (ValueError, TypeError):
+                raise self._BadRequestError("Invalid Content-Length header")
+            if content_len < 0:
+                raise self._BadRequestError("Invalid Content-Length header")
+
+        MAX_BODY_SIZE = 10 * 1024 * 1024
+        if content_len > MAX_BODY_SIZE:
+            raise self._PayloadTooLargeError("Payload Too Large: maximum allowed body size is 10MB")
+
+        if content_len == 0:
+            self._cached_json_body = {}
+            return self._cached_json_body
+
+        raw_bytes = self.rfile.read(content_len)
+        try:
+            text = raw_bytes.decode("utf-8")
+            parsed = json.loads(text) if text.strip() else {}
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise self._BadRequestError("Invalid JSON request body")
+
+        if not isinstance(parsed, dict):
+            raise self._BadRequestError("Request body must be a JSON object")
+
+        self._cached_json_body = parsed
+        return parsed
+
+    def _read_json_body(self) -> dict:
+        return self._read_json()
+
+    def _prepare_sync_push_path(self, sess: dict, cfg: dict, tmp_dir: str):
+        username = sess.get("username")
+        if username:
+            init_db()
+            with get_db() as conn:
+                row = conn.execute("SELECT envelope FROM users WHERE LOWER(username) = LOWER(?)", (username,)).fetchone()
+            if not row or not row[0]:
+                return None
+            tmp_vault = Path(tmp_dir) / "vault.enc"
+            tmp_vault.write_text(row[0], encoding="utf-8")
+            return tmp_vault
+        vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
+        return vault_path if vault_path.exists() else None
+
+    def _apply_pulled_envelope(self, sess: dict, downloaded_envelope: dict) -> tuple:
+        if sess.get("zk_only") and sess.get("username"):
+            validate_encrypted_envelope(downloaded_envelope, allow_legacy_format=True)
+            init_db()
+            with _db_lock:
+                with get_db() as conn:
+                    conn.execute(
+                        "UPDATE users SET salt = ?, envelope = ?, updated_at = ? WHERE LOWER(username) = LOWER(?)",
+                        (
+                            downloaded_envelope["kdf"]["salt_base64"],
+                            json.dumps(downloaded_envelope),
+                            time.time(),
+                            sess["username"],
+                        ),
+                    )
+                    conn.commit()
+            return False, downloaded_envelope.get("meta", {}).get("item_count", 0)
+
+        unlocked_updated = False
+        items_count = downloaded_envelope.get("meta", {}).get("item_count", 0)
+        if sess.get("unlocked") and sess.get("derived_key"):
+            try:
+                decrypted, _, _ = decrypt_vault(downloaded_envelope, key=sess["derived_key"])
+                with state_lock:
+                    sess["vault"] = decrypted
+                if sess.get("username"):
+                    self._save_session_vault(sess, auto_backup=False)
+                unlocked_updated = True
+                items_count = len(decrypted.get("items", []))
+            except Exception as de:
+                print(f"[Au1Password] Decryption notice after pull: {de}")
+        return unlocked_updated, items_count
+
+    def _get_user_count(self) -> int:
+        init_db()
+        try:
+            with get_db() as conn:
+                row = conn.execute("SELECT count(*) FROM users").fetchone()
+                return int(row[0]) if row else 0
+        except Exception:
+            return 0
+
+    def _authorize_blob_access(self, origin) -> tuple:
+        """Authorize GET/PUT /api/vault/blob per Spec §3.2 & §3.4."""
+        sess = self._get_active_session()
+        has_valid_token = self._validate_session_token()
+        user_count = self._get_user_count()
+        if user_count > 0 or has_valid_token:
+            if not has_valid_token or not sess.get("unlocked"):
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return False, "", {}
+            if sess.get("zk_only") and not sess.get("username") and user_count > 0:
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return False, "", {}
+            mode = "multi_user" if sess.get("username") else "single_user"
+            return True, mode, sess
+
+        origin_hdr = self.headers.get("Origin") or ""
+        if self._is_loopback_host() and origin_hdr.startswith("chrome-extension://"):
+            return True, "single_user", {}
+
+        self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+        return False, "", {}
+
+    def _handle_get_vault_blob(self, origin):
+        ok, mode, sess = self._authorize_blob_access(origin)
+        if not ok:
+            return
+
+        if mode == "multi_user" or sess.get("username"):
+            username = sess.get("username")
+            init_db()
+            with get_db() as conn:
+                row = conn.execute(
+                    "SELECT envelope, updated_at FROM users WHERE LOWER(username) = LOWER(?)",
+                    (username,)
+                ).fetchone()
+            if not row or not row[0]:
+                self._send_json({"error": "No vault initialized"}, 404, origin)
+                return
+            envelope = json.loads(row[0])
+            etag = _compute_envelope_etag(envelope)
+            self._send_json({
+                "success": True,
+                "envelope": envelope,
+                "etag": etag,
+                "updated_at": int(row[1] or 0),
+                "mode": "multi_user",
+            }, 200, origin)
+            return
+
+        cfg = load_config()
+        vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
+        if not vault_path.exists():
+            self._send_json({"error": "No vault initialized"}, 404, origin)
+            return
+        with state_lock:
+            with open(vault_path, "r", encoding="utf-8") as f:
+                envelope = json.load(f)
+            updated_at = int(vault_path.stat().st_mtime)
+        etag = _compute_envelope_etag(envelope)
+        self._send_json({
+            "success": True,
+            "envelope": envelope,
+            "etag": etag,
+            "updated_at": updated_at,
+            "mode": "single_user",
+        }, 200, origin)
+
+    def _handle_put_vault_blob(self, body: dict, origin):
+        ok, mode, sess = self._authorize_blob_access(origin)
+        if not ok:
+            return
+
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        if "application/json" not in ctype:
+            self._send_json({"error": "Content-Type must be application/json"}, 400, origin)
+            return
+
+        try:
+            envelope = validate_encrypted_envelope(body.get("envelope"))
+        except ValueError as ve:
+            self._send_json({"error": str(ve)}, 400, origin)
+            return
+
+        expected_etag = body.get("expected_etag")
+        if expected_etag is not None and not isinstance(expected_etag, str):
+            self._send_json({"error": "expected_etag must be a string"}, 400, origin)
+            return
+
+        if mode == "multi_user" or sess.get("username"):
+            username = sess.get("username")
+            init_db()
+            conflict_etag = None
+            now = time.time()
+            with _db_lock:
+                with get_db() as conn:
+                    row = conn.execute(
+                        "SELECT envelope FROM users WHERE LOWER(username) = LOWER(?)",
+                        (username,)
+                    ).fetchone()
+                    if not row:
+                        self._send_json({"error": "User account not found"}, 404, origin)
+                        return
+                    if row[0]:
+                        server_etag = _compute_envelope_etag(row[0])
+                        if expected_etag is not None and not secrets.compare_digest(expected_etag.strip(), server_etag):
+                            conflict_etag = server_etag
+                    elif expected_etag:
+                        conflict_etag = ""
+
+                    if conflict_etag is None:
+                        conn.execute(
+                            "UPDATE users SET salt = ?, envelope = ?, updated_at = ? WHERE LOWER(username) = LOWER(?)",
+                            (envelope["kdf"]["salt_base64"], json.dumps(envelope), now, username)
+                        )
+                        conn.commit()
+
+            if conflict_etag is not None:
+                self._send_json({
+                    "error": "Conflict: vault modified on server",
+                    "server_etag": conflict_etag,
+                }, 409, origin)
+                return
+
+            new_etag = _compute_envelope_etag(envelope)
+            self._send_json({
+                "success": True,
+                "etag": new_etag,
+                "updated_at": int(now),
+                "mode": "multi_user",
+            }, 200, origin)
+            return
+
+        cfg = load_config()
+        vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
+        conflict_etag = None
+        with state_lock:
+            if vault_path.exists():
+                with open(vault_path, "r", encoding="utf-8") as f:
+                    cur_env = json.load(f)
+                server_etag = _compute_envelope_etag(cur_env)
+                if expected_etag is not None and not secrets.compare_digest(expected_etag.strip(), server_etag):
+                    conflict_etag = server_etag
+            elif expected_etag:
+                conflict_etag = ""
+
+            if conflict_etag is None:
+                write_envelope_atomically(vault_path, envelope, cfg["vault"]["auto_backup"])
+
+        if conflict_etag is not None:
+            self._send_json({
+                "error": "Conflict: vault modified on server",
+                "server_etag": conflict_etag,
+            }, 409, origin)
+            return
+
+        sync_result = None
+        if cfg["gdrive"]["enabled"] and load_tokens():
+            try:
+                token = gdrive_get_valid_token(cfg)
+                gdrive_upload_vault(token, vault_path, cfg["gdrive"]["target_folder"])
+                with _config_lock:
+                    cfg_u = load_config()
+                    cfg_u["gdrive"]["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                    save_config(cfg_u)
+                sync_result = "synced_to_drive"
+            except Exception as ex:
+                sync_result = f"drive_error: {str(ex)}"
+
+        new_etag = _compute_envelope_etag(envelope)
+        self._send_json({
+            "success": True,
+            "etag": new_etag,
+            "updated_at": int(time.time()),
+            "auto_sync": sync_result,
+            "mode": "single_user",
+        }, 200, origin)
+
+    def _complete_2fa_and_issue_session(
+        self,
+        username_db: str,
+        totp_secret,
+        totp_enabled,
+        raw_totp_code,
+        sess_template: dict,
+        user_rl_key: str,
+        origin,
+        include_session_token_field: bool = True,
+    ):
+        if raw_totp_code is not None and not isinstance(raw_totp_code, str):
+            self._send_json({"error": "totp_code must be a string"}, 400, origin)
+            return
+        totp_code = (raw_totp_code or "").strip()
+
+        if totp_enabled and totp_secret:
+            tfa_rl_key = f"2fa:{username_db.lower()}"
+            if not totp_code:
+                temp_token = secrets.token_hex(32)
+                with state_lock:
+                    temp_2fa_sessions[temp_token] = {
+                        "username": username_db,
+                        "derived_key": sess_template.get("derived_key"),
+                        "salt": sess_template.get("salt"),
+                        "vault": sess_template.get("vault"),
+                        "zk_only": bool(sess_template.get("zk_only")),
+                        "account_id": sess_template.get("account_id"),
+                        "totp_secret": totp_secret,
+                        "failed_attempts": 0,
+                        "expires_at": time.time() + 300,
+                    }
+                resp_2fa = {
+                    "success": True,
+                    "requires_2fa": True,
+                    "temp_token": temp_token,
+                    "username": username_db,
+                    "message": "Two-factor authentication code required",
+                }
+                if sess_template.get("zk_only") and sess_template.get("account_id"):
+                    resp_2fa["account_id"] = sess_template["account_id"]
+                self._send_json(resp_2fa, 200, origin)
+                return
+
+            tfa_err_payload = None
+            tfa_err_status = 401
+            with state_lock:
+                tfa_lock_rem = check_rate_limit(tfa_rl_key)
+                if tfa_lock_rem > 0:
+                    tfa_err_payload = {
+                        "error": f"Too many failed 2FA attempts. Rate limited for security. Retry in {tfa_lock_rem}s."
+                    }
+                    tfa_err_status = 429
+                elif not verify_totp(totp_secret, totp_code):
+                    record_failed_attempt(tfa_rl_key)
+                    tfa_lock_rem = check_rate_limit(tfa_rl_key)
+                    if tfa_lock_rem > 0:
+                        tfa_err_payload = {
+                            "error": f"Too many failed 2FA attempts. Rate limited for security. Retry in {tfa_lock_rem}s."
+                        }
+                        tfa_err_status = 429
+                    else:
+                        tfa_err_payload = {"error": "Invalid 2FA Authenticator code"}
+                        tfa_err_status = 401
+                else:
+                    reset_rate_limit(tfa_rl_key)
+
+            if tfa_err_payload is not None:
+                self._send_json(tfa_err_payload, tfa_err_status, origin)
+                return
+
+        session_token = secrets.token_hex(32)
+        is_zk_only = bool(sess_template.get("zk_only"))
+        sess = {
+            "username": username_db,
+            "account_id": sess_template.get("account_id"),
+            "unlocked": True,
+            "zk_only": is_zk_only,
+            "derived_key": None if is_zk_only else sess_template.get("derived_key"),
+            "salt": None if is_zk_only else sess_template.get("salt"),
+            "vault": None if is_zk_only else sess_template.get("vault"),
+            "session_token": session_token,
+            "token_created_at": time.time(),
+            "master_password": None,
+        }
+        with state_lock:
+            reset_rate_limit(user_rl_key)
+            active_sessions[session_token] = sess
+
+        if is_zk_only:
+            resp_payload = {
+                "success": True,
+                "token": session_token,
+                "session_token": session_token,
+                "username": username_db,
+                "zk_only": True,
+            }
+            if sess_template.get("account_id"):
+                resp_payload["account_id"] = sess_template["account_id"]
+        else:
+            vault_obj = sess_template.get("vault") or {}
+            resp_payload = {
+                "success": True,
+                "token": session_token,
+                "username": username_db,
+                "items": vault_obj.get("items", []),
+                "folders": vault_obj.get("folders", []),
+            }
+            if include_session_token_field:
+                resp_payload["session_token"] = session_token
+        self._send_json(resp_payload, 200, origin)
+
+    def _authenticate_user_login(self, username: str, password: str, raw_totp_code, origin, include_session_token_field: bool = True):
+        if raw_totp_code is not None and not isinstance(raw_totp_code, str):
+            self._send_json({"error": "totp_code must be a string"}, 400, origin)
+            return
+
+        rl_key = f"user:{username.lower()}"
+        lock_rem = check_rate_limit(rl_key)
+        if lock_rem > 0:
+            self._send_json({
+                "error": f"Too many failed login attempts for this account. Retry in {lock_rem}s."
+            }, 429, origin)
+            return
+
+        prune_expired_sessions()
+        init_db()
+        with get_db() as conn:
+            cursor = conn.execute(
+                "SELECT username, salt, envelope, totp_secret, totp_enabled, account_id FROM users WHERE LOWER(username) = LOWER(?)",
+                (username,)
+            )
+            row = cursor.fetchone()
+
+        if not row:
+            record_failed_attempt(rl_key)
+            self._send_json({"error": "Invalid username or password"}, 401, origin)
+            return
+
+        username_db, salt_db, envelope_str, totp_secret, totp_enabled, account_id = row
+        if account_id:
+            record_failed_attempt(rl_key)
+            self._send_json({"error": "Invalid username or password"}, 401, origin)
+            return
+        try:
+            envelope = json.loads(envelope_str)
+            decrypted, key, salt = decrypt_vault(envelope, password)
+        except Exception:
+            record_failed_attempt(rl_key)
+            self._send_json({"error": "Invalid username or password"}, 401, origin)
+            return
+
+        self._complete_2fa_and_issue_session(
+            username_db=username_db,
+            totp_secret=totp_secret,
+            totp_enabled=totp_enabled,
+            raw_totp_code=raw_totp_code,
+            sess_template={"derived_key": key, "salt": salt, "vault": decrypted, "zk_only": False},
+            user_rl_key=rl_key,
+            origin=origin,
+            include_session_token_field=include_session_token_field,
+        )
+
     def _send_json(self, data, status=200, origin=None):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self._apply_security_headers(origin)
         self.end_headers()
         self.wfile.write(json.dumps(data).encode("utf-8"))
+
+    def _send_recovery_error(self, status=401, origin=None):
+        self._send_json({"error": _GENERIC_RECOVERY_ERROR}, status, origin)
+
+    def _get_recovery_zk_session(self, account_id, origin, allow_pending=False, require_fresh=False):
+        token = self._extract_token()
+        session = None
+        is_pending = False
+        with state_lock:
+            if token:
+                session = active_sessions.get(token)
+                if session is None and allow_pending:
+                    candidate = temp_2fa_sessions.get(token)
+                    if candidate:
+                        if candidate.get("expires_at", 0) < time.time() or candidate.get("failed_attempts", 0) >= 5:
+                            temp_2fa_sessions.pop(token, None)
+                        else:
+                            session = candidate
+                            is_pending = True
+        if not session or session.get("zk_only") is not True or session.get("account_id") != account_id:
+            self._send_recovery_error(401, origin)
+            return None, False
+        if not is_pending and not session.get("unlocked"):
+            self._send_recovery_error(401, origin)
+            return None, False
+        if require_fresh and not is_pending and time.time() - session.get("token_created_at", 0) > 300:
+            self._send_recovery_error(401, origin)
+            return None, False
+        return session, is_pending
+
+    def _handle_recovery_get(self, url, params, origin):
+        try:
+            raw_account_id = params.get("account_id", [""])[0]
+            account_id = validate_account_id(raw_account_id)
+            if url.path == "/api/recovery/state":
+                session, _ = self._get_recovery_zk_session(account_id, origin, allow_pending=True)
+                if not session:
+                    return
+                init_db()
+                with get_db() as conn:
+                    row = _account_row_by_id(conn, account_id)
+                    remaining_count = 0
+                    if row and row[9]:
+                        remaining_count = int(conn.execute(
+                            "SELECT count(*) FROM backup_keys WHERE account_id = ? AND set_id = ? AND status = 'active'",
+                            (account_id, row[9]),
+                        ).fetchone()[0])
+                payload = _account_state_payload(row)
+                if not payload or not row[11]:
+                    self._send_recovery_error(401, origin)
+                    return
+                self._send_json({"success": True, "backup_remaining_count": remaining_count, **payload}, 200, origin)
+                return
+
+            token = self._extract_token()
+            token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest() if token else ""
+            with state_lock:
+                recovery_session = recovery_sessions.get(token_digest)
+                if recovery_session and recovery_session.get("expires_at", 0) < time.time():
+                    recovery_sessions.pop(token_digest, None)
+                    recovery_session = None
+            raw_version = params.get("expected_version", [""])[0]
+            expected_etag = params.get("expected_etag", [""])[0]
+            if not recovery_session or recovery_session["account_id"] != account_id:
+                self._send_recovery_error(401, origin)
+                return
+            try:
+                expected_version = int(raw_version)
+            except (TypeError, ValueError):
+                self._send_recovery_error(400, origin)
+                return
+            init_db()
+            with get_db() as conn:
+                row = _account_row_by_id(conn, account_id)
+            state = _account_state_payload(row)
+            if (
+                not row
+                or not row[6]
+                or not row[7]
+                or state["account_version"] != expected_version
+                or not secrets.compare_digest(state["account_etag"], expected_etag)
+                or recovery_session["generation"] != state["recovery_generation"]
+                or recovery_session["account_version"] != expected_version
+            ):
+                self._send_recovery_error(401, origin)
+                return
+            self._send_json({
+                "success": True,
+                "account_id": account_id,
+                "account_version": state["account_version"],
+                "account_etag": state["account_etag"],
+                "recovery_generation": state["recovery_generation"],
+                "envelope": json.loads(row[3]) if row[3] else None,
+                "recovery_public_key_base64url": row[6],
+                "recovery_wrapper": json.loads(row[7]),
+            }, 200, origin)
+        except RecoveryProtocolError:
+            self._send_recovery_error(400, origin)
+        except Exception:
+            sys.stderr.write("[Recovery protocol] Read failed\n")
+            self._send_recovery_error(500, origin)
+
+    def _handle_recovery_post(self, path, body, origin):
+        try:
+            if path == "/api/auth/zk/registration-challenge":
+                self._create_registration_challenge(body, origin)
+            elif path == "/api/recovery/challenge":
+                self._create_recovery_challenge(body, origin)
+            elif path == "/api/recovery/verify":
+                self._verify_recovery_challenge(body, origin)
+            elif path == "/api/recovery/complete":
+                self._complete_recovery(body, origin)
+            elif path == "/api/recovery/rotate":
+                self._rotate_recovery_key(body, origin)
+            elif path == "/api/recovery/revoke":
+                self._revoke_recovery_key(body, origin)
+            elif path == "/api/backup-codes/stage":
+                self._stage_backup_codes(body, origin)
+            elif path == "/api/backup-codes/activate":
+                self._activate_backup_codes(body, origin)
+            elif path == "/api/backup-codes/cancel":
+                self._cancel_backup_codes(body, origin)
+            elif path == "/api/backup-codes/use":
+                self._use_backup_code(body, origin)
+        except _RecoveryStateConflict:
+            self._send_recovery_error(409, origin)
+        except RecoveryProtocolError:
+            self._send_recovery_error(400, origin)
+        except Exception:
+            sys.stderr.write("[Recovery protocol] Request failed\n")
+            self._send_recovery_error(500, origin)
+
+    def _handle_recovery_put(self, body, origin):
+        try:
+            self._enroll_recovery(body, origin)
+        except RecoveryProtocolError:
+            self._send_recovery_error(400, origin)
+        except Exception:
+            sys.stderr.write("[Recovery protocol] Enrollment failed\n")
+            self._send_recovery_error(500, origin)
+
+    def _insert_recovery_challenge(
+        self,
+        conn,
+        account_id,
+        purpose,
+        generation,
+        account_version,
+        account_etag,
+        context_id=None,
+        proof_id=None,
+        subject=None,
+        now=None,
+        ttl=CHALLENGE_TTL_SECONDS,
+    ):
+        now = time.time() if now is None else now
+        challenge_id = str(uuid.uuid4())
+        nonce = encode_base64url(secrets.token_bytes(32))
+        expires_at = now + ttl
+        conn.execute(
+            "INSERT INTO recovery_challenges (challenge_id, account_id, purpose, generation, account_version, account_etag, nonce_base64url, context_id, proof_id, subject, expires_at, consumed_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+            (challenge_id, account_id, purpose, generation, account_version, account_etag, nonce, context_id, proof_id, subject, expires_at, now),
+        )
+        return {
+            "challenge_id": challenge_id,
+            "nonce_base64url": nonce,
+            "expires_at": int(expires_at),
+        }
+
+    def _create_registration_challenge(self, body, origin):
+        _require_protocol_fields(body, {"username"})
+        username = body.get("username")
+        if not isinstance(username, str) or not USERNAME_RE.match(username.strip()):
+            self._send_recovery_error(400, origin)
+            return
+        username = username.strip()
+        client_ip = self.client_address[0] if self.client_address else "unknown"
+        if _check_prelogin_rate_limit(client_ip) > 0:
+            self._send_recovery_error(429, origin)
+            return
+        account_id = str(uuid.uuid4())
+        init_db()
+        with _db_lock:
+            with get_db() as conn:
+                with _db_transaction(conn):
+                    challenge = self._insert_recovery_challenge(
+                        conn,
+                        account_id,
+                        "registration",
+                        0,
+                        1,
+                        None,
+                        subject=username.lower(),
+                    )
+        self._send_json({
+            "success": True,
+            "purpose": "registration",
+            "account_id": account_id,
+            **challenge,
+        }, 200, origin)
+
+    def _create_recovery_challenge(self, body, origin):
+        if not isinstance(body, dict):
+            raise RecoveryProtocolError("invalid request")
+        purpose = body.get("purpose")
+        if purpose not in ("recovery", "recovery_rotate", "backup_use", "backup_activate"):
+            raise RecoveryProtocolError("invalid request")
+        now = time.time()
+        client_ip = self.client_address[0] if self.client_address else "unknown"
+        ip_hash = _recovery_ip_hash(client_ip)
+        if _check_prelogin_rate_limit(client_ip, limit=300, window_secs=60) > 0:
+            self._send_recovery_error(429, origin)
+            return
+        init_db()
+
+        if purpose == "recovery":
+            lookup_username = None
+            has_expected_fields = False
+            if "username" in body and "account_id" not in body:
+                _require_protocol_fields(body, {"username", "purpose"})
+                raw_username = body.get("username")
+                if not isinstance(raw_username, str) or not USERNAME_RE.match(raw_username.strip()):
+                    raise RecoveryProtocolError("invalid request")
+                lookup_username = raw_username.strip()
+                account_id = None
+                expected_version = 1
+                expected_etag = ""
+                generation = 1
+            elif any(k in body for k in ("expected_version", "expected_etag", "expected_generation")):
+                _require_protocol_fields(body, {"account_id", "purpose", "expected_version", "expected_etag", "expected_generation"})
+                account_id = validate_account_id(body.get("account_id"))
+                expected_version, expected_etag = _validate_expected_state(body)
+                generation = body.get("expected_generation")
+                if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
+                    raise RecoveryProtocolError("invalid request")
+                has_expected_fields = True
+            else:
+                _require_protocol_fields(body, {"account_id", "purpose"})
+                account_id = validate_account_id(body.get("account_id"))
+                expected_version = 1
+                expected_etag = ""
+                generation = 1
+
+            challenge = None
+            err_status = None
+            with _db_lock:
+                with get_db() as conn:
+                    if lookup_username is not None:
+                        row = conn.execute(
+                            "SELECT username, account_id, account_version, envelope, recovery_generation, recovery_key_id, recovery_public_key, recovery_wrapper_json "
+                            "FROM users WHERE LOWER(username) = LOWER(?)",
+                            (lookup_username,),
+                        ).fetchone()
+                        if row and row[1] and row[5] and row[6] and row[7]:
+                            account_id = row[1]
+                            generation = int(row[4] or 0)
+                            expected_version = int(row[2] or 1)
+                            expected_etag = _compute_account_etag(account_id, expected_version, row[3])
+                        else:
+                            fake_digest = hmac.new(
+                                _get_zk_prelogin_key(),
+                                b"recovery-fake-id:" + lookup_username.lower().encode("utf-8"),
+                                hashlib.sha256,
+                            ).digest()[:16]
+                            account_id = str(uuid.UUID(bytes=fake_digest, version=4))
+                            generation = 1
+                            expected_version = 1
+                            expected_etag = hmac.new(
+                                _get_zk_prelogin_key(),
+                                b"recovery-fake-etag:" + lookup_username.lower().encode("utf-8"),
+                                hashlib.sha256,
+                            ).hexdigest()
+                    elif not has_expected_fields:
+                        row = _account_row_by_id(conn, account_id)
+                        if row and row[5] and row[6] and row[7]:
+                            generation = int(row[4] or 0)
+                            expected_version = int(row[2] or 1)
+                            expected_etag = _compute_account_etag(account_id, expected_version, row[3])
+                        else:
+                            generation = 1
+                            expected_version = 1
+                            expected_etag = hmac.new(
+                                _get_zk_prelogin_key(),
+                                b"recovery-fake-id-etag:" + account_id.encode("ascii"),
+                                hashlib.sha256,
+                            ).hexdigest()
+                    if _recovery_rate_limited(conn, account_id, ip_hash, now):
+                        err_status = 429
+                    else:
+                        with _db_transaction(conn):
+                            challenge = self._insert_recovery_challenge(
+                                conn,
+                                account_id,
+                                "recovery-proof",
+                                generation,
+                                expected_version,
+                                expected_etag,
+                                now=now,
+                            )
+            if err_status is not None:
+                self._send_recovery_error(err_status, origin)
+                return
+            message = challenge_message(
+                "recovery-proof", account_id, 0, challenge["challenge_id"], challenge["nonce_base64url"]
+            )
+            self._send_json({
+                "success": True,
+                "purpose": "recovery-proof",
+                "account_id": account_id,
+                **challenge,
+                "message_base64url": encode_base64url(message),
+            }, 200, origin)
+            return
+
+        account_id = validate_account_id(body.get("account_id"))
+        expected_version, expected_etag = _validate_expected_state(body)
+
+        if purpose == "recovery_rotate":
+            _require_protocol_fields(body, {
+                "account_id", "purpose", "expected_version", "expected_etag", "expected_generation"
+            })
+            generation = body.get("expected_generation")
+            if isinstance(generation, bool) or not isinstance(generation, int) or generation < 1:
+                raise RecoveryProtocolError("invalid request")
+            session, _ = self._get_recovery_zk_session(account_id, origin, require_fresh=True)
+            if not session:
+                return
+            challenge = None
+            err_status = None
+            with _db_lock:
+                with get_db() as conn:
+                    row = _account_row_by_id(conn, account_id)
+                    state = _account_state_payload(row)
+                    if (
+                        not row
+                        or not row[6]
+                        or not row[7]
+                        or int(row[4] or 0) != generation
+                        or state["account_version"] != expected_version
+                        or not secrets.compare_digest(state["account_etag"], expected_etag)
+                    ):
+                        err_status = 409
+                    elif _recovery_rate_limited(conn, account_id, ip_hash, now):
+                        err_status = 429
+                    else:
+                        with _db_transaction(conn):
+                            challenge = self._insert_recovery_challenge(
+                                conn,
+                                account_id,
+                                "recovery-rotation",
+                                generation,
+                                expected_version,
+                                expected_etag,
+                                now=now,
+                            )
+            if err_status is not None:
+                self._send_recovery_error(err_status, origin)
+                return
+            message = challenge_message(
+                "recovery-rotation", account_id, generation, challenge["challenge_id"], challenge["nonce_base64url"]
+            )
+            self._send_json({
+                "success": True,
+                "purpose": "recovery-rotation",
+                "account_id": account_id,
+                "generation": generation,
+                "account_version": expected_version,
+                "account_etag": expected_etag,
+                **challenge,
+                "message_base64url": encode_base64url(message),
+            }, 200, origin)
+            return
+
+        _require_protocol_fields(body, {"account_id", "purpose", "expected_version", "expected_etag", "code_id"}, {"set_id"})
+        context_id = body.get("set_id")
+        code_id = validate_uuid(body.get("code_id"))
+        if purpose == "backup_activate":
+            context_id = validate_uuid(context_id)
+        session, _ = self._get_recovery_zk_session(
+            account_id,
+            origin,
+            allow_pending=purpose == "backup_use",
+            require_fresh=purpose == "backup_activate",
+        )
+        if not session:
+            return
+
+        purpose_name = "backup-use" if purpose == "backup_use" else "backup-activate"
+        challenge = None
+        generation = None
+        err_status = None
+        with _db_lock:
+            with get_db() as conn:
+                row = _account_row_by_id(conn, account_id)
+                state = _account_state_payload(row)
+                if (
+                    not row
+                    or not row[11]
+                    or state["account_version"] != expected_version
+                    or not secrets.compare_digest(state["account_etag"], expected_etag)
+                ):
+                    err_status = 409
+                else:
+                    code_row = None
+                    if purpose == "backup_use":
+                        context_id = row[9]
+                        generation = int(row[8] or 0)
+                        if not context_id:
+                            err_status = 401
+                        else:
+                            code_row = conn.execute(
+                                "SELECT code_id FROM backup_keys WHERE account_id = ? AND set_id = ? AND code_id = ? AND status = 'active'",
+                                (account_id, context_id, code_id),
+                            ).fetchone()
+                    else:
+                        set_row = conn.execute(
+                            "SELECT generation, expires_at FROM backup_sets WHERE set_id = ? AND account_id = ? AND status = 'staged'",
+                            (context_id, account_id),
+                        ).fetchone()
+                        if not set_row or float(set_row[1]) <= now:
+                            err_status = 401
+                        else:
+                            generation = int(set_row[0])
+                            code_row = conn.execute(
+                                "SELECT code_id FROM backup_keys WHERE account_id = ? AND set_id = ? AND code_id = ? AND status = 'staged'",
+                                (account_id, context_id, code_id),
+                            ).fetchone()
+                    if err_status is None and not code_row:
+                        err_status = 401
+                    elif err_status is None and _recovery_rate_limited(conn, account_id, ip_hash, now):
+                        err_status = 429
+                    elif err_status is None:
+                        with _db_transaction(conn):
+                            challenge = self._insert_recovery_challenge(
+                                conn,
+                                account_id,
+                                purpose_name,
+                                generation,
+                                expected_version,
+                                expected_etag,
+                                context_id=context_id,
+                                proof_id=code_id,
+                                now=now,
+                            )
+        if err_status is not None:
+            self._send_recovery_error(err_status, origin)
+            return
+        message = challenge_message(
+            purpose_name,
+            account_id,
+            generation,
+            challenge["challenge_id"],
+            challenge["nonce_base64url"],
+            context_id,
+            code_id,
+        )
+        self._send_json({
+            "success": True,
+            "purpose": purpose_name,
+            "account_id": account_id,
+            "generation": generation,
+            "context_id": context_id,
+            "proof_id": code_id,
+            "account_version": expected_version,
+            "account_etag": expected_etag,
+            **challenge,
+            "message_base64url": encode_base64url(message),
+        }, 200, origin)
+
+    def _enroll_recovery(self, body, origin):
+        _require_protocol_fields(body, {
+            "account_id", "expected_version", "expected_etag", "recovery_public_key_base64url", "recovery_wrapper"
+        })
+        account_id = validate_account_id(body.get("account_id"))
+        expected_version, expected_etag = _validate_expected_state(body)
+        public_key = validate_p256_public_key(body.get("recovery_public_key_base64url"))
+        session, _ = self._get_recovery_zk_session(account_id, origin)
+        if not session:
+            return
+        init_db()
+        now = time.time()
+        payload = None
+        err_status = None
+        with _db_lock:
+            with get_db() as conn:
+                with _db_transaction(conn):
+                    row = _lock_account_row_by_id(conn, account_id)
+                    state = _account_state_payload(row)
+                    if (
+                        not row
+                        or not row[11]
+                        or state["account_version"] != expected_version
+                        or not secrets.compare_digest(state["account_etag"], expected_etag)
+                    ):
+                        err_status = 409
+                    elif row[5] or row[6] or row[7]:
+                        err_status = 409
+                    else:
+                        current_generation = int(row[4] or 0)
+                        next_generation = current_generation + 1
+                        wrapper = validate_recovery_wrapper(body.get("recovery_wrapper"), next_generation)
+                        cursor = conn.execute(
+                            "UPDATE users SET recovery_generation = ?, recovery_key_id = ?, recovery_public_key = ?, recovery_wrapper_json = ?, account_version = account_version + 1, updated_at = ? "
+                            "WHERE account_id = ? AND account_version = ? AND recovery_generation = ? AND recovery_key_id IS NULL",
+                            (
+                                next_generation,
+                                wrapper["key_id"],
+                                public_key,
+                                json.dumps(wrapper, sort_keys=True),
+                                now,
+                                account_id,
+                                expected_version,
+                                current_generation,
+                            ),
+                        )
+                        if cursor.rowcount != 1:
+                            err_status = 409
+                        else:
+                            payload = _account_state_payload(_account_row_by_id(conn, account_id))
+        if err_status is not None:
+            self._send_recovery_error(err_status, origin)
+            return
+        self._send_json({"success": True, **payload}, 200, origin)
+
+    def _verify_recovery_challenge(self, body, origin):
+        _require_protocol_fields(body, {"account_id", "challenge_id", "signature_base64url"})
+        account_id = validate_account_id(body.get("account_id"))
+        challenge_id = validate_uuid(body.get("challenge_id"))
+        decode_base64url(body.get("signature_base64url"), "signature", expected_length=64)
+        client_ip = self.client_address[0] if self.client_address else "unknown"
+        ip_hash = _recovery_ip_hash(client_ip)
+        if _check_prelogin_rate_limit(client_ip, limit=300, window_secs=60) > 0:
+            self._send_recovery_error(429, origin)
+            return
+        now = time.time()
+        init_db()
+        recovery_context = None
+        response_status = 401
+        with _db_lock:
+            with get_db() as conn:
+                with _db_transaction(conn):
+                    row = _lock_account_row_by_id(conn, account_id)
+                    state = _account_state_payload(row)
+                    if _recovery_rate_limited(conn, account_id, ip_hash, now):
+                        response_status = 429
+                    else:
+                        challenge = conn.execute(
+                            "SELECT purpose, generation, account_version, account_etag, nonce_base64url, context_id, proof_id, expires_at, consumed_at FROM recovery_challenges WHERE challenge_id = ? AND account_id = ?",
+                            (challenge_id, account_id),
+                        ).fetchone()
+                        challenge_valid = bool(
+                            challenge
+                            and challenge[0] == "recovery-proof"
+                            and challenge[8] is None
+                            and float(challenge[7]) > now
+                            and row
+                            and row[5]
+                            and row[6]
+                            and row[7]
+                            and int(challenge[1]) == state["recovery_generation"]
+                            and int(challenge[2]) == state["account_version"]
+                            and secrets.compare_digest(challenge[3] or "", state["account_etag"])
+                        )
+                        signature_valid = False
+                        if challenge_valid:
+                            message = challenge_message(
+                                "recovery-proof",
+                                account_id,
+                                int(challenge[1]),
+                                challenge_id,
+                                challenge[4],
+                            )
+                            signature_valid = verify_p256_signature(row[6], body["signature_base64url"], message)
+                        challenge_consumed = False
+                        if challenge:
+                            consume_cursor = conn.execute(
+                                "UPDATE recovery_challenges SET consumed_at = ? WHERE challenge_id = ? AND account_id = ? AND consumed_at IS NULL",
+                                (now, challenge_id, account_id),
+                            )
+                            challenge_consumed = consume_cursor.rowcount == 1
+                        if challenge_valid and signature_valid and challenge_consumed:
+                            _clear_recovery_failures(conn, account_id, ip_hash)
+                            recovery_context = {
+                                "account_id": account_id,
+                                "generation": int(challenge[1]),
+                                "account_version": int(challenge[2]),
+                                "account_etag": challenge[3],
+                            }
+                            response_status = 200
+                        else:
+                            failures = _record_recovery_failure(conn, account_id, ip_hash, now)
+                            response_status = 429 if failures >= RECOVERY_RATE_LIMIT else 401
+        if not recovery_context:
+            self._send_recovery_error(response_status, origin)
+            return
+        token = secrets.token_urlsafe(32)
+        token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        expiry = now + CHALLENGE_TTL_SECONDS
+        recovery_context["expires_at"] = expiry
+        with state_lock:
+            recovery_sessions[token_digest] = recovery_context
+        self._send_json({
+            "success": True,
+            "recovery_token": token,
+            "account_id": account_id,
+            "account_version": recovery_context["account_version"],
+            "account_etag": recovery_context["account_etag"],
+            "recovery_generation": recovery_context["generation"],
+            "expires_in": CHALLENGE_TTL_SECONDS,
+        }, 200, origin)
+
+    def _purge_account_sessions(self, account_id, username):
+        with state_lock:
+            for session_token, session in list(active_sessions.items()):
+                if session.get("account_id") == account_id or (username and session.get("username") == username):
+                    active_sessions.pop(session_token, None)
+            for temp_token, session in list(temp_2fa_sessions.items()):
+                if session.get("account_id") == account_id or (username and session.get("username") == username):
+                    temp_2fa_sessions.pop(temp_token, None)
+            if username:
+                temp_2fa_setups.pop(username, None)
+            for digest, session in list(recovery_sessions.items()):
+                if session.get("account_id") == account_id:
+                    recovery_sessions.pop(digest, None)
+
+    def _purge_recovery_sessions(self, account_id):
+        with state_lock:
+            for digest, session in list(recovery_sessions.items()):
+                if session.get("account_id") == account_id:
+                    recovery_sessions.pop(digest, None)
+
+    def _complete_recovery(self, body, origin):
+        _require_protocol_fields(body, {
+            "account_id", "expected_version", "expected_etag", "new_auth_salt_base64",
+            "new_auth_proof_base64", "new_kdf_iterations", "new_envelope",
+            "recovery_public_key_base64url", "recovery_wrapper",
+        })
+        account_id = validate_account_id(body.get("account_id"))
+        expected_version, expected_etag = _validate_expected_state(body)
+        new_auth_salt = _decode_b64_strict(body.get("new_auth_salt_base64"), "new_auth_salt_base64")
+        new_auth_proof = _decode_b64_strict(body.get("new_auth_proof_base64"), "new_auth_proof_base64")
+        if len(new_auth_salt) < 16 or len(new_auth_proof) != 32:
+            raise RecoveryProtocolError("invalid request")
+        new_kdf_iterations = body.get("new_kdf_iterations")
+        if isinstance(new_kdf_iterations, bool) or not isinstance(new_kdf_iterations, int) or not (100_000 <= new_kdf_iterations <= 5_000_000):
+            raise RecoveryProtocolError("invalid request")
+        new_envelope = validate_encrypted_envelope(body.get("new_envelope"))
+        if new_kdf_iterations != new_envelope["kdf"]["iterations"]:
+            raise RecoveryProtocolError("invalid request")
+        new_public_key = validate_p256_public_key(body.get("recovery_public_key_base64url"))
+        token = self._extract_token()
+        token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest() if token else ""
+        with state_lock:
+            recovery_session = recovery_sessions.get(token_digest)
+            if recovery_session and recovery_session.get("expires_at", 0) < time.time():
+                recovery_sessions.pop(token_digest, None)
+                recovery_session = None
+        if not recovery_session or recovery_session.get("account_id") != account_id:
+            self._send_recovery_error(401, origin)
+            return
+
+        init_db()
+        now = time.time()
+        auth_salt_b64 = base64.b64encode(new_auth_salt).decode("ascii")
+        new_auth_verifier = _build_auth_verifier(new_auth_proof)
+        result_state = None
+        username = None
+        err_status = None
+        with _db_lock:
+            with get_db() as conn:
+                with _db_transaction(conn):
+                    row = _lock_account_row_by_id(conn, account_id)
+                    state = _account_state_payload(row)
+                    if (
+                        not row
+                        or not row[11]
+                        or not row[6]
+                        or not row[7]
+                        or state["account_version"] != expected_version
+                        or not secrets.compare_digest(state["account_etag"], expected_etag)
+                        or recovery_session["account_version"] != expected_version
+                        or recovery_session["generation"] != state["recovery_generation"]
+                        or int(row[4] or 0) != recovery_session["generation"]
+                        or int(row[4] or 0) < 1
+                    ):
+                        err_status = 409
+                    else:
+                        new_generation = int(row[4]) + 1
+                        new_wrapper = validate_recovery_wrapper(body.get("recovery_wrapper"), new_generation)
+                        username = row[0]
+                        cursor = conn.execute(
+                            "UPDATE users SET salt = ?, auth_salt = ?, auth_verifier = ?, envelope = ?, recovery_generation = ?, recovery_key_id = ?, recovery_public_key = ?, recovery_wrapper_json = ?, backup_generation = backup_generation + 1, backup_active_set_id = NULL, account_version = account_version + 1, totp_secret = NULL, totp_enabled = 0, updated_at = ? WHERE account_id = ? AND account_version = ? AND recovery_generation = ?",
+                            (
+                                new_envelope["kdf"]["salt_base64"],
+                                auth_salt_b64,
+                                new_auth_verifier,
+                                json.dumps(new_envelope),
+                                new_generation,
+                                new_wrapper["key_id"],
+                                new_public_key,
+                                json.dumps(new_wrapper, sort_keys=True),
+                                now,
+                                account_id,
+                                expected_version,
+                                recovery_session["generation"],
+                            ),
+                        )
+                        if cursor.rowcount != 1:
+                            err_status = 409
+                        else:
+                            conn.execute("DELETE FROM backup_keys WHERE account_id = ?", (account_id,))
+                            conn.execute("DELETE FROM backup_sets WHERE account_id = ?", (account_id,))
+                            conn.execute("DELETE FROM recovery_challenges WHERE account_id = ?", (account_id,))
+                            conn.execute("DELETE FROM recovery_rate_limits WHERE account_id = ?", (account_id,))
+                            result_state = _account_state_payload(_account_row_by_id(conn, account_id))
+        if err_status is not None:
+            self._send_recovery_error(err_status, origin)
+            return
+        self._purge_account_sessions(account_id, username)
+        self._send_json({
+            "success": True,
+            "account_id": account_id,
+            "account_version": result_state["account_version"],
+            "account_etag": result_state["account_etag"],
+            "recovery_generation": result_state["recovery_generation"],
+            "backup_generation": result_state["backup_generation"],
+            "totp_enabled": False,
+        }, 200, origin)
+
+    def _rotate_recovery_key(self, body, origin):
+        _require_protocol_fields(body, {
+            "account_id", "expected_version", "expected_etag", "challenge_id",
+            "signature_base64url", "new_recovery_public_key_base64url", "new_recovery_wrapper",
+        })
+        account_id = validate_account_id(body.get("account_id"))
+        expected_version, expected_etag = _validate_expected_state(body)
+        challenge_id = validate_uuid(body.get("challenge_id"))
+        decode_base64url(body.get("signature_base64url"), "signature", expected_length=64)
+        new_public_key = validate_p256_public_key(body.get("new_recovery_public_key_base64url"))
+        session, _ = self._get_recovery_zk_session(account_id, origin, require_fresh=True)
+        if not session:
+            return
+        client_ip = self.client_address[0] if self.client_address else "unknown"
+        ip_hash = _recovery_ip_hash(client_ip)
+        now = time.time()
+        init_db()
+        failure_status = 401
+        result_state = None
+        with _db_lock:
+            with get_db() as conn:
+                with _db_transaction(conn):
+                    row = _lock_account_row_by_id(conn, account_id)
+                    if _recovery_rate_limited(conn, account_id, ip_hash, now):
+                        failure_status = 429
+                    else:
+                        state = _account_state_payload(row)
+                        if (
+                            not row
+                            or not row[11]
+                            or not row[5]
+                            or not row[6]
+                            or not row[7]
+                            or state["account_version"] != expected_version
+                            or not secrets.compare_digest(state["account_etag"], expected_etag)
+                        ):
+                            failure_status = 409
+                        else:
+                            next_generation = int(row[4] or 0) + 1
+                            new_wrapper = validate_recovery_wrapper(body.get("new_recovery_wrapper"), next_generation)
+                            challenge = conn.execute(
+                                "SELECT purpose, generation, account_version, account_etag, nonce_base64url, expires_at, consumed_at FROM recovery_challenges WHERE challenge_id = ? AND account_id = ?",
+                                (challenge_id, account_id),
+                            ).fetchone()
+                            challenge_valid = bool(
+                                challenge
+                                and challenge[0] == "recovery-rotation"
+                                and challenge[6] is None
+                                and float(challenge[5]) > now
+                                and int(challenge[1]) == int(row[4] or 0)
+                                and int(challenge[2]) == expected_version
+                                and secrets.compare_digest(challenge[3] or "", expected_etag)
+                            )
+                            signature_valid = False
+                            if challenge_valid:
+                                message = challenge_message(
+                                    "recovery-rotation",
+                                    account_id,
+                                    int(challenge[1]),
+                                    challenge_id,
+                                    challenge[4],
+                                )
+                                signature_valid = verify_p256_signature(new_public_key, body["signature_base64url"], message)
+                            challenge_consumed = False
+                            if challenge:
+                                consume_cursor = conn.execute(
+                                    "UPDATE recovery_challenges SET consumed_at = ? WHERE challenge_id = ? AND account_id = ? AND consumed_at IS NULL",
+                                    (now, challenge_id, account_id),
+                                )
+                                challenge_consumed = consume_cursor.rowcount == 1
+                            if not challenge_valid or not signature_valid or not challenge_consumed:
+                                failures = _record_recovery_failure(conn, account_id, ip_hash, now)
+                                failure_status = 429 if failures >= RECOVERY_RATE_LIMIT else 401
+                            else:
+                                cursor = conn.execute(
+                                    "UPDATE users SET recovery_generation = ?, recovery_key_id = ?, recovery_public_key = ?, recovery_wrapper_json = ?, account_version = account_version + 1, updated_at = ? "
+                                    "WHERE account_id = ? AND account_version = ? AND recovery_generation = ?",
+                                    (
+                                        next_generation,
+                                        new_wrapper["key_id"],
+                                        new_public_key,
+                                        json.dumps(new_wrapper, sort_keys=True),
+                                        now,
+                                        account_id,
+                                        expected_version,
+                                        int(row[4] or 0),
+                                    ),
+                                )
+                                if cursor.rowcount != 1:
+                                    failure_status = 409
+                                else:
+                                    conn.execute("DELETE FROM recovery_challenges WHERE account_id = ?", (account_id,))
+                                    _clear_recovery_failures(conn, account_id, ip_hash)
+                                    result_state = _account_state_payload(_account_row_by_id(conn, account_id))
+        if not result_state:
+            self._send_recovery_error(failure_status, origin)
+            return
+        self._purge_recovery_sessions(account_id)
+        self._send_json({"success": True, **result_state}, 200, origin)
+
+    def _revoke_recovery_key(self, body, origin):
+        _require_protocol_fields(body, {"account_id", "expected_version", "expected_etag"})
+        account_id = validate_account_id(body.get("account_id"))
+        expected_version, expected_etag = _validate_expected_state(body)
+        session, _ = self._get_recovery_zk_session(account_id, origin, require_fresh=True)
+        if not session:
+            return
+        init_db()
+        now = time.time()
+        result_state = None
+        err_status = None
+        with _db_lock:
+            with get_db() as conn:
+                with _db_transaction(conn):
+                    row = _lock_account_row_by_id(conn, account_id)
+                    state = _account_state_payload(row)
+                    if (
+                        not row
+                        or not row[11]
+                        or not row[5]
+                        or not row[6]
+                        or not row[7]
+                        or state["account_version"] != expected_version
+                        or not secrets.compare_digest(state["account_etag"], expected_etag)
+                    ):
+                        err_status = 409
+                    else:
+                        next_generation = int(row[4] or 0) + 1
+                        cursor = conn.execute(
+                            "UPDATE users SET recovery_generation = ?, recovery_key_id = NULL, recovery_public_key = NULL, recovery_wrapper_json = NULL, account_version = account_version + 1, updated_at = ? "
+                            "WHERE account_id = ? AND account_version = ? AND recovery_generation = ?",
+                            (next_generation, now, account_id, expected_version, int(row[4] or 0)),
+                        )
+                        if cursor.rowcount != 1:
+                            err_status = 409
+                        else:
+                            conn.execute("DELETE FROM recovery_challenges WHERE account_id = ?", (account_id,))
+                            conn.execute("DELETE FROM recovery_rate_limits WHERE account_id = ?", (account_id,))
+                            result_state = _account_state_payload(_account_row_by_id(conn, account_id))
+        if err_status is not None:
+            self._send_recovery_error(err_status, origin)
+            return
+        self._purge_recovery_sessions(account_id)
+        self._send_json({
+            "success": True,
+            "forgotten_password_recovery_disabled": True,
+            "warning": "Recovery key revoked; forgotten-password recovery is no longer available unless a new recovery key is enrolled.",
+            **result_state,
+        }, 200, origin)
+
+    def _stage_backup_codes(self, body, origin):
+        _require_protocol_fields(body, {
+            "account_id", "expected_version", "expected_etag", "set_id", "codes"
+        })
+        account_id = validate_account_id(body.get("account_id"))
+        expected_version, expected_etag = _validate_expected_state(body)
+        set_id = validate_uuid(body.get("set_id"))
+        codes = validate_code_list(body.get("codes"))
+        codes = sorted(codes, key=lambda code: code["code_id"])
+        fingerprint = hashlib.sha256(json.dumps(codes, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        session, _ = self._get_recovery_zk_session(account_id, origin, require_fresh=True)
+        if not session:
+            return
+        init_db()
+        now = time.time()
+        result_state = None
+        set_generation = None
+        set_status = None
+        err_status = None
+        with _db_lock:
+            with get_db() as conn:
+                with _db_transaction(conn):
+                    row = _lock_account_row_by_id(conn, account_id)
+                    state = _account_state_payload(row)
+                    existing = conn.execute(
+                        "SELECT generation, status, fingerprint, expires_at FROM backup_sets WHERE set_id = ? AND account_id = ?",
+                        (set_id, account_id),
+                    ).fetchone()
+                    if existing:
+                        if existing[2] != fingerprint:
+                            err_status = 409
+                        else:
+                            set_generation, set_status = int(existing[0]), existing[1]
+                            result_state = state
+                    else:
+                        if (
+                            not row
+                            or not row[11]
+                            or state["account_version"] != expected_version
+                            or not secrets.compare_digest(state["account_etag"], expected_etag)
+                        ):
+                            err_status = 409
+                        else:
+                            set_generation = int(row[8] or 0) + 1
+                            set_status = "staged"
+                            conn.execute(
+                                "UPDATE backup_sets SET status = 'expired' WHERE account_id = ? AND status = 'staged' AND expires_at <= ?",
+                                (account_id, now),
+                            )
+                            conn.execute(
+                                "INSERT INTO backup_sets (set_id, account_id, generation, status, fingerprint, created_at, expires_at) VALUES (?, ?, ?, 'staged', ?, ?, ?)",
+                                (set_id, account_id, set_generation, fingerprint, now, now + BACKUP_STAGE_TTL_SECONDS),
+                            )
+                            for code in codes:
+                                conn.execute(
+                                    "INSERT INTO backup_keys (code_id, account_id, set_id, public_key_base64url, status, created_at, used_at) VALUES (?, ?, ?, ?, 'staged', ?, NULL)",
+                                    (code["code_id"], account_id, set_id, code["public_key_base64url"], now),
+                                )
+                            cursor = conn.execute(
+                                "UPDATE users SET account_version = account_version + 1, updated_at = ? WHERE account_id = ? AND account_version = ?",
+                                (now, account_id, expected_version),
+                            )
+                            if cursor.rowcount != 1:
+                                raise _RecoveryStateConflict()
+                            result_state = _account_state_payload(_account_row_by_id(conn, account_id))
+        if err_status is not None:
+            self._send_recovery_error(err_status, origin)
+            return
+        self._send_json({
+            "success": True,
+            "set_id": set_id,
+            "generation": set_generation,
+            "status": set_status,
+            **result_state,
+        }, 200, origin)
+
+    def _activate_backup_codes(self, body, origin):
+        _require_protocol_fields(body, {
+            "account_id", "expected_version", "expected_etag", "set_id", "code_id", "challenge_id", "signature_base64url"
+        })
+        account_id = validate_account_id(body.get("account_id"))
+        expected_version, expected_etag = _validate_expected_state(body)
+        set_id = validate_uuid(body.get("set_id"))
+        code_id = validate_uuid(body.get("code_id"))
+        challenge_id = validate_uuid(body.get("challenge_id"))
+        decode_base64url(body.get("signature_base64url"), "signature", expected_length=64)
+        session, _ = self._get_recovery_zk_session(account_id, origin, require_fresh=True)
+        if not session:
+            return
+        client_ip = self.client_address[0] if self.client_address else "unknown"
+        ip_hash = _recovery_ip_hash(client_ip)
+        now = time.time()
+        init_db()
+        failure_status = 401
+        result_state = None
+        remaining = 0
+        with _db_lock:
+            with get_db() as conn:
+                with _db_transaction(conn):
+                    row = _lock_account_row_by_id(conn, account_id)
+                    if _recovery_rate_limited(conn, account_id, ip_hash, now):
+                        failure_status = 429
+                    else:
+                        challenge = conn.execute(
+                            "SELECT purpose, generation, account_version, account_etag, nonce_base64url, context_id, proof_id, expires_at, consumed_at FROM recovery_challenges WHERE challenge_id = ? AND account_id = ?",
+                            (challenge_id, account_id),
+                        ).fetchone()
+                        state = _account_state_payload(row)
+                        set_row = conn.execute(
+                            "SELECT generation, status, expires_at FROM backup_sets WHERE set_id = ? AND account_id = ?",
+                            (set_id, account_id),
+                        ).fetchone()
+                        code_row = conn.execute(
+                            "SELECT public_key_base64url, status FROM backup_keys WHERE code_id = ? AND account_id = ? AND set_id = ?",
+                            (code_id, account_id, set_id),
+                        ).fetchone()
+                        valid = bool(
+                            challenge
+                            and challenge[0] == "backup-activate"
+                            and challenge[8] is None
+                            and float(challenge[7]) > now
+                            and challenge[5] == set_id
+                            and challenge[6] == code_id
+                            and set_row
+                            and int(challenge[1]) == int(set_row[0])
+                            and challenge[2] == expected_version
+                            and secrets.compare_digest(challenge[3] or "", expected_etag)
+                            and state
+                            and state["account_version"] == expected_version
+                            and secrets.compare_digest(state["account_etag"], expected_etag)
+                            and set_row[1] == "staged"
+                            and float(set_row[2]) > now
+                            and int(row[8] or 0) + 1 == int(set_row[0])
+                            and code_row
+                            and code_row[1] == "staged"
+                        )
+                        if valid:
+                            message = challenge_message(
+                                "backup-activate", account_id, int(challenge[1]), challenge_id,
+                                challenge[4], set_id, code_id,
+                            )
+                            valid = verify_p256_signature(code_row[0], body["signature_base64url"], message)
+                        challenge_consumed = False
+                        if challenge:
+                            consume_cursor = conn.execute(
+                                "UPDATE recovery_challenges SET consumed_at = ? WHERE challenge_id = ? AND account_id = ? AND consumed_at IS NULL",
+                                (now, challenge_id, account_id),
+                            )
+                            challenge_consumed = consume_cursor.rowcount == 1
+                        if valid and challenge_consumed:
+                            old_set_id = row[9]
+                            if old_set_id:
+                                conn.execute("UPDATE backup_sets SET status = 'retired' WHERE set_id = ? AND account_id = ? AND status = 'active'", (old_set_id, account_id))
+                                conn.execute("UPDATE backup_keys SET status = 'revoked' WHERE set_id = ? AND account_id = ? AND status = 'active'", (old_set_id, account_id))
+                            set_cursor = conn.execute("UPDATE backup_sets SET status = 'active' WHERE set_id = ? AND account_id = ? AND status = 'staged'", (set_id, account_id))
+                            key_cursor = conn.execute("UPDATE backup_keys SET status = 'active' WHERE set_id = ? AND account_id = ? AND status = 'staged'", (set_id, account_id))
+                            if set_cursor.rowcount != 1 or key_cursor.rowcount != 10:
+                                raise _RecoveryStateConflict()
+                            cursor = conn.execute(
+                                "UPDATE users SET backup_generation = ?, backup_active_set_id = ?, account_version = account_version + 1, updated_at = ? WHERE account_id = ? AND account_version = ?",
+                                (int(set_row[0]), set_id, now, account_id, expected_version),
+                            )
+                            if cursor.rowcount != 1:
+                                raise _RecoveryStateConflict()
+                            _clear_recovery_failures(conn, account_id, ip_hash)
+                            remaining = int(conn.execute(
+                                "SELECT count(*) FROM backup_keys WHERE account_id = ? AND set_id = ? AND status = 'active'",
+                                (account_id, set_id),
+                            ).fetchone()[0])
+                            result_state = _account_state_payload(_account_row_by_id(conn, account_id))
+                        else:
+                            failures = _record_recovery_failure(conn, account_id, ip_hash, now)
+                            failure_status = 429 if failures >= RECOVERY_RATE_LIMIT else 401
+        if not result_state:
+            self._send_recovery_error(failure_status, origin)
+            return
+        self._send_json({"success": True, "set_id": set_id, "remaining_count": remaining, **result_state}, 200, origin)
+
+    def _cancel_backup_codes(self, body, origin):
+        _require_protocol_fields(body, {"account_id", "expected_version", "expected_etag", "set_id"})
+        account_id = validate_account_id(body.get("account_id"))
+        expected_version, expected_etag = _validate_expected_state(body)
+        set_id = validate_uuid(body.get("set_id"))
+        session, _ = self._get_recovery_zk_session(account_id, origin, require_fresh=True)
+        if not session:
+            return
+        init_db()
+        now = time.time()
+        result_state = None
+        set_generation = None
+        remaining = 0
+        err_status = None
+        with _db_lock:
+            with get_db() as conn:
+                with _db_transaction(conn):
+                    row = _lock_account_row_by_id(conn, account_id)
+                    state = _account_state_payload(row)
+                    existing = conn.execute(
+                        "SELECT generation, status FROM backup_sets WHERE set_id = ? AND account_id = ?",
+                        (set_id, account_id),
+                    ).fetchone()
+                    if not row or not row[11] or not existing:
+                        err_status = 409
+                    elif existing[1] == "canceled":
+                        set_generation = int(existing[0])
+                        result_state = state
+                    elif (
+                        existing[1] != "staged"
+                        or state["account_version"] != expected_version
+                        or not secrets.compare_digest(state["account_etag"], expected_etag)
+                    ):
+                        err_status = 409
+                    else:
+                        set_generation = int(existing[0])
+                        conn.execute(
+                            "UPDATE backup_sets SET status = 'canceled' WHERE set_id = ? AND account_id = ? AND status = 'staged'",
+                            (set_id, account_id),
+                        )
+                        conn.execute(
+                            "UPDATE backup_keys SET status = 'revoked' WHERE set_id = ? AND account_id = ? AND status = 'staged'",
+                            (set_id, account_id),
+                        )
+                        conn.execute(
+                            "DELETE FROM recovery_challenges WHERE account_id = ? AND purpose = 'backup-activate' AND context_id = ?",
+                            (account_id, set_id),
+                        )
+                        cursor = conn.execute(
+                            "UPDATE users SET account_version = account_version + 1, updated_at = ? WHERE account_id = ? AND account_version = ?",
+                            (now, account_id, expected_version),
+                        )
+                        if cursor.rowcount != 1:
+                            raise _RecoveryStateConflict()
+                        result_state = _account_state_payload(_account_row_by_id(conn, account_id))
+                    if err_status is None and row and row[9]:
+                        remaining = int(conn.execute(
+                            "SELECT count(*) FROM backup_keys WHERE account_id = ? AND set_id = ? AND status = 'active'",
+                            (account_id, row[9]),
+                        ).fetchone()[0])
+        if err_status is not None:
+            self._send_recovery_error(err_status, origin)
+            return
+        self._send_json({
+            "success": True,
+            "set_id": set_id,
+            "generation": set_generation,
+            "status": "canceled",
+            "remaining_count": remaining,
+            **result_state,
+        }, 200, origin)
+
+    def _use_backup_code(self, body, origin):
+        _require_protocol_fields(body, {
+            "account_id", "expected_version", "expected_etag", "code_id", "challenge_id", "signature_base64url"
+        })
+        account_id = validate_account_id(body.get("account_id"))
+        expected_version, expected_etag = _validate_expected_state(body)
+        code_id = validate_uuid(body.get("code_id"))
+        challenge_id = validate_uuid(body.get("challenge_id"))
+        decode_base64url(body.get("signature_base64url"), "signature", expected_length=64)
+        session, is_pending = self._get_recovery_zk_session(account_id, origin, allow_pending=True)
+        if not session:
+            return
+        client_ip = self.client_address[0] if self.client_address else "unknown"
+        ip_hash = _recovery_ip_hash(client_ip)
+        now = time.time()
+        init_db()
+        failure_status = 401
+        result_state = None
+        remaining = 0
+        account_username = None
+        with _db_lock:
+            with get_db() as conn:
+                with _db_transaction(conn):
+                    row = _lock_account_row_by_id(conn, account_id)
+                    if _recovery_rate_limited(conn, account_id, ip_hash, now):
+                        failure_status = 429
+                    else:
+                        challenge = conn.execute(
+                            "SELECT purpose, generation, account_version, account_etag, nonce_base64url, context_id, proof_id, expires_at, consumed_at FROM recovery_challenges WHERE challenge_id = ? AND account_id = ?",
+                            (challenge_id, account_id),
+                        ).fetchone()
+                        state = _account_state_payload(row)
+                        context_id = challenge[5] if challenge else None
+                        code_row = conn.execute(
+                            "SELECT public_key_base64url, status FROM backup_keys WHERE code_id = ? AND account_id = ? AND set_id = ?",
+                            (code_id, account_id, context_id),
+                        ).fetchone() if context_id else None
+                        valid = bool(
+                            challenge
+                            and challenge[0] == "backup-use"
+                            and challenge[8] is None
+                            and float(challenge[7]) > now
+                            and challenge[6] == code_id
+                            and row
+                            and state
+                            and row[9] == context_id
+                            and int(row[8] or 0) == int(challenge[1])
+                            and challenge[2] == expected_version
+                            and secrets.compare_digest(challenge[3] or "", expected_etag)
+                            and state["account_version"] == expected_version
+                            and secrets.compare_digest(state["account_etag"], expected_etag)
+                            and code_row
+                            and code_row[1] == "active"
+                        )
+                        if valid:
+                            message = challenge_message(
+                                "backup-use", account_id, int(challenge[1]), challenge_id,
+                                challenge[4], context_id, code_id,
+                            )
+                            valid = verify_p256_signature(code_row[0], body["signature_base64url"], message)
+                        challenge_consumed = False
+                        if challenge:
+                            consume_cursor = conn.execute(
+                                "UPDATE recovery_challenges SET consumed_at = ? WHERE challenge_id = ? AND account_id = ? AND consumed_at IS NULL",
+                                (now, challenge_id, account_id),
+                            )
+                            challenge_consumed = consume_cursor.rowcount == 1
+                        if valid and challenge_consumed:
+                            code_cursor = conn.execute(
+                                "UPDATE backup_keys SET status = 'used', used_at = ? WHERE code_id = ? AND account_id = ? AND set_id = ? AND status = 'active'",
+                                (now, code_id, account_id, context_id),
+                            )
+                            account_cursor = conn.execute(
+                                "UPDATE users SET account_version = account_version + 1, updated_at = ? WHERE account_id = ? AND account_version = ? AND backup_active_set_id = ? AND backup_generation = ?",
+                                (now, account_id, expected_version, context_id, int(challenge[1])),
+                            )
+                            if code_cursor.rowcount != 1 or account_cursor.rowcount != 1:
+                                raise _RecoveryStateConflict()
+                            _clear_recovery_failures(conn, account_id, ip_hash)
+                            remaining = int(conn.execute(
+                                "SELECT count(*) FROM backup_keys WHERE account_id = ? AND set_id = ? AND status = 'active'",
+                                (account_id, context_id),
+                            ).fetchone()[0])
+                            account_username = row[0]
+                            result_state = _account_state_payload(_account_row_by_id(conn, account_id))
+                        else:
+                            failures = _record_recovery_failure(conn, account_id, ip_hash, now)
+                            failure_status = 429 if failures >= RECOVERY_RATE_LIMIT else 401
+        if not result_state:
+            if is_pending:
+                pending_token = self._extract_token()
+                with state_lock:
+                    pending_sess = temp_2fa_sessions.get(pending_token)
+                    if not pending_sess:
+                        failure_status = 429
+                    else:
+                        pending_sess["failed_attempts"] = pending_sess.get("failed_attempts", 0) + 1
+                        if pending_sess["failed_attempts"] >= 5 or failure_status == 429:
+                            temp_2fa_sessions.pop(pending_token, None)
+                            failure_status = 429
+            self._send_recovery_error(failure_status, origin)
+            return
+        response = {
+            "success": True,
+            "account_id": account_id,
+            "remaining_count": remaining,
+            **result_state,
+        }
+        if is_pending:
+            pending_token = self._extract_token()
+            session_token = secrets.token_hex(32)
+            new_session = {
+                "username": account_username,
+                "account_id": account_id,
+                "unlocked": True,
+                "zk_only": True,
+                "derived_key": None,
+                "salt": None,
+                "vault": None,
+                "session_token": session_token,
+                "token_created_at": time.time(),
+                "master_password": None,
+            }
+            promoted_ok = False
+            with state_lock:
+                if temp_2fa_sessions.pop(pending_token, None) is not None:
+                    active_sessions[session_token] = new_session
+                    if account_username:
+                        per_key_rate_limiter.pop(f"2fa:{account_username.lower()}", None)
+                    promoted_ok = True
+            if not promoted_ok:
+                self._send_recovery_error(401, origin)
+                return
+            response["token"] = session_token
+            response["session_token"] = session_token
+            response["username"] = account_username
+            response["zk_only"] = True
+        self._send_json(response, 200, origin)
 
     def do_OPTIONS(self):
         valid, origin = self._validate_origin_and_host()
@@ -1383,10 +3743,23 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         url = urllib.parse.urlparse(self.path)
         params = urllib.parse.parse_qs(url.query)
 
+        if url.path in ("/api/recovery/state", "/api/recovery/material"):
+            self._handle_recovery_get(url, params, origin)
+            return
+
         # Au1Send Zero-Knowledge Fetch
         if url.path.startswith("/api/send/"):
             send_id = url.path[len("/api/send/"):]
             res = get_and_consume_ephemeral_send(send_id)
+            with state_lock:
+                if not res or res.get("expired") or res.get("views_left", 0) <= 0:
+                    ephemeral_sends.pop(send_id, None)
+                elif send_id in ephemeral_sends:
+                    remaining_views = res["views_left"]
+                    ephemeral_sends[send_id]["views_left"] = min(
+                        ephemeral_sends[send_id].get("views_left", remaining_views),
+                        remaining_views,
+                    )
             if not res:
                 self._send_json({"error": "Secure link not found or already deleted"}, 404, origin)
                 return
@@ -1522,9 +3895,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         }
 
         // Native WebCrypto AES-GCM Decryption
-        const rawKey = Uint8Array.from(atob(keyB64), c => c.charCodeAt(0));
-        const iv = Uint8Array.from(atob(ivB64), c => c.charCodeAt(0));
-        const ct = Uint8Array.from(atob(data.ciphertext), c => c.charCodeAt(0));
+        const rawKey = base64ToUint8(keyB64);
+        const iv = base64ToUint8(ivB64);
+        const ct = base64ToUint8(data.ciphertext);
 
         const cryptoKey = await window.crypto.subtle.importKey(
           "raw", rawKey, { name: "AES-GCM" }, false, ["decrypt"]
@@ -1583,7 +3956,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             <span class="field-label">Username</span>
             <div class="field-val-wrap">
               <span class="field-val">${escapeHtml(item.username)}</span>
-              <button class="btn-mini" onclick="copyText('${escapeAttr(item.username)}', this)" title="Copy Username">
+              <button class="btn-mini" data-copy-value="${escapeAttr(item.username)}" title="Copy Username">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
               </button>
             </div>
@@ -1598,10 +3971,10 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             <div class="field-val-wrap">
               <span class="field-val mono" id="passDisplay">••••••••••••</span>
               <div style="display:flex; align-items:center; gap:4px;">
-                <button class="btn-mini" id="btnTogglePass" onclick="togglePassVisibility()" title="Show/Hide Password">
+                <button class="btn-mini" id="btnTogglePass" type="button" title="Show/Hide Password">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
                 </button>
-                <button class="btn-mini" onclick="copyText('${escapeAttr(item.password)}', this)" title="Copy Password">
+                <button class="btn-mini" data-copy-value="${escapeAttr(item.password)}" title="Copy Password">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                 </button>
               </div>
@@ -1611,14 +3984,18 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
       }
 
       if (item.url) {
+        const safeUrl = sanitizeSafeUrl(item.url);
+        const linkHtml = safeUrl
+          ? `<a class="btn-mini" href="${escapeAttr(safeUrl)}" target="_blank" rel="noopener noreferrer" title="Open Link">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+              </a>`
+          : "";
         html += `
           <div class="field-row">
             <span class="field-label">Website URL</span>
             <div class="field-val-wrap">
               <span class="field-val" style="font-size:12px; color:#38bdf8;">${escapeHtml(item.url)}</span>
-              <a class="btn-mini" href="${escapeAttr(item.url)}" target="_blank" rel="noopener noreferrer" title="Open Link">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
-              </a>
+              ${linkHtml}
             </div>
           </div>
         `;
@@ -1646,7 +4023,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                   <div style="font-size:11px; color:#94a3b8;">${fSize}</div>
                 </div>
               </div>
-              <button class="btn-mini" onclick="downloadAttachedFile()" title="Download Decrypted File" style="background:#3b82f6; color:#fff; padding:6px 12px; border-radius:6px; font-weight:700; font-size:12px; display:flex; align-items:center; gap:6px;">
+              <button class="btn-mini" id="btnDownloadAttachedFile" type="button" title="Download Decrypted File" style="background:#3b82f6; color:#fff; padding:6px 12px; border-radius:6px; font-weight:700; font-size:12px; display:flex; align-items:center; gap:6px;">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
                 <span>Download</span>
               </button>
@@ -1656,12 +4033,22 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
       }
 
       container.innerHTML = html;
+      container.querySelectorAll("[data-copy-value]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          copyText(btn.getAttribute("data-copy-value") || "", btn);
+        });
+      });
+      const toggleBtn = document.getElementById("btnTogglePass");
+      if (toggleBtn) toggleBtn.addEventListener("click", togglePassVisibility);
+      const dlBtn = document.getElementById("btnDownloadAttachedFile");
+      if (dlBtn) dlBtn.addEventListener("click", downloadAttachedFile);
       document.getElementById("structuredView").style.display = "block";
     }
 
     function downloadAttachedFile() {
       if (!globalDecryptedPayload || !globalDecryptedPayload.file) return;
       const f = globalDecryptedPayload.file;
+      if (typeof f.data !== "string" || !/^data:/i.test(f.data.trim())) return;
       const a = document.createElement("a");
       a.href = f.data;
       a.download = f.name || "downloaded-file";
@@ -1706,14 +4093,46 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
       }
     }
 
+    function base64ToUint8(b64) {
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) {
+        out[i] = bin.charCodeAt(i);
+      }
+      return out;
+    }
+
+    function sanitizeSafeUrl(rawUrl) {
+      if (!rawUrl) return "";
+      const trimmed = String(rawUrl).trim();
+      if (!/^https?:[/][/]/i.test(trimmed)) return "";
+      try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+          return parsed.href;
+        }
+      } catch (_) {}
+      return "";
+    }
+
     function escapeHtml(str) {
-      if (!str) return "";
-      return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+      if (str === null || str === undefined) return "";
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
     }
 
     function escapeAttr(str) {
-      if (!str) return "";
-      return String(str).replace(/"/g, "&quot;");
+      if (str === null || str === undefined) return "";
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
     }
 
     decryptPayload();
@@ -1731,15 +4150,34 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         if url.path == "/oauth/callback":
             code = params.get("code", [None])[0]
             error = params.get("error", [None])[0]
+            state = params.get("state", [None])[0]
             if error:
                 self.send_response(400)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self._apply_security_headers(origin)
                 self.end_headers()
-                self.wfile.write(f"<h2>Google OAuth Error: {error}</h2>".encode("utf-8"))
+                safe_err = html_escape(str(error), quote=True)
+                self.wfile.write(f"<h2>Google OAuth Error: {safe_err}</h2>".encode("utf-8"))
+                return
+
+            now = time.time()
+            with state_lock:
+                expired_oauth = [k for k, v in oauth_states.items() if v.get("expires_at", 0) < now]
+                for k in expired_oauth:
+                    oauth_states.pop(k, None)
+                st_rec = oauth_states.pop(state, None) if state else None
+            if not st_rec or st_rec.get("expires_at", 0) < now:
+                self.send_response(400)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self._apply_security_headers(origin)
+                self.end_headers()
+                self.wfile.write(b"<h2>Invalid or expired OAuth state parameter</h2>")
                 return
 
             if not code:
                 self.send_response(400)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self._apply_security_headers(origin)
                 self.end_headers()
                 self.wfile.write(b"Missing authorization code")
                 return
@@ -1778,8 +4216,10 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
 
+                safe_email = html_escape(str(email), quote=True) if email else "Authorized User"
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self._apply_security_headers(origin)
                 self.end_headers()
                 html = f"""
                 <!DOCTYPE html>
@@ -1796,7 +4236,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 <body>
                   <div class="card">
                     <h2>Google Drive Connected!</h2>
-                    <p>Connected account: <strong>{email or 'Authorized User'}</strong></p>
+                    <p>Connected account: <strong>{safe_email}</strong></p>
                     <p>You can close this tab now and return to Au1Password.</p>
                     <script>
                       setTimeout(() => {{ window.close(); }}, 2500);
@@ -1809,17 +4249,22 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 self.send_response(500)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self._apply_security_headers(origin)
                 self.end_headers()
-                self.wfile.write(f"<h2>OAuth Exchange Failed</h2><p>{str(e)}</p>".encode("utf-8"))
+                safe_exc = html_escape(str(e), quote=True)
+                self.wfile.write(f"<h2>OAuth Exchange Failed</h2><p>{safe_exc}</p>".encode("utf-8"))
             return
 
         elif url.path == "/api/config":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
             cfg = load_config()
             tokens = load_tokens()
             token_scopes = tokens.get("scope", "").split() if tokens else []
             cfg["gdrive"]["connected"] = bool(tokens and tokens.get("access_token"))
             cfg["gdrive"]["has_drive_scope"] = any(s in ("https://www.googleapis.com/auth/drive", "https://www.googleapis.com/auth/drive.file") for s in token_scopes)
-            self._send_json(cfg, 200, origin)
+            self._send_json(redact_config(cfg), 200, origin)
 
         elif url.path == "/api/auth/me":
             sess = self._get_active_session()
@@ -1843,21 +4288,23 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 return
             init_db()
             with get_db() as conn:
-                cursor = conn.execute("SELECT totp_enabled FROM users WHERE username = ?", (username,))
+                cursor = conn.execute("SELECT totp_enabled FROM users WHERE LOWER(username) = LOWER(?)", (username,))
                 row = cursor.fetchone()
                 enabled = bool(row and row[0])
             self._send_json({"success": True, "enabled": enabled, "username": username}, 200, origin)
 
         elif url.path in ("/api/auth/logout", "/api/auth/signout"):
             token = self._extract_token()
-            if token in active_sessions:
-                del active_sessions[token]
-            if current_session.get("session_token") == token:
-                current_session["unlocked"] = False
-                current_session["derived_key"] = None
-                current_session["vault"] = None
-                current_session["session_token"] = None
-                current_session["username"] = None
+            with state_lock:
+                if token and token in active_sessions:
+                    del active_sessions[token]
+                cur_tok = current_session.get("session_token")
+                if token and cur_tok and secrets.compare_digest(cur_tok, token):
+                    current_session["unlocked"] = False
+                    current_session["derived_key"] = None
+                    current_session["vault"] = None
+                    current_session["session_token"] = None
+                    current_session["username"] = None
             self._send_json({"success": True, "message": "Signed out successfully"}, 200, origin)
 
         elif url.path == "/api/vault/status":
@@ -1881,9 +4328,14 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             status = {
                 "exists": exists or (user_count > 0),
                 "user_count": user_count,
+                "mode": "single_user" if user_count == 0 else "multi_user",
+                "zk_supported": True,
                 "file_path": str(vault_path),
                 "unlocked": bool(sess.get("unlocked")),
                 "username": sess.get("username"),
+                "account_id": sess.get("account_id") if sess.get("unlocked") else None,
+                "version": None,
+                "item_count": 0,
                 "gdrive_connected": bool(tokens and tokens.get("access_token")),
                 "gdrive_email": cfg["gdrive"].get("account_email"),
                 "has_drive_scope": any(s in ("https://www.googleapis.com/auth/drive", "https://www.googleapis.com/auth/drive.file") for s in token_scopes),
@@ -1901,9 +4353,10 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                     pass
             elif sess.get("vault"):
                 status["item_count"] = len(sess["vault"].get("items", []))
-            if sess.get("unlocked") and origin.startswith("chrome-extension://") and self._is_loopback_host() and not sess.get("username"):
-                status["session_token"] = sess.get("session_token")
             self._send_json(status, 200, origin)
+
+        elif url.path == "/api/vault/blob":
+            self._handle_get_vault_blob(origin)
 
         elif url.path == "/api/vault/items":
             if not self._validate_session_token():
@@ -1913,6 +4366,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             if not sess.get("unlocked"):
                 self._send_json({"error": "Vault is locked"}, 401, origin)
                 return
+            if sess.get("zk_only") or sess.get("vault") is None:
+                self._send_json({"error": "Zero-knowledge session must use /api/vault/blob"}, 403, origin)
+                return
             self._send_json({
                 "username": sess.get("username"),
                 "items": sess["vault"].get("items", []),
@@ -1920,6 +4376,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             }, 200, origin)
 
         elif url.path == "/api/gdrive/status":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
             cfg = load_config()
             vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
             tokens = load_tokens()
@@ -1948,6 +4407,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             self._send_json(res, 200, origin)
 
         elif url.path in ("/api/sync/providers", "/api/sync/status"):
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
             cfg = load_config()
             sync_cfg = cfg.get("sync", {})
             tokens = load_tokens()
@@ -1956,10 +4418,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             def mask_token(val):
                 if not val:
                     return ""
-                s = str(val).strip()
-                if len(s) <= 8:
-                    return "••••••••"
-                return s[:4] + "••••" + s[-4:]
+                return "••••••••"
 
             gh = sync_cfg.get("github", {}).copy()
             gh_token_clean = gh.get("token", "")
@@ -1972,7 +4431,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             gl["token"] = mask_token(gl_token_clean)
 
             sh = sync_cfg.get("safehost", {}).copy()
-            sh_token_clean = sh.get("auth_token", "")
+            sh_token_clean = sh.get("auth_token", "") or sh.get("token", "")
             sh["has_token"] = bool(sh_token_clean)
             sh["auth_token"] = mask_token(sh_token_clean)
 
@@ -2047,7 +4506,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 if username:
                     init_db()
                     with get_db() as conn:
-                        c = conn.execute("SELECT envelope FROM users WHERE username = ?", (username,))
+                        c = conn.execute("SELECT envelope FROM users WHERE LOWER(username) = LOWER(?)", (username,))
                         row = c.fetchone()
                     if not row:
                         self._send_json({"error": "No vault data found"}, 404, origin)
@@ -2068,6 +4527,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(data)
             else:
+                if sess.get("zk_only") or sess.get("vault") is None:
+                    self._send_json({"error": "Zero-knowledge session must use /api/vault/blob"}, 403, origin)
+                    return
                 export_data = {
                     "generator": "Au1Password Pro",
                     "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -2117,6 +4579,37 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
 
+    def do_PUT(self):
+        valid, origin = self._validate_origin_and_host()
+        if not valid:
+            self._send_json({"error": "Forbidden: cross-origin request rejected"}, 403, origin)
+            return
+
+        self._cached_json_body = None
+        url = urllib.parse.urlparse(self.path)
+        try:
+            body = self._read_json()
+        except self._PayloadTooLargeError as ple:
+            self._send_json({"error": str(ple)}, 413, origin)
+            return
+        except self._BadRequestError as bre:
+            self._send_json({"error": str(bre)}, 400, origin)
+            return
+
+        try:
+            if url.path == "/api/recovery/enrollment":
+                self._handle_recovery_put(body, origin)
+            elif url.path == "/api/vault/blob":
+                self._handle_put_vault_blob(body, origin)
+            else:
+                self.send_response(404)
+                self.end_headers()
+        except Exception as ex:
+            sys.stderr.write(f"[Server Exception in do_PUT] {ex}\n")
+            import traceback
+            traceback.print_exc()
+            self._send_json({"error": f"Database / Server error: {str(ex)}"}, 500, origin)
+
     def do_POST(self):
         valid, origin = self._validate_origin_and_host()
         if not valid:
@@ -2127,26 +4620,23 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps({"error": "Forbidden: cross-origin request rejected"}).encode("utf-8"))
             return
 
+        self._cached_json_body = None
         url = urllib.parse.urlparse(self.path)
-        content_len = int(self.headers.get("Content-Length", 0))
-
-        # DoS Protection: Maximum request body size limit (10MB)
-        MAX_BODY_SIZE = 10 * 1024 * 1024
-        if content_len > MAX_BODY_SIZE:
-            self.send_response(413)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self._apply_security_headers()
-            self.end_headers()
-            self.wfile.write(json.dumps({"error": "Payload Too Large: maximum allowed body size is 10MB"}).encode("utf-8"))
+        try:
+            body = self._read_json()
+        except self._PayloadTooLargeError as ple:
+            self._send_json({"error": str(ple)}, 413, origin)
+            return
+        except self._BadRequestError as bre:
+            self._send_json({"error": str(bre)}, 400, origin)
             return
 
         try:
-            body = json.loads(self.rfile.read(content_len).decode("utf-8")) if content_len > 0 else {}
-        except Exception:
-            body = {}
-
-        try:
             self._handle_post(url, body, origin)
+        except self._PayloadTooLargeError as ple:
+            self._send_json({"error": str(ple)}, 413, origin)
+        except self._BadRequestError as bre:
+            self._send_json({"error": str(bre)}, 400, origin)
         except Exception as ex:
             sys.stderr.write(f"[Server Exception in do_POST] {ex}\n")
             import traceback
@@ -2154,11 +4644,40 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": f"Database / Server error: {str(ex)}"}, 500, origin)
 
     def _handle_post(self, url, body, origin):
+        if url.path in (
+            "/api/auth/zk/registration-challenge",
+            "/api/recovery/challenge",
+            "/api/recovery/verify",
+            "/api/recovery/complete",
+            "/api/recovery/rotate",
+            "/api/recovery/revoke",
+            "/api/backup-codes/stage",
+            "/api/backup-codes/activate",
+            "/api/backup-codes/cancel",
+            "/api/backup-codes/use",
+        ):
+            self._handle_recovery_post(url.path, body, origin)
+            return
+
         if url.path == "/api/send/create":
             ciphertext = body.get("ciphertext")
-            expires_secs = int(body.get("expires_secs", 86400))
-            max_views = int(body.get("max_views", 1))
-            if not ciphertext:
+            raw_expires = body.get("expires_secs", 86400)
+            raw_max_views = body.get("max_views", 1)
+            if isinstance(raw_expires, bool) or not isinstance(raw_expires, int):
+                self._send_json({"error": "expires_secs must be an integer"}, 400, origin)
+                return
+            if isinstance(raw_max_views, bool) or not isinstance(raw_max_views, int):
+                self._send_json({"error": "max_views must be an integer"}, 400, origin)
+                return
+            if not (60 <= raw_expires <= 604800):
+                self._send_json({"error": "expires_secs must be between 60 and 604800"}, 400, origin)
+                return
+            if not (1 <= raw_max_views <= 100):
+                self._send_json({"error": "max_views must be between 1 and 100"}, 400, origin)
+                return
+            expires_secs = raw_expires
+            max_views = raw_max_views
+            if not isinstance(ciphertext, str) or not ciphertext:
                 self._send_json({"error": "Missing ciphertext"}, 400, origin)
                 return
             if len(ciphertext) > 10 * 1024 * 1024:  # 10 MB max for ephemeral encrypted secrets and files
@@ -2167,20 +4686,24 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
 
             # Prune expired entries to prevent memory exhaustion DoS
             now = time.time()
-            expired_keys = [k for k, v in ephemeral_sends.items() if v.get("expires_at", 0) < now or v.get("views_left", 0) <= 0]
-            for k in expired_keys:
-                ephemeral_sends.pop(k, None)
-            if len(ephemeral_sends) >= 100:
+            send_id = None
+            with state_lock:
+                expired_keys = [k for k, v in ephemeral_sends.items() if v.get("expires_at", 0) < now or v.get("views_left", 0) <= 0]
+                for k in expired_keys:
+                    ephemeral_sends.pop(k, None)
+                if len(ephemeral_sends) >= 100:
+                    send_id = None
+                else:
+                    send_id = secrets.token_urlsafe(16)
+                    ephemeral_sends[send_id] = {
+                        "ciphertext": ciphertext,
+                        "expires_at": now + expires_secs,
+                        "views_left": max_views,
+                        "created_at": now
+                    }
+            if send_id is None:
                 self._send_json({"error": "Ephemeral send capacity reached. Please try again later."}, 503, origin)
                 return
-
-            send_id = secrets.token_urlsafe(16)
-            ephemeral_sends[send_id] = {
-                "ciphertext": ciphertext,
-                "expires_at": now + expires_secs,
-                "views_left": max_views,
-                "created_at": now
-            }
             save_ephemeral_send(send_id, ciphertext, now + expires_secs, max_views, now)
             self._send_json({"success": True, "send_id": send_id}, 200, origin)
             return
@@ -2239,15 +4762,48 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             return
 
         elif url.path == "/api/config":
-            updated = save_config(body)
-            self._send_json({"success": True, "config": updated}, 200, origin)
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
+            config_error = None
+            with _config_lock:
+                cfg = load_config()
+                normalized_body = copy.deepcopy(body)
+                if isinstance(normalized_body.get("sync"), dict):
+                    for pname in ("github", "gitlab", "safehost"):
+                        if isinstance(normalized_body["sync"].get(pname), dict):
+                            normalized_body["sync"][pname] = _normalize_sync_provider_fields(
+                                pname, normalized_body["sync"][pname]
+                            )
+                _deep_merge_config(cfg, normalized_body, preserve_secrets=True)
+                try:
+                    _validate_sync_urls_in_config(cfg.get("sync", {}))
+                except ValueError as ve:
+                    config_error = str(ve)
+                if config_error is None:
+                    save_config(cfg)
+            if config_error is not None:
+                self._send_json({"error": config_error}, 400, origin)
+                return
+            self._send_json({"success": True, "config": redact_config(cfg)}, 200, origin)
 
         elif url.path == "/api/gdrive/auth-url":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
             cfg = load_config()
             client_id = cfg["gdrive"]["client_id"].strip()
             if not client_id:
                 self._send_json({"error": "Google Client ID is not configured. Please paste it in Settings first."}, 400, origin)
                 return
+
+            oauth_state = secrets.token_urlsafe(24)
+            now = time.time()
+            with state_lock:
+                expired_oauth = [k for k, v in oauth_states.items() if v.get("expires_at", 0) < now]
+                for k in expired_oauth:
+                    oauth_states.pop(k, None)
+                oauth_states[oauth_state] = {"expires_at": now + 600}
 
             redirect_uri = "http://127.0.0.1:8765/oauth/callback"
             scope = "https://www.googleapis.com/auth/drive.appdata https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email"
@@ -2258,36 +4814,48 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 f"response_type=code&"
                 f"scope={urllib.parse.quote(scope)}&"
                 f"access_type=offline&"
-                f"prompt=consent"
+                f"prompt=consent&"
+                f"state={urllib.parse.quote(oauth_state)}"
             )
             # Directly launch system browser on Linux
             launched = open_system_browser(auth_url)
-            self._send_json({"auth_url": auth_url, "launched": launched}, 200, origin)
+            self._send_json({"auth_url": auth_url, "launched": launched, "state": oauth_state}, 200, origin)
 
         elif url.path == "/api/gdrive/disconnect":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
             if DEFAULT_TOKEN_PATH.exists():
                 DEFAULT_TOKEN_PATH.unlink()
-            cfg = load_config()
-            cfg["gdrive"]["account_email"] = None
-            save_config(cfg)
+            with _config_lock:
+                cfg = load_config()
+                cfg["gdrive"]["account_email"] = None
+                save_config(cfg)
             self._send_json({"success": True, "message": "Google Drive disconnected"}, 200, origin)
 
         elif url.path == "/api/gdrive/sync":
-            cfg = load_config()
-            vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
-            if not vault_path.exists():
-                self._send_json({"error": "Local vault file does not exist yet. Please add an item first."}, 400, origin)
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
                 return
+            sess = self._get_active_session()
+            cfg = load_config()
 
             try:
-                token = gdrive_get_valid_token(cfg)
-                target_folder = cfg["gdrive"].get("target_folder", "appDataFolder")
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    vault_path = self._prepare_sync_push_path(sess, cfg, tmp_dir)
+                    if not vault_path:
+                        self._send_json({"error": "Local vault file does not exist yet. Please add an item first."}, 400, origin)
+                        return
+                    token = gdrive_get_valid_token(cfg)
+                    target_folder = cfg["gdrive"].get("target_folder", "appDataFolder")
 
-                # Perform actual Google Drive upload
-                res_meta, action = gdrive_upload_vault(token, vault_path, target_folder)
+                    # Perform actual Google Drive upload
+                    res_meta, action = gdrive_upload_vault(token, vault_path, target_folder)
 
-                cfg["gdrive"]["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                save_config(cfg)
+                with _config_lock:
+                    cfg = load_config()
+                    cfg["gdrive"]["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                    save_config(cfg)
 
                 self._send_json({
                     "success": True,
@@ -2315,18 +4883,25 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": f"Google Drive sync failed: {str(e)}"}, 500, origin)
 
         elif url.path == "/api/gdrive/sync-push":
-            cfg = load_config()
-            vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
-            if not vault_path.exists():
-                self._send_json({"error": "Local vault file does not exist yet. Please add an item first."}, 400, origin)
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
                 return
+            sess = self._get_active_session()
+            cfg = load_config()
 
             try:
-                token = gdrive_get_valid_token(cfg)
-                target_folder = cfg["gdrive"].get("target_folder", "appDataFolder")
-                res_meta, action = gdrive_upload_vault(token, vault_path, target_folder)
-                cfg["gdrive"]["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                save_config(cfg)
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    vault_path = self._prepare_sync_push_path(sess, cfg, tmp_dir)
+                    if not vault_path:
+                        self._send_json({"error": "Local vault file does not exist yet. Please add an item first."}, 400, origin)
+                        return
+                    token = gdrive_get_valid_token(cfg)
+                    target_folder = cfg["gdrive"].get("target_folder", "appDataFolder")
+                    res_meta, action = gdrive_upload_vault(token, vault_path, target_folder)
+                with _config_lock:
+                    cfg = load_config()
+                    cfg["gdrive"]["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                    save_config(cfg)
                 self._send_json({
                     "success": True,
                     "direction": "push",
@@ -2339,8 +4914,11 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": f"Push failed: {str(e)}"}, 500, origin)
 
         elif url.path == "/api/gdrive/sync-pull":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
+            sess = self._get_active_session()
             cfg = load_config()
-            vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
             try:
                 token = gdrive_get_valid_token(cfg)
                 target_folder = cfg["gdrive"].get("target_folder", "appDataFolder")
@@ -2348,20 +4926,19 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 if not cloud_file:
                     self._send_json({"error": "No vault file (au1password-vault.enc) found on Google Drive. Sync Up first."}, 404, origin)
                     return
-                downloaded_envelope = gdrive_download_vault(token, cloud_file["id"], vault_path)
-                cfg["gdrive"]["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                save_config(cfg)
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    dest_path = (
+                        Path(tmp_dir) / "vault.enc"
+                        if sess.get("username")
+                        else Path(os.path.expanduser(cfg["vault"]["file_path"]))
+                    )
+                    downloaded_envelope = gdrive_download_vault(token, cloud_file["id"], dest_path)
+                with _config_lock:
+                    cfg = load_config()
+                    cfg["gdrive"]["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                    save_config(cfg)
 
-                unlocked_updated = False
-                items_count = downloaded_envelope.get("meta", {}).get("item_count", 0)
-                if current_session["unlocked"] and current_session.get("derived_key"):
-                    try:
-                        decrypted, _, _ = decrypt_vault(downloaded_envelope, key=current_session["derived_key"])
-                        current_session["vault"] = decrypted
-                        unlocked_updated = True
-                        items_count = len(decrypted.get("items", []))
-                    except Exception as de:
-                        print(f"[Au1Password] Decryption warning after pull: {de}")
+                unlocked_updated, items_count = self._apply_pulled_envelope(sess, downloaded_envelope)
 
                 self._send_json({
                     "success": True,
@@ -2380,53 +4957,79 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         # MULTI-CLOUD SYNC CONTROLS: GITHUB, GITLAB, SAFEHOST, GDRIVE
         # ----------------------------------------------------------------------
         elif url.path == "/api/sync/provider/select":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
             req_data = self._read_json()
-            provider = req_data.get("provider", "gdrive").lower().strip()
+            provider = str(req_data.get("provider", "gdrive")).lower().strip()
             if provider not in ("gdrive", "github", "gitlab", "safehost"):
                 self._send_json({"error": "Invalid provider. Supported: gdrive, github, gitlab, safehost"}, 400, origin)
                 return
-            cfg = load_config()
-            if "sync" not in cfg:
-                cfg["sync"] = {}
-            cfg["sync"]["active_provider"] = provider
-            save_config(cfg)
+            with _config_lock:
+                cfg = load_config()
+                if "sync" not in cfg:
+                    cfg["sync"] = {}
+                cfg["sync"]["active_provider"] = provider
+                save_config(cfg)
             self._send_json({"success": True, "active_provider": provider, "message": f"Active sync provider set to {provider}"}, 200, origin)
 
         elif url.path == "/api/sync/config":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
             req_data = self._read_json()
-            cfg = load_config()
-            if "sync" not in cfg:
-                cfg["sync"] = {}
+            config_error = None
+            with _config_lock:
+                cfg = load_config()
+                if "sync" not in cfg:
+                    cfg["sync"] = {}
 
-            provider = req_data.get("provider")
-            if provider in ("github", "gitlab", "safehost"):
-                if provider not in cfg["sync"]:
-                    cfg["sync"][provider] = {}
-                p_cfg = req_data.get("config", {})
-                for k, v in p_cfg.items():
-                    if v is not None and "••••" not in str(v):
-                        cfg["sync"][provider][k] = v
-                if "enabled" in req_data:
-                    cfg["sync"][provider]["enabled"] = bool(req_data["enabled"])
+                provider = req_data.get("provider")
+                if provider in ("github", "gitlab", "safehost"):
+                    if provider not in cfg["sync"]:
+                        cfg["sync"][provider] = {}
+                    p_cfg = _normalize_sync_provider_fields(provider, req_data.get("config", {}))
+                    _deep_merge_config(cfg["sync"][provider], p_cfg, preserve_secrets=True)
+                    if "enabled" in req_data:
+                        cfg["sync"][provider]["enabled"] = bool(req_data["enabled"])
 
-            if "active_provider" in req_data:
-                cfg["sync"]["active_provider"] = req_data["active_provider"]
-            if "sync_mode" in req_data:
-                cfg["sync"]["sync_mode"] = req_data["sync_mode"]
-            if "conflict_policy" in req_data:
-                cfg["sync"]["conflict_policy"] = req_data["conflict_policy"]
+                if "active_provider" in req_data:
+                    ap = str(req_data["active_provider"]).lower().strip()
+                    if ap not in ("gdrive", "github", "gitlab", "safehost"):
+                        config_error = "Invalid active_provider. Supported: gdrive, github, gitlab, safehost"
+                    else:
+                        cfg["sync"]["active_provider"] = ap
+                if "sync_mode" in req_data:
+                    cfg["sync"]["sync_mode"] = req_data["sync_mode"]
+                if "conflict_policy" in req_data:
+                    cfg["sync"]["conflict_policy"] = req_data["conflict_policy"]
 
-            save_config(cfg)
+                if config_error is None:
+                    try:
+                        _validate_sync_urls_in_config(cfg["sync"])
+                    except ValueError as ve:
+                        config_error = str(ve)
+
+                if config_error is None:
+                    save_config(cfg)
+            if config_error is not None:
+                self._send_json({"error": config_error}, 400, origin)
+                return
             self._send_json({"success": True, "message": "Cloud sync settings saved successfully"}, 200, origin)
 
         elif url.path == "/api/sync/push":
-            cfg = load_config()
-            vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
-            if not vault_path.exists():
-                self._send_json({"error": "Local vault file does not exist yet. Please create an item first."}, 400, origin)
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
                 return
+            sess = self._get_active_session()
+            cfg = load_config()
             try:
-                res_meta, provider_name = sync_push_active(cfg, vault_path)
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    vault_path = self._prepare_sync_push_path(sess, cfg, tmp_dir)
+                    if not vault_path:
+                        self._send_json({"error": "Local vault file does not exist yet. Please create an item first."}, 400, origin)
+                        return
+                    res_meta, provider_name = sync_push_active(cfg, vault_path)
                 self._send_json({
                     "success": True,
                     "direction": "push",
@@ -2439,20 +5042,20 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": f"Push to cloud failed: {str(e)}"}, 500, origin)
 
         elif url.path == "/api/sync/pull":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
+            sess = self._get_active_session()
             cfg = load_config()
-            vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
             try:
-                downloaded_envelope, provider_name = sync_pull_active(cfg, vault_path)
-                unlocked_updated = False
-                items_count = downloaded_envelope.get("meta", {}).get("item_count", 0)
-                if current_session["unlocked"] and current_session.get("derived_key"):
-                    try:
-                        decrypted, _, _ = decrypt_vault(downloaded_envelope, key=current_session["derived_key"])
-                        current_session["vault"] = decrypted
-                        unlocked_updated = True
-                        items_count = len(decrypted.get("items", []))
-                    except Exception as de:
-                        print(f"[Au1Password] Decryption notice after pull: {de}")
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    vault_path = (
+                        Path(tmp_dir) / "vault.enc"
+                        if sess.get("username")
+                        else Path(os.path.expanduser(cfg["vault"]["file_path"]))
+                    )
+                    downloaded_envelope, provider_name = sync_pull_active(cfg, vault_path)
+                unlocked_updated, items_count = self._apply_pulled_envelope(sess, downloaded_envelope)
 
                 self._send_json({
                     "success": True,
@@ -2467,12 +5070,15 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": f"Pull from cloud failed: {str(e)}"}, 500, origin)
 
         elif url.path == "/api/sync/test":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
             req_data = self._read_json()
-            provider = req_data.get("provider", "").lower()
-            token = req_data.get("token", "").strip()
+            provider = str(req_data.get("provider", "")).lower().strip()
+            token = str(req_data.get("token", "")).strip()
             # If token is masked or omitted, pull stored token from config
             cfg = load_config()
-            if not token or "••••" in token:
+            if is_masked_or_empty_secret(token):
                 token = cfg.get("sync", {}).get(provider, {}).get("token") or cfg.get("sync", {}).get(provider, {}).get("auth_token", "")
 
             try:
@@ -2480,13 +5086,15 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                     info = github_test_connection(token)
                     self._send_json({"success": True, "provider": "GitHub", "message": f"Connected to GitHub as @{info.get('login')}"}, 200, origin)
                 elif provider == "gitlab":
-                    server_url = req_data.get("server_url") or cfg.get("sync", {}).get("gitlab", {}).get("server_url", "https://gitlab.com")
+                    server_url = req_data.get("server_url") or req_data.get("server") or cfg.get("sync", {}).get("gitlab", {}).get("server_url", "https://gitlab.com")
+                    server_url = validate_sync_url(server_url)
                     info = gitlab_test_connection(server_url, token)
                     self._send_json({"success": True, "provider": "GitLab", "message": f"Connected to GitLab as @{info.get('username')}"}, 200, origin)
                 elif provider == "safehost":
-                    endpoint_url = req_data.get("endpoint_url") or cfg.get("sync", {}).get("safehost", {}).get("endpoint_url", "")
+                    endpoint_url = req_data.get("endpoint_url") or req_data.get("endpoint") or cfg.get("sync", {}).get("safehost", {}).get("endpoint_url", "")
                     if not endpoint_url:
                         raise ValueError("SafeHost endpoint URL is required")
+                    endpoint_url = validate_sync_url(endpoint_url)
                     self._send_json({"success": True, "provider": "SafeHost", "message": f"SafeHost endpoint ready ({endpoint_url})"}, 200, origin)
                 elif provider == "gdrive":
                     g_token = gdrive_get_valid_token(cfg)
@@ -2497,47 +5105,52 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": f"Connection test failed: {str(e)}"}, 400, origin)
 
         elif url.path == "/api/vault/import":
-            if not current_session["unlocked"]:
-                self._send_json({"error": "Vault is locked. Unlock before importing."}, 401, origin)
-                return
             if not self._validate_session_token():
                 self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
+            sess = self._get_active_session()
+            if not sess.get("unlocked"):
+                self._send_json({"error": "Vault is locked. Unlock before importing."}, 401, origin)
+                return
+            if sess.get("zk_only") or sess.get("vault") is None:
+                self._send_json({"error": "Zero-knowledge session must use /api/vault/blob"}, 403, origin)
                 return
             imported_items = body.get("items", [])
             if not isinstance(imported_items, list):
                 self._send_json({"error": "Invalid items list payload"}, 400, origin)
                 return
 
-            existing_items = current_session["vault"].get("items", [])
-            existing_ids = {it.get("id") for it in existing_items if it.get("id")}
-            count = 0
-            for item in imported_items:
-                if not item.get("id") or item.get("id") in existing_ids:
-                    item["id"] = str(uuid.uuid4())
-                existing_items.append(item)
-                existing_ids.add(item["id"])
-                count += 1
+            with state_lock:
+                existing_items = list(sess["vault"].get("items", []))
+                existing_ids = {it.get("id") for it in existing_items if isinstance(it, dict) and it.get("id")}
+                count = 0
+                for item in imported_items:
+                    if not isinstance(item, dict):
+                        continue
+                    item_copy = copy.deepcopy(item)
+                    if not item_copy.get("id") or item_copy.get("id") in existing_ids:
+                        item_copy["id"] = str(uuid.uuid4())
+                    existing_items.append(item_copy)
+                    existing_ids.add(item_copy["id"])
+                    count += 1
 
-            current_session["vault"]["items"] = existing_items
-            current_session["vault"]["updated_at"] = int(time.time())
+                sess["vault"]["items"] = existing_items
+                sess["vault"]["updated_at"] = int(time.time())
+                total_items = len(existing_items)
 
             cfg = load_config()
+            self._save_session_vault(sess, cfg["vault"]["auto_backup"])
             vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
-            envelope, _, _ = encrypt_vault(
-                current_session["vault"],
-                key=current_session["derived_key"],
-                salt=current_session["salt"],
-                iterations=cfg["security"]["kdf_iterations"]
-            )
-            write_envelope_atomically(vault_path, envelope, cfg["vault"]["auto_backup"])
 
             auto_synced = False
-            if cfg["gdrive"]["enabled"] and load_tokens():
+            if not sess.get("username") and cfg["gdrive"]["enabled"] and load_tokens():
                 try:
                     token = gdrive_get_valid_token(cfg)
                     gdrive_upload_vault(token, vault_path, cfg["gdrive"]["target_folder"])
-                    cfg["gdrive"]["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                    save_config(cfg)
+                    with _config_lock:
+                        cfg = load_config()
+                        cfg["gdrive"]["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                        save_config(cfg)
                     auto_synced = True
                 except Exception:
                     pass
@@ -2545,14 +5158,19 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             self._send_json({
                 "success": True,
                 "imported_count": count,
-                "total_items": len(existing_items),
+                "total_items": total_items,
                 "auto_synced": auto_synced,
                 "message": f"Successfully imported {count} items into vault."
-            })
+            }, 200, origin)
 
         elif url.path in ("/api/auth/register", "/api/auth/signup"):
-            username = body.get("username", "").strip()
-            password = body.get("password", "")
+            raw_username = body.get("username", "")
+            raw_password = body.get("password", "")
+            if not isinstance(raw_username, str) or not isinstance(raw_password, str):
+                self._send_json({"error": "Username and password must be strings"}, 400, origin)
+                return
+            username = raw_username.strip()
+            password = raw_password
             if not username or len(username) < 3 or len(username) > 32:
                 self._send_json({"error": "Username must be between 3 and 32 characters"}, 400, origin)
                 return
@@ -2564,30 +5182,33 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 return
 
             init_db()
-            with get_db() as conn:
-                cursor = conn.execute("SELECT username FROM users WHERE username = ?", (username,))
-                if cursor.fetchone():
-                    self._send_json({"error": f"Username '{username}' is already taken. Please sign in or choose another name."}, 409, origin)
-                    return
+            with _db_lock:
+                with get_db() as conn:
+                    cursor = conn.execute("SELECT username FROM users WHERE LOWER(username) = LOWER(?)", (username,))
+                    if cursor.fetchone():
+                        self._send_json({"error": f"Username '{username}' is already taken. Please sign in or choose another name."}, 409, origin)
+                        return
 
-                empty_vault = {
-                    "version": 1,
-                    "items": [],
-                    "folders": ["Personal", "Work", "Finance", "Social"],
-                    "created_at": int(time.time()),
-                    "updated_at": int(time.time())
-                }
-                cfg = load_config()
-                envelope, key, salt = encrypt_vault(
-                    empty_vault,
-                    password=password,
-                    iterations=cfg["security"]["kdf_iterations"]
-                )
-                now = time.time()
-                conn.execute(
-                    "INSERT INTO users (username, salt, envelope, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-                    (username, salt, json.dumps(envelope), now, now)
-                )
+                    empty_vault = {
+                        "version": 1,
+                        "items": [],
+                        "folders": ["Personal", "Work", "Finance", "Social"],
+                        "created_at": int(time.time()),
+                        "updated_at": int(time.time())
+                    }
+                    cfg = load_config()
+                    kdf_iters = cfg["security"]["kdf_iterations"]
+                    envelope, key, salt = encrypt_vault(
+                        empty_vault,
+                        password=password,
+                        iterations=kdf_iters
+                    )
+                    auth_salt_b64, auth_verifier = _derive_legacy_auth_material(password, kdf_iters)
+                    now = time.time()
+                    conn.execute(
+                        "INSERT INTO users (username, salt, envelope, created_at, updated_at, auth_salt, auth_verifier) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (username, salt, json.dumps(envelope), now, now, auth_salt_b64, auth_verifier)
+                    )
 
             prune_expired_sessions()
             session_token = secrets.token_hex(32)
@@ -2614,12 +5235,264 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 "message": "User registered and vault created successfully"
             }, 200, origin)
 
-        elif url.path in ("/api/auth/login", "/api/auth/signin"):
-            username = body.get("username", "").strip()
-            password = body.get("password", "")
-            totp_code = str(body.get("totp_code", "")).strip()
-            if not username or not password:
-                self._send_json({"error": "Username and password are required"}, 400, origin)
+        elif url.path == "/api/auth/zk/local-session":
+            if not self._is_loopback_host():
+                self._send_json({"error": "Unauthorized: loopback host required"}, 401, origin)
+                return
+            origin_hdr = self.headers.get("Origin") or ""
+            if not origin_hdr:
+                self._send_json({"error": "Unauthorized: extension Origin required"}, 401, origin)
+                return
+            if not origin_hdr.startswith("chrome-extension://"):
+                self._send_json({"error": "Forbidden: chrome-extension Origin required"}, 403, origin)
+                return
+            if isinstance(body, dict) and "password" in body:
+                self._send_json({"error": "Password must not be sent to local-session"}, 400, origin)
+                return
+            if self._get_user_count() > 0:
+                self._send_json({"error": "Single-user local session is disabled in multi-user mode"}, 409, origin)
+                return
+
+            prune_expired_sessions()
+            now = time.time()
+            ttl_seconds = 3600
+            session_token = secrets.token_hex(32)
+            sess = {
+                "username": None,
+                "account_id": None,
+                "unlocked": True,
+                "zk_only": True,
+                "derived_key": None,
+                "salt": None,
+                "vault": None,
+                "session_token": session_token,
+                "token_created_at": now,
+                "expires_at": now + ttl_seconds,
+                "master_password": None,
+            }
+            with state_lock:
+                active_sessions[session_token] = sess
+
+            self._send_json({
+                "success": True,
+                "token": session_token,
+                "session_token": session_token,
+                "mode": "single_user",
+                "zk_only": True,
+                "expires_in": ttl_seconds,
+            }, 200, origin)
+
+        elif url.path == "/api/auth/zk/prelogin":
+            raw_username = body.get("username", "")
+            if not isinstance(raw_username, str) or not raw_username.strip():
+                self._send_json({"error": "Username is required"}, 400, origin)
+                return
+            username = raw_username.strip()
+            client_ip = self.client_address[0] if self.client_address else "127.0.0.1"
+            prelogin_wait = _check_prelogin_rate_limit(client_ip)
+            if prelogin_wait > 0:
+                self._send_json({
+                    "error": f"Too many prelogin requests. Retry in {prelogin_wait}s."
+                }, 429, origin)
+                return
+
+            cfg = load_config()
+            default_iters = cfg["security"]["kdf_iterations"]
+            init_db()
+            with get_db() as conn:
+                row = conn.execute(
+                    "SELECT auth_salt, auth_verifier, envelope, account_id FROM users WHERE LOWER(username) = LOWER(?)",
+                    (username,)
+                ).fetchone()
+
+            if row:
+                auth_salt, auth_verifier, envelope_str, account_id = row
+                if account_id and auth_verifier and auth_salt:
+                    kdf_iterations = default_iters
+                    if envelope_str:
+                        try:
+                            env_iterations = json.loads(envelope_str).get("kdf", {}).get("iterations")
+                            if isinstance(env_iterations, int) and 100_000 <= env_iterations <= 5_000_000:
+                                kdf_iterations = env_iterations
+                        except Exception:
+                            pass
+                    self._send_json({
+                        "success": True,
+                        "mode": "zk",
+                        "auth_salt_base64": auth_salt,
+                        "kdf_iterations": kdf_iterations,
+                    }, 200, origin)
+                    return
+
+            fake_salt = hmac.new(_get_zk_prelogin_key(), username.lower().encode("utf-8"), hashlib.sha256).digest()
+            self._send_json({
+                "success": True,
+                "mode": "zk",
+                "auth_salt_base64": base64.b64encode(fake_salt).decode("ascii"),
+                "kdf_iterations": default_iters,
+            }, 200, origin)
+
+        elif url.path == "/api/auth/zk/register":
+            try:
+                _require_protocol_fields(body, {
+                    "username", "auth_salt_base64", "auth_proof_base64", "envelope"
+                }, {
+                    "kdf_iterations", "registration_challenge_id", "account_id",
+                    "recovery_public_key_base64url", "recovery_wrapper",
+                })
+            except RecoveryProtocolError:
+                self._send_recovery_error(400, origin)
+                return
+            raw_username = body.get("username")
+            if not isinstance(raw_username, str):
+                self._send_json({"error": "Username must be a string"}, 400, origin)
+                return
+            username = raw_username.strip()
+            if not username or not USERNAME_RE.match(username):
+                self._send_json({"error": "Username must be 3-32 characters (letters, numbers, _, -, .)"}, 400, origin)
+                return
+
+            try:
+                auth_salt_bytes = _decode_b64_strict(body.get("auth_salt_base64"), "auth_salt_base64")
+                if len(auth_salt_bytes) < 16:
+                    raise ValueError("auth_salt_base64 must decode to at least 16 bytes")
+                auth_proof_bytes = _decode_b64_strict(body.get("auth_proof_base64"), "auth_proof_base64")
+                if len(auth_proof_bytes) != 32:
+                    raise ValueError("auth_proof_base64 must decode to 32 bytes")
+                kdf_iters = body.get("kdf_iterations", 600000)
+                if isinstance(kdf_iters, bool) or not isinstance(kdf_iters, int) or not (100_000 <= kdf_iters <= 5_000_000):
+                    raise ValueError("kdf_iterations must be an integer between 100000 and 5000000")
+                envelope = validate_encrypted_envelope(body.get("envelope"))
+                if kdf_iters != envelope["kdf"]["iterations"]:
+                    raise ValueError("kdf_iterations must match the vault envelope")
+                registration_challenge_id = body.get("registration_challenge_id")
+                raw_account_id = body.get("account_id")
+                has_recovery_key = "recovery_public_key_base64url" in body
+                has_recovery_wrapper = "recovery_wrapper" in body
+                if has_recovery_key != has_recovery_wrapper:
+                    raise ValueError("invalid request")
+                if registration_challenge_id is not None:
+                    registration_challenge_id = validate_uuid(registration_challenge_id)
+                    account_id = validate_account_id(raw_account_id)
+                else:
+                    if raw_account_id is not None or has_recovery_key:
+                        raise ValueError("invalid request")
+                    account_id = str(uuid.uuid4())
+                recovery_public_key = None
+                recovery_wrapper = None
+                if has_recovery_key:
+                    if registration_challenge_id is None:
+                        raise ValueError("invalid request")
+                    recovery_public_key = validate_p256_public_key(body.get("recovery_public_key_base64url"))
+                    recovery_wrapper = validate_recovery_wrapper(body.get("recovery_wrapper"), 1)
+            except (ValueError, RecoveryProtocolError):
+                self._send_recovery_error(400, origin)
+                return
+
+            auth_salt_b64 = base64.b64encode(auth_salt_bytes).decode("ascii")
+            auth_verifier = _build_auth_verifier(auth_proof_bytes)
+
+            init_db()
+            now = time.time()
+            account_state = None
+            conflict = False
+            with _db_lock:
+                with get_db() as conn:
+                    with _db_transaction(conn):
+                        if conn.execute("SELECT username FROM users WHERE LOWER(username) = LOWER(?)", (username,)).fetchone():
+                            conflict = True
+                        elif registration_challenge_id:
+                            registration = conn.execute(
+                                "SELECT purpose, generation, account_version, subject, expires_at, consumed_at FROM recovery_challenges WHERE challenge_id = ? AND account_id = ?",
+                                (registration_challenge_id, account_id),
+                            ).fetchone()
+                            if (
+                                not registration
+                                or registration[0] != "registration"
+                                or int(registration[1]) != 0
+                                or int(registration[2]) != 1
+                                or registration[3] != username.lower()
+                                or float(registration[4]) <= now
+                                or registration[5] is not None
+                            ):
+                                conflict = True
+                            else:
+                                consumed = conn.execute(
+                                    "UPDATE recovery_challenges SET consumed_at = ? WHERE challenge_id = ? AND account_id = ? AND consumed_at IS NULL AND expires_at > ?",
+                                    (now, registration_challenge_id, account_id, now),
+                                )
+                                if consumed.rowcount != 1:
+                                    conflict = True
+                        if not conflict:
+                            conn.execute(
+                                "INSERT INTO users (username, salt, envelope, created_at, updated_at, auth_salt, auth_verifier, account_id, account_version, recovery_generation, recovery_key_id, recovery_public_key, recovery_wrapper_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
+                                (
+                                    username,
+                                    envelope["kdf"]["salt_base64"],
+                                    json.dumps(envelope),
+                                    now,
+                                    now,
+                                    auth_salt_b64,
+                                    auth_verifier,
+                                    account_id,
+                                    1 if recovery_wrapper else 0,
+                                    recovery_wrapper["key_id"] if recovery_wrapper else None,
+                                    recovery_public_key,
+                                    json.dumps(recovery_wrapper, sort_keys=True) if recovery_wrapper else None,
+                                ),
+                            )
+                            account_state = _account_state_payload(_account_row_by_id(conn, account_id))
+            if conflict:
+                self._send_recovery_error(409, origin)
+                return
+
+            prune_expired_sessions()
+            session_token = secrets.token_hex(32)
+            sess = {
+                "username": username,
+                "account_id": account_id,
+                "unlocked": True,
+                "zk_only": True,
+                "derived_key": None,
+                "salt": None,
+                "vault": None,
+                "session_token": session_token,
+                "token_created_at": time.time(),
+                "master_password": None,
+            }
+            with state_lock:
+                active_sessions[session_token] = sess
+
+            self._send_json({
+                "success": True,
+                "token": session_token,
+                "session_token": session_token,
+                "username": username,
+                "zk_only": True,
+                "etag": _compute_envelope_etag(envelope),
+                **account_state,
+            }, 200, origin)
+
+        elif url.path == "/api/auth/zk/login":
+            raw_username = body.get("username")
+            raw_proof = body.get("auth_proof_base64")
+            raw_totp = body.get("totp_code")
+            if not isinstance(raw_username, str) or not isinstance(raw_proof, str):
+                self._send_json({"error": "username and auth_proof_base64 must be strings"}, 400, origin)
+                return
+            if raw_totp is not None and not isinstance(raw_totp, str):
+                self._send_json({"error": "totp_code must be a string"}, 400, origin)
+                return
+            username = raw_username.strip()
+            if not username:
+                self._send_json({"error": "username and auth_proof_base64 are required"}, 400, origin)
+                return
+            try:
+                auth_proof_bytes = _decode_b64_strict(raw_proof, "auth_proof_base64")
+                if len(auth_proof_bytes) != 32:
+                    raise ValueError("auth_proof_base64 must decode to 32 bytes")
+            except ValueError as ve:
+                self._send_json({"error": str(ve)}, 400, origin)
                 return
 
             rl_key = f"user:{username.lower()}"
@@ -2633,118 +5506,415 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             prune_expired_sessions()
             init_db()
             with get_db() as conn:
-                cursor = conn.execute("SELECT username, salt, envelope, totp_secret, totp_enabled FROM users WHERE username = ?", (username,))
-                row = cursor.fetchone()
+                row = conn.execute(
+                    "SELECT username, auth_verifier, totp_secret, totp_enabled, account_id FROM users WHERE LOWER(username) = LOWER(?)",
+                    (username,)
+                ).fetchone()
 
-            if not row:
+            if not row or not row[1] or not row[4] or not _verify_auth_proof(auth_proof_bytes, row[1]):
                 record_failed_attempt(rl_key)
-                self._send_json({"error": "Invalid username or password"}, 401, origin)
+                self._send_json({"error": "Invalid username or authentication proof"}, 401, origin)
                 return
 
-            username_db, salt_db, envelope_str, totp_secret, totp_enabled = row
+            username_db, _, totp_secret, totp_enabled, account_id = row
+            self._complete_2fa_and_issue_session(
+                username_db=username_db,
+                totp_secret=totp_secret,
+                totp_enabled=totp_enabled,
+                raw_totp_code=raw_totp,
+                sess_template={"zk_only": True, "account_id": account_id},
+                user_rl_key=rl_key,
+                origin=origin,
+                include_session_token_field=True,
+            )
+
+        elif url.path == "/api/auth/zk/enroll":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
+            sess = self._get_active_session()
+            username = sess.get("username")
+            if not sess.get("unlocked") or not username:
+                self._send_json({"error": "Authenticated multi-user session required"}, 401, origin)
+                return
+            if sess.get("zk_only") is not True or not sess.get("account_id"):
+                self._send_recovery_error(403, origin)
+                return
+
+            init_db()
+            with get_db() as conn:
+                migration_row = conn.execute(
+                    "SELECT account_id, migration_verified FROM users WHERE LOWER(username) = LOWER(?)",
+                    (username,),
+                ).fetchone()
+            if not migration_row or migration_row[0] != sess.get("account_id") or int(migration_row[1] or 0) != 1:
+                self._send_recovery_error(403, origin)
+                return
+
             try:
-                envelope = json.loads(envelope_str)
-                decrypted, key, salt = decrypt_vault(envelope, password)
-            except Exception:
-                record_failed_attempt(rl_key)
-                self._send_json({"error": "Invalid username or password"}, 401, origin)
+                auth_salt_bytes = _decode_b64_strict(body.get("auth_salt_base64"), "auth_salt_base64")
+                if len(auth_salt_bytes) < 16:
+                    raise ValueError("auth_salt_base64 must decode to at least 16 bytes")
+                auth_proof_bytes = _decode_b64_strict(body.get("auth_proof_base64"), "auth_proof_base64")
+                if len(auth_proof_bytes) != 32:
+                    raise ValueError("auth_proof_base64 must decode to 32 bytes")
+                kdf_iters = body.get("kdf_iterations", 600000)
+                if isinstance(kdf_iters, bool) or not isinstance(kdf_iters, int) or not (100_000 <= kdf_iters <= 5_000_000):
+                    raise ValueError("kdf_iterations must be an integer between 100000 and 5000000")
+            except ValueError as ve:
+                self._send_json({"error": str(ve)}, 400, origin)
                 return
 
-            # Check 2FA requirement
-            if totp_enabled and totp_secret:
-                if not totp_code:
-                    temp_token = secrets.token_hex(32)
-                    with state_lock:
-                        temp_2fa_sessions[temp_token] = {
-                            "username": username_db,
-                            "derived_key": key,
-                            "salt": salt,
-                            "vault": decrypted,
-                            "totp_secret": totp_secret,
-                            "expires_at": time.time() + 300
-                        }
-                    reset_rate_limit(rl_key)
-                    self._send_json({
-                        "success": True,
-                        "requires_2fa": True,
-                        "temp_token": temp_token,
-                        "username": username_db,
-                        "message": "Two-factor authentication code required"
-                    }, 200, origin)
+            auth_salt_b64 = base64.b64encode(auth_salt_bytes).decode("ascii")
+            auth_verifier = _build_auth_verifier(auth_proof_bytes)
+
+            init_db()
+            with _db_lock:
+                with get_db() as conn:
+                    row = conn.execute(
+                        "SELECT auth_verifier FROM users WHERE LOWER(username) = LOWER(?)",
+                        (username,)
+                    ).fetchone()
+                    if not row:
+                        self._send_json({"error": "User account not found"}, 404, origin)
+                        return
+                    if row[0] is not None:
+                        self._send_json({"error": "Zero-Knowledge auth is already enrolled for this account"}, 409, origin)
+                        return
+                    conn.execute(
+                        "UPDATE users SET auth_salt = ?, auth_verifier = ?, updated_at = ? WHERE LOWER(username) = LOWER(?)",
+                        (auth_salt_b64, auth_verifier, time.time(), username)
+                    )
+                    conn.commit()
+
+            self._send_json({"success": True, "message": "Zero-Knowledge auth enrolled"}, 200, origin)
+
+        elif url.path == "/api/auth/zk/change-password":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
+            sess = self._get_active_session()
+            username = sess.get("username")
+            if not sess.get("unlocked") or not username:
+                self._send_json({"error": "Authenticated multi-user session required"}, 401, origin)
+                return
+
+            expected_etag = body.get("expected_etag")
+            if not isinstance(expected_etag, str) or not expected_etag.strip():
+                self._send_json({"error": "expected_etag is required"}, 400, origin)
+                return
+
+            try:
+                cur_proof_bytes = _decode_b64_strict(body.get("current_auth_proof_base64"), "current_auth_proof_base64")
+                if len(cur_proof_bytes) != 32:
+                    raise ValueError("current_auth_proof_base64 must decode to 32 bytes")
+                new_salt_bytes = _decode_b64_strict(body.get("new_auth_salt_base64"), "new_auth_salt_base64")
+                if len(new_salt_bytes) < 16:
+                    raise ValueError("new_auth_salt_base64 must decode to at least 16 bytes")
+                new_proof_bytes = _decode_b64_strict(body.get("new_auth_proof_base64"), "new_auth_proof_base64")
+                if len(new_proof_bytes) != 32:
+                    raise ValueError("new_auth_proof_base64 must decode to 32 bytes")
+                new_kdf_iters = body.get("new_kdf_iterations", 600000)
+                if isinstance(new_kdf_iters, bool) or not isinstance(new_kdf_iters, int) or not (100_000 <= new_kdf_iters <= 5_000_000):
+                    raise ValueError("new_kdf_iterations must be an integer between 100000 and 5000000")
+                raw_env = body.get("new_envelope") if "new_envelope" in body else body.get("envelope")
+                new_envelope = validate_encrypted_envelope(raw_env)
+                if new_kdf_iters != new_envelope["kdf"]["iterations"]:
+                    raise ValueError("new_kdf_iterations must match the new envelope")
+            except ValueError as ve:
+                self._send_json({"error": str(ve)}, 400, origin)
+                return
+
+            new_auth_salt_b64 = base64.b64encode(new_salt_bytes).decode("ascii")
+            new_auth_verifier = _build_auth_verifier(new_proof_bytes)
+            rl_key = f"zk_cpw:{username.lower()}"
+            lock_rem = check_rate_limit(rl_key)
+            if lock_rem > 0:
+                self._send_json({"error": f"Too many attempts. Retry in {lock_rem}s."}, 429, origin)
+                return
+
+            rotation_fields = {
+                "account_id", "expected_version", "expected_account_etag",
+                "recovery_rotation_challenge_id", "recovery_rotation_signature_base64url",
+                "new_recovery_public_key_base64url", "new_recovery_wrapper",
+            }
+            rotation_requested = bool(rotation_fields.intersection(body))
+            rotation = None
+            if rotation_requested:
+                try:
+                    _require_protocol_fields(body, {
+                        "current_auth_proof_base64", "new_auth_salt_base64", "new_auth_proof_base64",
+                        "new_envelope", "expected_etag", *rotation_fields,
+                    }, {"new_kdf_iterations", "envelope"})
+                    rotation_account_id = validate_account_id(body.get("account_id"))
+                    rotation_version, rotation_etag = _validate_expected_state({
+                        "expected_version": body.get("expected_version"),
+                        "expected_etag": body.get("expected_account_etag"),
+                    })
+                    rotation_challenge_id = validate_uuid(body.get("recovery_rotation_challenge_id"))
+                    rotation_signature = body.get("recovery_rotation_signature_base64url")
+                    decode_base64url(rotation_signature, "signature", expected_length=64)
+                    new_recovery_public_key = validate_p256_public_key(body.get("new_recovery_public_key_base64url"))
+                    rotation = {
+                        "account_id": rotation_account_id,
+                        "expected_version": rotation_version,
+                        "expected_etag": rotation_etag,
+                        "challenge_id": rotation_challenge_id,
+                        "signature": rotation_signature,
+                        "new_public_key": new_recovery_public_key,
+                        "new_wrapper": body.get("new_recovery_wrapper"),
+                    }
+                except RecoveryProtocolError:
+                    self._send_recovery_error(400, origin)
+                    return
+                if sess.get("account_id") != rotation["account_id"]:
+                    self._send_recovery_error(401, origin)
                     return
 
-                if not verify_totp(totp_secret, totp_code):
+            init_db()
+            now = time.time()
+            response_status = None
+            response_payload = None
+            result_state = None
+            ip_hash = _recovery_ip_hash(self.client_address[0] if self.client_address else "unknown")
+            with _db_lock:
+                with get_db() as conn:
+                    with _db_transaction(conn):
+                        if rotation_requested:
+                            _lock_account_row_by_id(conn, rotation["account_id"])
+                        row = conn.execute(
+                            "SELECT auth_verifier, envelope, account_id, account_version, recovery_generation, recovery_key_id, recovery_public_key, recovery_wrapper_json FROM users WHERE LOWER(username) = LOWER(?)",
+                            (username,)
+                        ).fetchone()
+                        if rotation_requested and _recovery_rate_limited(conn, rotation["account_id"], ip_hash, now):
+                            response_payload, response_status = _generic_recovery_failure(429)
+                        elif not row:
+                            response_payload, response_status = _generic_recovery_failure(401) if rotation_requested else ({"error": "User account not found"}, 404)
+                        elif not row[0] or not _verify_auth_proof(cur_proof_bytes, row[0]):
+                            if rotation_requested:
+                                failures = _record_recovery_failure(conn, rotation["account_id"], ip_hash, now)
+                                response_payload, response_status = _generic_recovery_failure(429 if failures >= RECOVERY_RATE_LIMIT else 401)
+                            else:
+                                response_payload, response_status = {"error": "Current authentication proof does not match"}, 401
+                        else:
+                            server_etag = _compute_envelope_etag(row[1]) if row[1] else ""
+                            if not secrets.compare_digest(expected_etag.strip(), server_etag):
+                                response_payload, response_status = _generic_recovery_failure(409) if row[6] else ({"error": "Conflict: vault modified on server", "server_etag": server_etag}, 409)
+                            elif row[6] and not rotation_requested:
+                                response_payload, response_status = _generic_recovery_failure(409)
+                            elif rotation_requested and (
+                                row[2] != rotation["account_id"]
+                                or not row[6]
+                                or not row[7]
+                                or int(row[3] or 1) != rotation["expected_version"]
+                                or not secrets.compare_digest(_compute_account_etag(row[2], int(row[3] or 1), row[1]), rotation["expected_etag"])
+                            ):
+                                response_payload, response_status = _generic_recovery_failure(409)
+                            elif rotation_requested:
+                                try:
+                                    next_generation = int(row[4] or 0) + 1
+                                    new_wrapper = validate_recovery_wrapper(rotation["new_wrapper"], next_generation)
+                                except RecoveryProtocolError:
+                                    response_payload, response_status = _generic_recovery_failure(400)
+                                if response_status is None:
+                                    challenge = conn.execute(
+                                        "SELECT purpose, generation, account_version, account_etag, nonce_base64url, expires_at, consumed_at FROM recovery_challenges WHERE challenge_id = ? AND account_id = ?",
+                                        (rotation["challenge_id"], rotation["account_id"]),
+                                    ).fetchone()
+                                    challenge_valid = bool(
+                                        challenge
+                                        and challenge[0] == "recovery-rotation"
+                                        and challenge[6] is None
+                                        and float(challenge[5]) > now
+                                        and int(challenge[1]) == int(row[4] or 0)
+                                        and int(challenge[2]) == rotation["expected_version"]
+                                        and secrets.compare_digest(challenge[3] or "", rotation["expected_etag"])
+                                    )
+                                    signature_valid = False
+                                    if challenge_valid:
+                                        message = challenge_message(
+                                            "recovery-rotation", rotation["account_id"], int(challenge[1]),
+                                            rotation["challenge_id"], challenge[4],
+                                        )
+                                        signature_valid = (
+                                            verify_p256_signature(row[6], rotation["signature"], message)
+                                            or verify_p256_signature(rotation["new_public_key"], rotation["signature"], message)
+                                        )
+                                    challenge_consumed = False
+                                    if challenge:
+                                        consume_cursor = conn.execute(
+                                            "UPDATE recovery_challenges SET consumed_at = ? WHERE challenge_id = ? AND account_id = ? AND consumed_at IS NULL",
+                                            (now, rotation["challenge_id"], rotation["account_id"]),
+                                        )
+                                        challenge_consumed = consume_cursor.rowcount == 1
+                                    if not challenge_valid or not signature_valid or not challenge_consumed:
+                                        failures = _record_recovery_failure(conn, rotation["account_id"], ip_hash, now)
+                                        response_payload, response_status = _generic_recovery_failure(429 if failures >= RECOVERY_RATE_LIMIT else 401)
+                                    else:
+                                        cursor = conn.execute(
+                                            "UPDATE users SET salt = ?, auth_salt = ?, auth_verifier = ?, envelope = ?, recovery_generation = ?, recovery_key_id = ?, recovery_public_key = ?, recovery_wrapper_json = ?, account_version = account_version + 1, updated_at = ? WHERE account_id = ? AND account_version = ? AND recovery_generation = ?",
+                                            (
+                                                new_envelope["kdf"]["salt_base64"],
+                                                new_auth_salt_b64,
+                                                new_auth_verifier,
+                                                json.dumps(new_envelope),
+                                                next_generation,
+                                                new_wrapper["key_id"],
+                                                rotation["new_public_key"],
+                                                json.dumps(new_wrapper, sort_keys=True),
+                                                now,
+                                                rotation["account_id"],
+                                                rotation["expected_version"],
+                                                int(row[4] or 0),
+                                            ),
+                                        )
+                                        if cursor.rowcount != 1:
+                                            response_payload, response_status = _generic_recovery_failure(409)
+                                        else:
+                                            conn.execute("DELETE FROM recovery_challenges WHERE account_id = ?", (rotation["account_id"],))
+                                            _clear_recovery_failures(conn, rotation["account_id"], ip_hash)
+                                            updated = _account_row_by_id(conn, rotation["account_id"])
+                                            result_state = _account_state_payload(updated)
+                            else:
+                                conn.execute(
+                                    "UPDATE users SET salt = ?, auth_salt = ?, auth_verifier = ?, envelope = ?, updated_at = ? WHERE LOWER(username) = LOWER(?)",
+                                    (
+                                        new_envelope["kdf"]["salt_base64"],
+                                        new_auth_salt_b64,
+                                        new_auth_verifier,
+                                        json.dumps(new_envelope),
+                                        now,
+                                        username,
+                                    )
+                                )
+                                response_payload, response_status = {"success": True}, 200
+
+            if response_status is not None and response_status != 200:
+                if response_status == 401 and not rotation_requested:
                     record_failed_attempt(rl_key)
-                    self._send_json({"error": "Invalid 2FA Authenticator code"}, 401, origin)
-                    return
+                self._send_json(response_payload, response_status, origin)
+                return
 
             reset_rate_limit(rl_key)
-            session_token = secrets.token_hex(32)
-            sess = {
-                "username": username_db,
-                "unlocked": True,
-                "derived_key": key,
-                "salt": salt,
-                "vault": decrypted,
-                "session_token": session_token,
-                "token_created_at": time.time(),
-                "master_password": None
-            }
-            with state_lock:
-                active_sessions[session_token] = sess
-
-            self._send_json({
+            new_etag = _compute_envelope_etag(new_envelope)
+            success_response = {
                 "success": True,
-                "token": session_token,
-                "session_token": session_token,
-                "username": username_db,
-                "items": decrypted.get("items", []),
-                "folders": decrypted.get("folders", [])
-            }, 200, origin)
+                "etag": new_etag,
+                "updated_at": int(now),
+                "message": "Master password rotated cleanly",
+            }
+            if result_state:
+                success_response.update({
+                    "account_id": result_state["account_id"],
+                    "account_version": result_state["account_version"],
+                    "account_etag": result_state["account_etag"],
+                    "recovery_generation": result_state["recovery_generation"],
+                })
+                with state_lock:
+                    for digest, recovery_session in list(recovery_sessions.items()):
+                        if recovery_session.get("account_id") == result_state["account_id"]:
+                            recovery_sessions.pop(digest, None)
+            self._send_json(success_response, 200, origin)
+
+        elif url.path in ("/api/auth/login", "/api/auth/signin"):
+            raw_username = body.get("username", "")
+            raw_password = body.get("password", "")
+            if not isinstance(raw_username, str) or not isinstance(raw_password, str):
+                self._send_json({"error": "Username and password must be strings"}, 400, origin)
+                return
+            username = raw_username.strip()
+            password = raw_password
+            if not username or not password:
+                self._send_json({"error": "Username and password are required"}, 400, origin)
+                return
+            self._authenticate_user_login(username, password, body.get("totp_code"), origin, include_session_token_field=True)
 
         elif url.path == "/api/auth/2fa/verify":
-            temp_token = body.get("temp_token", "").strip()
-            totp_code = str(body.get("totp_code", "")).strip()
+            raw_temp_token = body.get("temp_token")
+            raw_totp_code = body.get("totp_code")
+            if not isinstance(raw_temp_token, str) or not isinstance(raw_totp_code, str):
+                self._send_json({"error": "temp_token and totp_code must be strings"}, 400, origin)
+                return
+            temp_token = raw_temp_token.strip()
+            totp_code = raw_totp_code.strip()
             if not temp_token or not totp_code:
                 self._send_json({"error": "temp_token and totp_code are required"}, 400, origin)
                 return
 
             now = time.time()
+            response_payload = None
+            response_status = 200
             with state_lock:
                 sess_2fa = temp_2fa_sessions.get(temp_token)
-                if not sess_2fa or sess_2fa.get("expires_at", 0) < now:
+                if not sess_2fa or sess_2fa.get("expires_at", 0) < now or sess_2fa.get("failed_attempts", 0) >= 5:
                     temp_2fa_sessions.pop(temp_token, None)
-                    self._send_json({"error": "2FA session expired. Please sign in again."}, 401, origin)
-                    return
+                    response_payload = {"error": "2FA session expired. Please sign in again."}
+                    response_status = 401
+                else:
+                    username_2fa = sess_2fa["username"]
+                    totp_secret_2fa = sess_2fa["totp_secret"]
+                    rl_key = f"2fa:{username_2fa.lower()}"
+                    lock_rem = check_rate_limit(rl_key)
+                    if lock_rem > 0:
+                        response_payload = {
+                            "error": f"Too many failed 2FA attempts. Rate limited for security. Retry in {lock_rem}s."
+                        }
+                        response_status = 429
+                    elif not verify_totp(totp_secret_2fa, totp_code):
+                        sess_2fa["failed_attempts"] = sess_2fa.get("failed_attempts", 0) + 1
+                        invalidated = False
+                        if sess_2fa["failed_attempts"] >= 5:
+                            temp_2fa_sessions.pop(temp_token, None)
+                            invalidated = True
+                        record_failed_attempt(rl_key)
+                        lock_rem = check_rate_limit(rl_key)
+                        if invalidated or lock_rem > 0:
+                            response_payload = {
+                                "error": "Too many failed 2FA attempts. Please sign in again."
+                            }
+                            response_status = 429
+                        else:
+                            response_payload = {"error": "Invalid 2FA Authenticator code"}
+                            response_status = 401
+                    else:
+                        promoted = temp_2fa_sessions.pop(temp_token, None)
+                        session_token = secrets.token_hex(32)
+                        is_zk_only = bool(promoted.get("zk_only"))
+                        sess = {
+                            "username": promoted["username"],
+                            "account_id": promoted.get("account_id"),
+                            "unlocked": True,
+                            "zk_only": is_zk_only,
+                            "derived_key": None if is_zk_only else promoted.get("derived_key"),
+                            "salt": None if is_zk_only else promoted.get("salt"),
+                            "vault": None if is_zk_only else promoted.get("vault"),
+                            "session_token": session_token,
+                            "token_created_at": time.time(),
+                            "master_password": None
+                        }
+                        active_sessions[session_token] = sess
+                        reset_rate_limit(rl_key)
+                        if is_zk_only:
+                            response_payload = {
+                                "success": True,
+                                "token": session_token,
+                                "session_token": session_token,
+                                "username": promoted["username"],
+                                "zk_only": True,
+                                "account_id": promoted.get("account_id"),
+                            }
+                        else:
+                            response_payload = {
+                                "success": True,
+                                "token": session_token,
+                                "session_token": session_token,
+                                "username": promoted["username"],
+                                "items": promoted["vault"].get("items", []),
+                                "folders": promoted["vault"].get("folders", [])
+                            }
+                        response_status = 200
 
-            if not verify_totp(sess_2fa["totp_secret"], totp_code):
-                self._send_json({"error": "Invalid 2FA Authenticator code"}, 401, origin)
-                return
-
-            # Verification success - promote to active session
-            session_token = secrets.token_hex(32)
-            sess = {
-                "username": sess_2fa["username"],
-                "unlocked": True,
-                "derived_key": sess_2fa["derived_key"],
-                "salt": sess_2fa["salt"],
-                "vault": sess_2fa["vault"],
-                "session_token": session_token,
-                "token_created_at": now,
-                "master_password": None
-            }
-            with state_lock:
-                temp_2fa_sessions.pop(temp_token, None)
-                active_sessions[session_token] = sess
-
-            self._send_json({
-                "success": True,
-                "token": session_token,
-                "session_token": session_token,
-                "username": sess_2fa["username"],
-                "items": sess_2fa["vault"].get("items", []),
-                "folders": sess_2fa["vault"].get("folders", [])
-            }, 200, origin)
+            self._send_json(response_payload, response_status, origin)
 
         elif url.path == "/api/auth/2fa/setup":
             if not self._validate_session_token():
@@ -2758,10 +5928,11 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
 
             # Generate standard Base32 secret (20 bytes = 32 base32 characters)
             secret = base64.b32encode(secrets.token_bytes(20)).decode("utf-8").replace("=", "")
-            temp_2fa_setups[username] = {
-                "secret": secret,
-                "expires_at": time.time() + 600
-            }
+            with state_lock:
+                temp_2fa_setups[username] = {
+                    "secret": secret,
+                    "expires_at": time.time() + 600
+                }
             otpauth_url = f"otpauth://totp/Au1Password:{urllib.parse.quote(username)}?secret={secret}&issuer=Au1Password&algorithm=SHA1&digits=6&period=30"
             self._send_json({
                 "success": True,
@@ -2776,9 +5947,17 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 return
             sess = self._get_active_session()
             username = sess.get("username")
-            code = str(body.get("code", "")).strip()
+            if not sess.get("unlocked") or not username:
+                self._send_json({"error": "No user session"}, 401, origin)
+                return
+            raw_code = body.get("code")
+            if not isinstance(raw_code, str):
+                self._send_json({"error": "2FA code must be a string"}, 400, origin)
+                return
+            code = raw_code.strip()
 
-            setup = temp_2fa_setups.get(username)
+            with state_lock:
+                setup = temp_2fa_setups.get(username)
             if not setup or setup.get("expires_at", 0) < time.time():
                 self._send_json({"error": "2FA setup session expired. Please start setup again."}, 400, origin)
                 return
@@ -2790,14 +5969,15 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
 
             init_db()
             now = time.time()
-            with get_db() as conn:
-                conn.execute(
-                    "UPDATE users SET totp_secret = ?, totp_enabled = 1, updated_at = ? WHERE username = ?",
-                    (secret, now, username)
-                )
+            with _db_lock:
+                with get_db() as conn:
+                    conn.execute(
+                        "UPDATE users SET totp_secret = ?, totp_enabled = 1, updated_at = ? WHERE LOWER(username) = LOWER(?)",
+                        (secret, now, username)
+                    )
 
-            if username in temp_2fa_setups:
-                del temp_2fa_setups[username]
+            with state_lock:
+                temp_2fa_setups.pop(username, None)
 
             self._send_json({
                 "success": True,
@@ -2810,28 +5990,66 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 return
             sess = self._get_active_session()
             username = sess.get("username")
-            code = str(body.get("code", "")).strip()
+            if not sess.get("unlocked") or not username:
+                self._send_json({"error": "No user session"}, 401, origin)
+                return
+            raw_code = body.get("code")
+            if raw_code is None:
+                self._send_json({"error": "Current 2FA code is required"}, 400, origin)
+                return
+            if not isinstance(raw_code, str):
+                self._send_json({"error": "Current 2FA code must be a string"}, 400, origin)
+                return
+            code = raw_code.strip()
+            if not code:
+                self._send_json({"error": "Current 2FA code is required"}, 400, origin)
+                return
 
             init_db()
             with get_db() as conn:
-                cursor = conn.execute("SELECT totp_secret, totp_enabled FROM users WHERE username = ?", (username,))
+                cursor = conn.execute("SELECT totp_secret, totp_enabled FROM users WHERE LOWER(username) = LOWER(?)", (username,))
                 row = cursor.fetchone()
 
-            if not row or not row[0]:
+            if not row or not row[0] or not row[1]:
                 self._send_json({"error": "2FA is not enabled"}, 400, origin)
                 return
 
             secret = row[0]
-            if code and not verify_totp(secret, code):
-                self._send_json({"error": "Invalid 2FA code"}, 400, origin)
+            tfa_rl_key = f"2fa:{username.lower()}"
+            verify_err_payload = None
+            verify_err_status = 401
+            with state_lock:
+                lock_rem = check_rate_limit(tfa_rl_key)
+                if lock_rem > 0:
+                    verify_err_payload = {
+                        "error": f"Too many failed 2FA attempts. Rate limited for security. Retry in {lock_rem}s."
+                    }
+                    verify_err_status = 429
+                elif not verify_totp(secret, code):
+                    record_failed_attempt(tfa_rl_key)
+                    lock_rem = check_rate_limit(tfa_rl_key)
+                    if lock_rem > 0:
+                        verify_err_payload = {
+                            "error": f"Too many failed 2FA attempts. Rate limited for security. Retry in {lock_rem}s."
+                        }
+                        verify_err_status = 429
+                    else:
+                        verify_err_payload = {"error": "Invalid 2FA code"}
+                        verify_err_status = 401
+                else:
+                    reset_rate_limit(tfa_rl_key)
+
+            if verify_err_payload is not None:
+                self._send_json(verify_err_payload, verify_err_status, origin)
                 return
 
             now = time.time()
-            with get_db() as conn:
-                conn.execute(
-                    "UPDATE users SET totp_secret = NULL, totp_enabled = 0, updated_at = ? WHERE username = ?",
-                    (now, username)
-                )
+            with _db_lock:
+                with get_db() as conn:
+                    conn.execute(
+                        "UPDATE users SET totp_secret = NULL, totp_enabled = 0, updated_at = ? WHERE LOWER(username) = LOWER(?)",
+                        (now, username)
+                    )
 
             self._send_json({
                 "success": True,
@@ -2840,44 +6058,56 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
 
         elif url.path in ("/api/auth/logout", "/api/auth/signout"):
             token = self._extract_token()
-            if token in active_sessions:
-                del active_sessions[token]
-            if current_session.get("session_token") == token:
-                current_session["unlocked"] = False
-                current_session["derived_key"] = None
-                current_session["vault"] = None
-                current_session["session_token"] = None
-                current_session["username"] = None
+            with state_lock:
+                if token and token in active_sessions:
+                    del active_sessions[token]
+                cur_tok = current_session.get("session_token")
+                if token and cur_tok and secrets.compare_digest(cur_tok, token):
+                    current_session["unlocked"] = False
+                    current_session["derived_key"] = None
+                    current_session["vault"] = None
+                    current_session["session_token"] = None
+                    current_session["username"] = None
             self._send_json({"success": True, "message": "Signed out successfully"}, 200, origin)
 
         elif url.path == "/api/vault/init":
-            username = body.get("username", "").strip()
+            raw_username = body.get("username")
+            if raw_username is not None and not isinstance(raw_username, str):
+                self._send_json({"error": "Username must be a string"}, 400, origin)
+                return
+            username = (raw_username or "").strip()
             master_pass = body.get("password")
+            if master_pass is not None and not isinstance(master_pass, str):
+                self._send_json({"error": "Master password must be a string"}, 400, origin)
+                return
             if username:
                 if not master_pass or len(master_pass) < 4:
                     self._send_json({"error": "Master password must be at least 4 characters"}, 400, origin)
                     return
                 init_db()
-                with get_db() as conn:
-                    c = conn.execute("SELECT username FROM users WHERE username = ?", (username,))
-                    if c.fetchone():
-                        self._send_json({"error": f"Username '{username}' already exists"}, 409, origin)
-                        return
-                    empty_vault = {
-                        "version": 1,
-                        "items": [],
-                        "folders": ["Personal", "Work", "Finance", "Social"],
-                        "created_at": int(time.time()),
-                        "updated_at": int(time.time())
-                    }
-                    cfg = load_config()
-                    envelope, key, salt = encrypt_vault(empty_vault, password=master_pass, iterations=cfg["security"]["kdf_iterations"])
-                    now = time.time()
-                    conn.execute(
-                        "INSERT INTO users (username, salt, envelope, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-                        (username, salt, json.dumps(envelope), now, now)
-                    )
-                    conn.commit()
+                with _db_lock:
+                    with get_db() as conn:
+                        c = conn.execute("SELECT username FROM users WHERE LOWER(username) = LOWER(?)", (username,))
+                        if c.fetchone():
+                            self._send_json({"error": f"Username '{username}' already exists"}, 409, origin)
+                            return
+                        empty_vault = {
+                            "version": 1,
+                            "items": [],
+                            "folders": ["Personal", "Work", "Finance", "Social"],
+                            "created_at": int(time.time()),
+                            "updated_at": int(time.time())
+                        }
+                        cfg = load_config()
+                        kdf_iters = cfg["security"]["kdf_iterations"]
+                        envelope, key, salt = encrypt_vault(empty_vault, password=master_pass, iterations=kdf_iters)
+                        auth_salt_b64, auth_verifier = _derive_legacy_auth_material(master_pass, kdf_iters)
+                        now = time.time()
+                        conn.execute(
+                            "INSERT INTO users (username, salt, envelope, created_at, updated_at, auth_salt, auth_verifier) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            (username, salt, json.dumps(envelope), now, now, auth_salt_b64, auth_verifier)
+                        )
+                        conn.commit()
 
                 session_token = secrets.token_hex(32)
                 sess = {
@@ -2929,91 +6159,25 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
 
         elif url.path == "/api/vault/unlock":
             now = time.time()
-            username = body.get("username", "").strip()
+            raw_username = body.get("username")
+            if raw_username is not None and not isinstance(raw_username, str):
+                self._send_json({"error": "Username must be a string"}, 400, origin)
+                return
+            username = (raw_username or "").strip()
             master_pass = body.get("password")
-            totp_code = str(body.get("totp_code", "")).strip()
-
-            if username:
-                rl_key = f"user:{username.lower()}"
-                lock_rem = check_rate_limit(rl_key)
-                if lock_rem > 0:
-                    self._send_json({
-                        "error": f"Too many failed unlock attempts. Rate limited for security. Retry in {lock_rem}s."
-                    }, 429, origin)
-                    return
-
-                prune_expired_sessions()
-                init_db()
-                with get_db() as conn:
-                    cursor = conn.execute("SELECT username, salt, envelope, totp_secret, totp_enabled FROM users WHERE username = ?", (username,))
-                    row = cursor.fetchone()
-
-                if not row:
-                    record_failed_attempt(rl_key)
-                    self._send_json({"error": "Invalid username or password"}, 401, origin)
-                    return
-
-                username_db, salt_db, envelope_str, totp_secret, totp_enabled = row
-                try:
-                    envelope = json.loads(envelope_str)
-                    decrypted, key, salt = decrypt_vault(envelope, master_pass)
-                except Exception:
-                    record_failed_attempt(rl_key)
-                    self._send_json({"error": "Invalid username or password"}, 401, origin)
-                    return
-
-                if totp_enabled and totp_secret:
-                    if not totp_code:
-                        temp_token = secrets.token_hex(32)
-                        with state_lock:
-                            temp_2fa_sessions[temp_token] = {
-                                "username": username_db,
-                                "derived_key": key,
-                                "salt": salt,
-                                "vault": decrypted,
-                                "totp_secret": totp_secret,
-                                "expires_at": time.time() + 300
-                            }
-                        reset_rate_limit(rl_key)
-                        self._send_json({
-                            "success": True,
-                            "requires_2fa": True,
-                            "temp_token": temp_token,
-                            "username": username_db,
-                            "message": "Two-factor authentication code required"
-                        }, 200, origin)
-                        return
-                    if not verify_totp(totp_secret, totp_code):
-                        record_failed_attempt(rl_key)
-                        self._send_json({"error": "Invalid 2FA Authenticator code"}, 401, origin)
-                        return
-
-                reset_rate_limit(rl_key)
-                session_token = secrets.token_hex(32)
-                sess = {
-                    "username": username_db,
-                    "unlocked": True,
-                    "derived_key": key,
-                    "salt": salt,
-                    "vault": decrypted,
-                    "session_token": session_token,
-                    "token_created_at": time.time(),
-                    "master_password": None
-                }
-                with state_lock:
-                    active_sessions[session_token] = sess
-
-                self._send_json({
-                    "success": True,
-                    "token": session_token,
-                    "username": username_db,
-                    "items": decrypted.get("items", []),
-                    "folders": decrypted.get("folders", [])
-                }, 200, origin)
+            if master_pass is not None and not isinstance(master_pass, str):
+                self._send_json({"error": "Password must be a string"}, 400, origin)
                 return
 
-            if now < unlock_rate_limiter["lockout_until"]:
-                remaining = int(unlock_rate_limiter["lockout_until"] - now) + 1
+            if username:
+                if not master_pass:
+                    self._send_json({"error": "Username and password are required"}, 400, origin)
+                    return
+                self._authenticate_user_login(username, master_pass, body.get("totp_code"), origin, include_session_token_field=False)
+                return
+
+            remaining = check_single_user_rate_limit()
+            if remaining > 0:
                 self._send_json({
                     "error": f"Too many failed unlock attempts. Rate limited for security. Retry in {remaining}s."
                 }, 429, origin)
@@ -3028,10 +6192,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 with open(vault_path, "r", encoding="utf-8") as f:
                     envelope = json.load(f)
                 decrypted, key, salt = decrypt_vault(envelope, master_pass)
-                
+
                 # Reset rate limiter on success
-                unlock_rate_limiter["failed_attempts"] = 0
-                unlock_rate_limiter["lockout_until"] = 0.0
+                reset_single_user_rate_limit()
 
                 session_token = secrets.token_hex(32)
                 sess = {
@@ -3055,20 +6218,24 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                     "folders": decrypted.get("folders", [])
                 }, 200, origin)
             except Exception:
-                unlock_rate_limiter["failed_attempts"] += 1
-                attempts = unlock_rate_limiter["failed_attempts"]
-                if attempts >= 5:
-                    penalty = min(300, 2 ** (attempts - 4) * 5)
-                    unlock_rate_limiter["lockout_until"] = now + penalty
-                    print(f"[Security Alert] Brute-force threshold reached ({attempts} failed attempts). Locked for {penalty}s.")
+                penalty = record_single_user_failed_attempt()
+                if penalty > 0:
+                    self._send_json({
+                        "error": f"Too many failed unlock attempts. Rate limited for security. Retry in {penalty}s."
+                    }, 429, origin)
+                    return
                 self._send_json({"error": "Invalid master password or corrupted envelope"}, 401, origin)
 
         elif url.path == "/api/vault/lock":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
             token = self._extract_token()
             with state_lock:
                 if token in active_sessions:
                     del active_sessions[token]
-                if not token or current_session.get("session_token") == token:
+                cur_tok = current_session.get("session_token")
+                if cur_tok and secrets.compare_digest(cur_tok, token):
                     current_session["unlocked"] = False
                     current_session["derived_key"] = None
                     current_session["salt"] = None
@@ -3085,6 +6252,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             sess = self._get_active_session()
             if not sess.get("unlocked"):
                 self._send_json({"error": "Vault is locked"}, 401, origin)
+                return
+            if sess.get("zk_only") or sess.get("vault") is None:
+                self._send_json({"error": "Zero-knowledge session must use /api/vault/blob"}, 403, origin)
                 return
             items = body.get("items", [])
             sess["vault"]["items"] = items
@@ -3124,6 +6294,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             sess = self._get_active_session()
             if not sess.get("unlocked"):
                 self._send_json({"error": "Vault is locked"}, 401, origin)
+                return
+            if sess.get("zk_only") or sess.get("vault") is None:
+                self._send_json({"error": "Zero-knowledge session must use /api/vault/blob"}, 403, origin)
                 return
             item_ids = set(body.get("item_ids", []))
             permanent = bool(body.get("permanent", False))
@@ -3183,6 +6356,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             if not sess.get("unlocked"):
                 self._send_json({"error": "Vault is locked"}, 401, origin)
                 return
+            if sess.get("zk_only") or sess.get("vault") is None:
+                self._send_json({"error": "Zero-knowledge session must use /api/vault/blob"}, 403, origin)
+                return
             item_ids = set(body.get("item_ids", []))
             if not item_ids:
                 self._send_json({"error": "item_ids array is required"}, 400, origin)
@@ -3219,6 +6395,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             if not sess.get("unlocked"):
                 self._send_json({"error": "Vault is locked"}, 401, origin)
                 return
+            if sess.get("zk_only") or sess.get("vault") is None:
+                self._send_json({"error": "Zero-knowledge session must use /api/auth/zk/change-password"}, 403, origin)
+                return
             current_pass = body.get("current_password")
             new_pass = body.get("new_password")
             if not new_pass or len(new_pass) < 4:
@@ -3230,7 +6409,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             if username:
                 init_db()
                 with get_db() as conn:
-                    c = conn.execute("SELECT envelope FROM users WHERE username = ?", (username,))
+                    c = conn.execute("SELECT envelope FROM users WHERE LOWER(username) = LOWER(?)", (username,))
                     row = c.fetchone()
                 if not row:
                     self._send_json({"error": "User account not found"}, 404, origin)
@@ -3242,15 +6421,16 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                     self._send_json({"error": "Current password does not match"}, 400, origin)
                     return
 
+                kdf_iters = cfg["security"]["kdf_iterations"]
                 envelope, new_key, new_salt = encrypt_vault(
                     sess["vault"],
                     password=new_pass,
-                    iterations=cfg["security"]["kdf_iterations"]
+                    iterations=kdf_iters
                 )
                 with _db_lock:
                     with get_db() as conn:
                         conn.execute(
-                            "UPDATE users SET salt = ?, envelope = ?, updated_at = ? WHERE username = ?",
+                            "UPDATE users SET salt = ?, envelope = ?, updated_at = ? WHERE LOWER(username) = LOWER(?)",
                             (new_salt, json.dumps(envelope), time.time(), username)
                         )
                         conn.commit()

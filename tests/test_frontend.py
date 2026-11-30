@@ -190,7 +190,7 @@ def run_tests():
         has_detail_urls = "Host #" in html and "copyText" in html
         with open("extension/background.js") as f:
             bg_code = f.read()
-        has_bg_multi_match = "Array.isArray(it.urls)" in bg_code and "domainMatches(u, targetHost)" in bg_code
+        has_bg_multi_match = ("Array.isArray(it.urls)" in bg_code or "Array.isArray(item.urls)" in bg_code) and ("domainMatches(u, targetHost)" in bg_code or "domainMatches(url, targetHost)" in bg_code)
         with open("extension/popup/popup.js") as f:
             pop_code = f.read()
         has_pop_multi_match = "multiMatch" in pop_code or "Array.isArray(it.urls)" in pop_code

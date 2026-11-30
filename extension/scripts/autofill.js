@@ -27,7 +27,123 @@
   }
 
   const BADGE_ATTR = "data-au1-injected";
+  const PW_ATTR = "data-au1-pw";
+  const PASSWORD_INPUT_SELECTOR = `input[type="password"], input[${PW_ATTR}="true"]`;
   let activeDropdown = null;
+  let lastDropdownTrigger = null;
+  let afLang = "en";
+
+  const AU1_AF_I18N = {
+    en: {
+      autofilled_2fa: "Autofilled 2FA code: {code}",
+      autofilled_captcha: "Credentials filled! Please complete the human verification prompt.",
+      autofilled_item: "Autofilled {title}!",
+      requested_account: "Requested Account",
+      default_credentials: "credentials",
+      err_site_changed: "Active website changed before autofill",
+      err_no_fields: "No login fields found on page",
+      err_autofill_failed: "Autofill failed on page",
+      err_ext_conn: "Extension Connection Error",
+      vault_locked_offline: "Vault Locked or Offline",
+      unlock_dropdown_hint: "Open Au1Password extension icon to unlock with Master Password.",
+      locked_cta_title: "Au1Password is Locked",
+      locked_cta_sub: "Sign in to unlock saved logins for {host}",
+      locked_cta_btn: "Sign in / Unlock Au1Password",
+      no_logins_for_host: "No logins for {host}",
+      add_item_domain_hint: "Add an item in Au1Password with URL containing this domain.",
+      dropdown_logins_header: "Au1Password Logins ({count})",
+      untitled: "Untitled",
+      gen_password_btn: "⚡ Generate Password",
+      gen_user_btn: "👤 User",
+      gen_pw_filled: "Generated Strong Password & Filled",
+      gen_user_filled: "Generated Username: {user}",
+      update_pw_title: "Update Password in Au1Password?",
+      save_pw_title: "Save Password to Au1Password?",
+      update_btn: "Update",
+      save_btn: "Save",
+      never_btn: "Never",
+      no_username: "No username",
+      save_locked_hint: "Vault is locked — unlock to save",
+      unlock_btn_short: "Unlock",
+      save_expired: "Save prompt expired. Please log in again.",
+      save_failed_prefix: "Save failed: {err}",
+      save_failed_default: "Failed to save password",
+      pw_saved: "Password Saved to Au1Password!"
+    },
+    th: {
+      autofilled_2fa: "กรอกรหัส 2FA แล้ว: {code}",
+      autofilled_captcha: "กรอกข้อมูลแล้ว! กรุณายืนยันตัวตน (CAPTCHA)",
+      autofilled_item: "กรอกข้อมูลสำหรับ {title} แล้ว!",
+      requested_account: "บัญชีที่เลือก",
+      default_credentials: "ข้อมูลเข้าสู่ระบบ",
+      err_site_changed: "เว็บไซต์เปลี่ยนแปลงก่อนทำการกรอกอัตโนมัติ",
+      err_no_fields: "ไม่พบช่องเข้าสู่ระบบบนหน้าเว็บนี้",
+      err_autofill_failed: "ไม่สามารถกรอกข้อมูลบนหน้านี้ได้",
+      err_ext_conn: "การเชื่อมต่อส่วนขยายขัดข้อง",
+      vault_locked_offline: "คลังถูกล็อกหรือออฟไลน์",
+      unlock_dropdown_hint: "เปิดไอคอนส่วนขยาย Au1Password เพื่อปลดล็อกด้วยรหัสผ่านหลัก",
+      locked_cta_title: "Au1Password ถูกล็อกอยู่",
+      locked_cta_sub: "เข้าสู่ระบบเพื่อใช้รหัสผ่านสำหรับ {host}",
+      locked_cta_btn: "เข้าสู่ระบบ / ปลดล็อก Au1Password",
+      no_logins_for_host: "ไม่พบข้อมูลเข้าสู่ระบบสำหรับ {host}",
+      add_item_domain_hint: "เพิ่มรายการใน Au1Password ที่มี URL ของเว็บไซต์นี้",
+      dropdown_logins_header: "บัญชี Au1Password ({count})",
+      untitled: "ไม่มีชื่อรายการ",
+      gen_password_btn: "⚡ สุ่มรหัสผ่าน",
+      gen_user_btn: "👤 ชื่อผู้ใช้",
+      gen_pw_filled: "สุ่มรหัสผ่านที่ปลอดภัยและกรอกแล้ว",
+      gen_user_filled: "สุ่มชื่อผู้ใช้แล้ว: {user}",
+      update_pw_title: "อัปเดตรหัสผ่านใน Au1Password?",
+      save_pw_title: "บันทึกรหัสผ่านใน Au1Password?",
+      update_btn: "อัปเดต",
+      save_btn: "บันทึก",
+      never_btn: "ไม่ใช่ตอนนี้",
+      no_username: "ไม่มีชื่อผู้ใช้",
+      save_locked_hint: "คลังถูกล็อกอยู่ — ปลดล็อกเพื่อบันทึก",
+      unlock_btn_short: "ปลดล็อก",
+      save_expired: "คำขอบันทึกหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง",
+      save_failed_prefix: "บันทึกไม่สำเร็จ: {err}",
+      save_failed_default: "ไม่สามารถบันทึกรหัสผ่านได้",
+      pw_saved: "บันทึกรหัสผ่านใน Au1Password แล้ว!"
+    }
+  };
+
+  function afT(key, vars = {}) {
+    const dict = AU1_AF_I18N[afLang] || AU1_AF_I18N.en;
+    let s = dict[key] || AU1_AF_I18N.en[key] || key;
+    for (const [k, v] of Object.entries(vars)) {
+      s = s.replaceAll(`{${k}}`, String(v));
+    }
+    return s;
+  }
+
+  function setAutofillLanguage(lang) {
+    if (lang === "th" || lang === "en") {
+      afLang = lang;
+    }
+  }
+
+  function syncAutofillLanguage() {
+    if (window.chrome?.storage?.local?.get) {
+      try {
+        chrome.storage.local.get("extLang", (data) => {
+          if (data && (data.extLang === "th" || data.extLang === "en")) {
+            afLang = data.extLang;
+          }
+        });
+      } catch (_) {}
+    }
+    if (window.chrome?.storage?.onChanged?.addListener) {
+      try {
+        chrome.storage.onChanged.addListener((changes, areaName) => {
+          if (areaName === "local" && changes && changes.extLang) {
+            setAutofillLanguage(changes.extLang.newValue);
+          }
+        });
+      } catch (_) {}
+    }
+  }
+  syncAutofillLanguage();
 
   // The A1P Monogram (A + 1 + P in Classic Tech Blue & White)
   const SHIELD_SVG = `
@@ -188,10 +304,20 @@
   window.addEventListener("scroll", scheduleBadgeReposition, { passive: true });
   window.addEventListener("resize", scheduleBadgeReposition, { passive: true });
 
+  function markPasswordInput(input) {
+    if (!input || input.tagName !== "INPUT") return false;
+    if ((input.type || "").toLowerCase() === "password") {
+      input.setAttribute?.(PW_ATTR, "true");
+      return true;
+    }
+    return Boolean(input.hasAttribute?.(PW_ATTR));
+  }
+
   // Inject floating shield badge aligned to input right edge
   function injectBadge(input) {
     if (input.hasAttribute(BADGE_ATTR)) return;
     input.setAttribute(BADGE_ATTR, "true");
+    markPasswordInput(input);
 
     const badge = document.createElement("div");
     badge.className = "au1-field-badge";
@@ -273,6 +399,14 @@
   window.addEventListener("scroll", () => closeDropdown(), { passive: true });
 
   // Show dropdown with matched credentials
+  function refreshOpenDropdown() {
+    if (activeDropdown && lastDropdownTrigger && lastDropdownTrigger.input?.isConnected) {
+      const { input, badge } = lastDropdownTrigger;
+      closeDropdown();
+      toggleDropdown(input, badge);
+    }
+  }
+
   function toggleDropdown(input, badge) {
     if (activeDropdown) {
       closeDropdown();
@@ -280,8 +414,10 @@
     }
 
     if (!window.chrome?.runtime?.id) return;
+    lastDropdownTrigger = { input, badge };
     const host = window.location.hostname;
     chrome.runtime.sendMessage({ action: "getLoginsForHost", host }, (res) => {
+      const runtimeErr = chrome.runtime.lastError;
       const dd = document.createElement("div");
       dd.className = "au1-autofill-dropdown";
       activeDropdown = dd;
@@ -307,15 +443,61 @@
 
       dd.addEventListener("click", (e) => e.stopPropagation());
 
-      if (!res || !res.success) {
+      if (runtimeErr || !res || !res.success) {
+        const isRuntimeErr = Boolean(runtimeErr);
+        const isLocked = !isRuntimeErr && Boolean(res?.locked === true || /vault is locked|session expired/i.test(res?.error || ""));
+        if (isLocked) {
+          const lockedBox = document.createElement("div");
+          lockedBox.style.padding = "12px";
+          lockedBox.style.textAlign = "center";
+          lockedBox.style.color = "#94a3b8";
+          lockedBox.innerHTML = `
+            <div style="font-weight: 600; color: #f43f5e; margin-bottom: 4px;">${escapeHtml(afT("locked_cta_title"))}</div>
+            <div style="font-size: 11px; margin-bottom: 8px;">${escapeHtml(afT("locked_cta_sub", { host }))}</div>
+          `;
+          const unlockBtn = document.createElement("button");
+          unlockBtn.type = "button";
+          unlockBtn.className = "au1-dd-unlock-btn";
+          unlockBtn.textContent = afT("locked_cta_btn");
+          Object.assign(unlockBtn.style, {
+            width: "100%",
+            padding: "7px 10px",
+            background: "#3b82f6",
+            border: "none",
+            color: "#ffffff",
+            borderRadius: "6px",
+            fontSize: "12px",
+            fontWeight: "700",
+            cursor: "pointer"
+          });
+          unlockBtn.addEventListener("click", (e) => {
+            if (!e || !e.isTrusted) return;
+            e.preventDefault();
+            e.stopPropagation();
+            chrome.runtime.sendMessage({ action: "openUnlockPopup", host: window.location.hostname }, (openRes) => {
+              if (chrome.runtime.lastError || !openRes?.success) {
+                showInlineToast(chrome.runtime.lastError?.message || openRes?.error || afT("unlock_dropdown_hint"), true);
+              }
+            });
+          });
+          lockedBox.appendChild(unlockBtn);
+          dd.appendChild(lockedBox);
+          appendGeneratorControls(dd, input);
+          document.body.appendChild(dd);
+          return;
+        }
+        const errTitle = isRuntimeErr ? afT("err_ext_conn") : afT("vault_locked_offline");
+        const errDetail = runtimeErr?.message
+          ? runtimeErr.message
+          : (res?.error ? res.error : afT("unlock_dropdown_hint"));
         dd.innerHTML = `
           <div style="padding: 12px; text-align: center; color: #94a3b8;">
-            <div style="font-weight: 600; color: #f43f5e; margin-bottom: 4px;">Vault Locked or Offline</div>
-            <div style="font-size: 11px;">Open Au1Password extension icon to unlock with Master Password.</div>
+            <div style="font-weight: 600; color: #f43f5e; margin-bottom: 4px;">${escapeHtml(errTitle)}</div>
+            <div style="font-size: 11px;">${escapeHtml(errDetail)}</div>
           </div>
         `;
         appendGeneratorControls(dd, input);
-      document.body.appendChild(dd);
+        document.body.appendChild(dd);
         return;
       }
 
@@ -323,18 +505,18 @@
       if (items.length === 0) {
         dd.innerHTML = `
           <div style="padding: 12px; text-align: center; color: #94a3b8;">
-            <div style="font-weight: 500; margin-bottom: 4px;">No logins for ${host}</div>
-            <div style="font-size: 11px;">Add an item in Au1Password with URL containing this domain.</div>
+            <div style="font-weight: 500; margin-bottom: 4px;">${escapeHtml(afT("no_logins_for_host", { host }))}</div>
+            <div style="font-size: 11px;">${escapeHtml(afT("add_item_domain_hint"))}</div>
           </div>
         `;
         appendGeneratorControls(dd, input);
-      document.body.appendChild(dd);
+        document.body.appendChild(dd);
         return;
       }
 
       dd.innerHTML = `
         <div style="padding: 4px 8px 6px; font-size: 11px; font-weight: 600; color: #64748b; text-transform: uppercase; border-bottom: 1px solid #1e293b;">
-          Au1Password Logins (${items.length})
+          ${escapeHtml(afT("dropdown_logins_header", { count: Number(items.length) || 0 }))}
         </div>
       `;
 
@@ -357,7 +539,7 @@
           itemRow.style.background = "transparent";
         });
 
-        const sub = it.username || it.user || "No username";
+        const sub = it.username || it.user || afT("no_username");
         const hasTotp = !!it.totp;
 
         itemRow.innerHTML = `
@@ -370,7 +552,7 @@
             </svg>
           </div>
           <div style="flex: 1; min-width: 0;">
-            <div style="font-weight: 600; color: #f1f5f9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(it.title || "Untitled")}</div>
+            <div style="font-weight: 600; color: #f1f5f9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(it.title || afT("untitled"))}</div>
             <div style="font-size: 11.5px; color: #94a3b8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(sub)}</div>
           </div>
           ${hasTotp ? `<span style="font-size: 9px; padding: 2px 5px; background: rgba(59,130,246,0.18); color: #60a5fa; border-radius: 4px; font-weight: 700;">2FA</span>` : ""}
@@ -442,7 +624,7 @@
   }
 
   // Perform form autofill (Targeted to active form/container only, never touching search inputs)
-  function fillAccount(item, originInput) {
+  async function fillAccount(item, originInput) {
     const username = item.username || item.user || "";
     const password = item.password || "";
     const totpSecret = item.totp || "";
@@ -485,68 +667,53 @@
     }
 
     // 3. Fill values
+    let filledAny = false;
     if (username && targetUserInput) {
       targetUserInput.focus();
       targetUserInput.value = username;
       targetUserInput.dispatchEvent(new Event("input", { bubbles: true }));
       targetUserInput.dispatchEvent(new Event("change", { bubbles: true }));
+      filledAny = true;
     }
 
     if (password && targetPassInput) {
       targetPassInput.value = password;
       targetPassInput.dispatchEvent(new Event("input", { bubbles: true }));
       targetPassInput.dispatchEvent(new Event("change", { bubbles: true }));
+      filledAny = true;
     }
 
-    // 4. Handle 2FA TOTP Code Autofill & Clipboard Copy
+    // 4. Fill a visible 2FA input without copying the code to the clipboard
+    let filledOtpToast = false;
     if (totpSecret) {
-      getTotp(totpSecret).then(td => {
-        if (td && td.otp) {
-          const otpCandidates = Array.from(document.querySelectorAll('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="2fa" i], input[id*="otp" i], input[id*="2fa" i], input[placeholder*="code" i], input[placeholder*="otp" i]'));
-          const visibleOtp = otpCandidates.find(isElementVisiblyRendered);
-          if (visibleOtp) {
-            visibleOtp.value = td.otp;
-            visibleOtp.dispatchEvent(new Event("input", { bubbles: true }));
-            visibleOtp.dispatchEvent(new Event("change", { bubbles: true }));
-          }
-          if (navigator.clipboard?.writeText) {
-            navigator.clipboard.writeText(td.otp).catch(() => {});
-          }
-          showInlineToast(`Autofilled & 2FA Code copied: ${td.otp.slice(0, 3)} ${td.otp.slice(3)}`);
+      const td = await getTotp(totpSecret);
+      if (td && td.otp) {
+        const otpCandidates = Array.from(document.querySelectorAll('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="2fa" i], input[id*="otp" i], input[id*="2fa" i], input[placeholder*="code" i], input[placeholder*="otp" i]'));
+        const visibleOtp = otpCandidates.find(isElementVisiblyRendered);
+        if (visibleOtp) {
+          visibleOtp.value = td.otp;
+          visibleOtp.dispatchEvent(new Event("input", { bubbles: true }));
+          visibleOtp.dispatchEvent(new Event("change", { bubbles: true }));
+          filledAny = true;
+          showInlineToast(afT("autofilled_2fa", { code: `${td.otp.slice(0, 3)} ${td.otp.slice(3)}` }));
+          filledOtpToast = true;
         }
-      });
+      }
+    }
+
+    if (!filledAny) {
+      return false;
     }
 
     // Check for CAPTCHA
     const captchaFrame = document.querySelector('iframe[src*="recaptcha"], iframe[src*="turnstile"], iframe[src*="hcaptcha"], .g-recaptcha, .cf-turnstile');
     if (captchaFrame) {
-      showInlineToast("Credentials filled! Please complete the human verification prompt.");
+      showInlineToast(afT("autofilled_captcha"));
       captchaFrame.scrollIntoView({ behavior: "smooth", block: "center" });
-    } else if (!totpSecret) {
-      showInlineToast(`Autofilled ${item.title || "credentials"}!`);
+    } else if (!filledOtpToast) {
+      showInlineToast(afT("autofilled_item", { title: item.title || afT("default_credentials") }));
     }
-  }
-
-  function showInlineToast(text) {
-    const toast = document.createElement("div");
-    Object.assign(toast.style, {
-      position: "fixed",
-      bottom: "24px",
-      right: "24px",
-      background: "#0f172a",
-      color: "#38bdf8",
-      border: "1px solid #0284c7",
-      padding: "10px 16px",
-      borderRadius: "8px",
-      boxShadow: "0 10px 15px -3px rgba(0, 0, 0, 0.4)",
-      zIndex: "2147483647",
-      fontSize: "12px",
-      fontWeight: "500",
-      fontFamily: "sans-serif"
-    });
-    toast.textContent = text;
-    document.body.appendChild(toast);
-    setTimeout(() => toast.remove(), 2500);
+    return true;
   }
 
   // Scan and attach badges (Debounced & Performance Guarded)
@@ -602,9 +769,44 @@
 
   // Listen for background messages
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (msg.action === "setLanguage") {
+      setAutofillLanguage(msg.lang);
+      sendResponse({ success: true, lang: afLang });
+      return;
+    }
+    if (msg.action === "vaultUnlocked") {
+      refreshOpenDropdown();
+      const lockedRow = document.getElementById("au1SaveLockedRow");
+      if (lockedRow) lockedRow.style.display = "none";
+      sendResponse({ success: true });
+      return;
+    }
+    if (msg.action === "checkPendingLoginSave") {
+      checkAndShowPendingSave();
+      sendResponse({ success: true });
+      return;
+    }
     if (msg.action === "fillCredentials") {
-      fillAccount({ username: msg.username, password: msg.password, totp: msg.totp, title: "Requested Account" });
-      sendResponse({ filled: true });
+      if (msg.lang === "th" || msg.lang === "en") setAutofillLanguage(msg.lang);
+      const requestedHost = typeof msg.host === "string" ? msg.host.toLowerCase() : "";
+      const currentHost = (window.location.hostname || "").toLowerCase();
+      if (!requestedHost || requestedHost !== currentHost) {
+        sendResponse({ filled: false, error: afT("err_site_changed") });
+        return;
+      }
+
+      Promise.resolve(fillAccount({ username: msg.username, password: msg.password, totp: msg.totp, title: afT("requested_account") }))
+        .then((didFill) => {
+          if (!didFill) {
+            sendResponse({ filled: false, error: afT("err_no_fields") });
+          } else {
+            sendResponse({ filled: true });
+          }
+        })
+        .catch(() => {
+          sendResponse({ filled: false, error: afT("err_autofill_failed") });
+        });
+      return true;
     }
   });
 
@@ -613,7 +815,7 @@
   // ==============================================================================
   function nativeCryptoRand(min, max) {
     const range = max - min + 1;
-    const maxUint32 = 0xFFFFFFFF;
+    const maxUint32 = 0x100000000;
     const limit = maxUint32 - (maxUint32 % range);
     const buf = new Uint32Array(1);
     let rand;
@@ -678,7 +880,7 @@
     btnRow.style.gap = "6px";
 
     const btnGen = document.createElement("button");
-    btnGen.innerHTML = `⚡ Generate Password`;
+    btnGen.textContent = afT("gen_password_btn");
     Object.assign(btnGen.style, {
       flex: "1",
       padding: "7px 10px",
@@ -696,7 +898,7 @@
     });
 
     const btnUser = document.createElement("button");
-    btnUser.innerHTML = `👤 User`;
+    btnUser.textContent = afT("gen_user_btn");
     Object.assign(btnUser.style, {
       padding: "7px 10px",
       background: "#1e293b",
@@ -713,7 +915,7 @@
       const generated = generatePassword(20, true);
       fillGeneratedCredential(generated, targetInput, "password");
       closeDropdown();
-      showInlineToast("Generated Strong Password & Filled");
+      showInlineToast(afT("gen_pw_filled"));
     });
 
     btnUser.addEventListener("click", (e) => {
@@ -721,7 +923,7 @@
       const generated = generateUsername();
       fillGeneratedCredential(generated, targetInput, "username");
       closeDropdown();
-      showInlineToast(`Generated Username: ${generated}`);
+      showInlineToast(afT("gen_user_filled", { user: generated }));
     });
 
     btnRow.appendChild(btnGen);
@@ -750,15 +952,16 @@
     }
   }
 
-  function showInlineToast(msg) {
+  function showInlineToast(msg, isError = false) {
     const t = document.createElement("div");
+    const accent = isError ? "#ef4444" : "#3b82f6";
     Object.assign(t.style, {
       position: "fixed",
       bottom: "24px",
       right: "24px",
       background: "#090a0f",
-      border: "1px solid #3b82f6",
-      color: "#f1f5f9",
+      border: `1px solid ${accent}`,
+      color: isError ? "#fecaca" : "#f1f5f9",
       padding: "10px 16px",
       borderRadius: "8px",
       fontSize: "12px",
@@ -770,10 +973,10 @@
       gap: "8px",
       transition: "opacity 0.2s ease"
     });
-    t.innerHTML = `
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#3b82f6" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-      <span>${escapeHtml(msg)}</span>
-    `;
+    const icon = isError
+      ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#ef4444" stroke-width="2.5"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>`
+      : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#3b82f6" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>`;
+    t.innerHTML = `${icon}<span>${escapeHtml(msg)}</span>`;
     document.body.appendChild(t);
     setTimeout(() => {
       t.style.opacity = "0";
@@ -782,14 +985,73 @@
   }
 
   // ==============================================================================
-  // SMART SAVE / UPDATE FLOATING BANNER (Form Submit Interceptor)
+  // SMART SAVE / UPDATE FLOATING BANNER & POST-LOGIN DETECTOR
   // ==============================================================================
+  let lastCredentialState = { container: null, username: "", password: "", updatedAt: 0 };
+  let lastCaptureSignature = "";
+  let lastCaptureAt = 0;
+  let activeSpaObserver = null;
+  let activeSpaPoll = null;
+  let activeSpaTimeout = null;
+  let activeSpaMutationTimer = null;
+  let activeSpaRouteListener = null;
+  let activeSpaToken = 0;
+  let initialPendingSaveTimer = null;
+  let pendingSaveQueryInFlight = false;
+  let pendingSaveBannerSeq = 0;
+  let pendingSaveBannerState = {
+    active: false,
+    status: "idle",
+    candidateKey: "",
+    bannerEl: null
+  };
+
+  function buildPendingSaveCandidateKey(suggestion) {
+    if (!suggestion) return "";
+    return `${suggestion.host || ""}|${suggestion.username || ""}|${suggestion.actionType || ""}|${afLang}`;
+  }
+
+  function clearPendingSaveBannerState(bannerEl = null) {
+    if (!bannerEl || pendingSaveBannerState.bannerEl === bannerEl) {
+      pendingSaveBannerState = { active: false, status: "idle", candidateKey: "", bannerEl: null };
+    }
+  }
+
   function showSmartSaveBanner(suggestion) {
     const existing = document.getElementById("au1-save-banner");
+    const candidateKey = buildPendingSaveCandidateKey(suggestion);
+    const isSameActiveBanner = Boolean(
+      existing &&
+      pendingSaveBannerState.active &&
+      pendingSaveBannerState.bannerEl === existing &&
+      pendingSaveBannerState.candidateKey === candidateKey
+    );
+
+    if (existing && pendingSaveBannerState.active && pendingSaveBannerState.bannerEl === existing) {
+      const st = pendingSaveBannerState.status;
+      if (st === "committing" || st === "dismissing") {
+        return;
+      }
+      if (isSameActiveBanner) {
+        if (st === "saved") return;
+        const existingLockedRow = document.getElementById("au1SaveLockedRow");
+        if (existingLockedRow) {
+          existingLockedRow.style.display = suggestion.locked ? "flex" : "none";
+        }
+        return;
+      }
+    }
+
     if (existing) existing.remove();
 
     const banner = document.createElement("div");
     banner.id = "au1-save-banner";
+    pendingSaveBannerState = {
+      active: true,
+      status: "showing",
+      candidateKey,
+      bannerEl: banner
+    };
     Object.assign(banner.style, {
       position: "fixed",
       top: "16px",
@@ -807,8 +1069,9 @@
     });
 
     const isUpdate = suggestion.actionType === "update";
-    const titleText = isUpdate ? "Update Password in Au1Password?" : "Save Password to Au1Password?";
-    const actionBtnText = isUpdate ? "Update" : "Save";
+    const titleText = afT(isUpdate ? "update_pw_title" : "save_pw_title");
+    const actionBtnText = afT(isUpdate ? "update_btn" : "save_btn");
+    const isLegacyDirectSave = typeof suggestion.password === "string" && suggestion.password.length > 0;
 
     banner.innerHTML = `
       <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 8px;">
@@ -819,35 +1082,139 @@
             <path d="M15 7.5H19.5C22 7.5 24 9.5 24 12C24 14.5 22 16.5 19.5 16.5H15" stroke="#3B82F6" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
             <path d="M11 17.5H15" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round"/>
           </svg>
-          <span style="font-size: 13px; font-weight: 700; color: #f4f4f5;">${titleText}</span>
+          <span style="font-size: 13px; font-weight: 700; color: #f4f4f5;">${escapeHtml(titleText)}</span>
         </div>
-        <button id="btnDismissAu1Save" style="background: transparent; border: none; color: #64748b; font-size: 16px; cursor: pointer; padding: 0 4px;">&times;</button>
+        <button id="btnDismissAu1Save" type="button" style="background: transparent; border: none; color: #64748b; font-size: 16px; cursor: pointer; padding: 0 4px;">&times;</button>
       </div>
 
-      <div style="font-size: 12px; color: #94a3b8; margin-bottom: 12px; line-height: 1.4;">
-        <div style="color: #cbd5e1; font-weight: 600;">${escapeHtml(suggestion.username || "No username")}</div>
+      <div style="font-size: 12px; color: #94a3b8; margin-bottom: 10px; line-height: 1.4;">
+        <div style="color: #cbd5e1; font-weight: 600;">${escapeHtml(suggestion.username || afT("no_username"))}</div>
         <div style="font-size: 11px; color: #64748b;">${escapeHtml(suggestion.host)}</div>
       </div>
 
-      <div style="display: flex; gap: 8px;">
-        <button id="btnConfirmAu1Save" style="flex: 1; padding: 7px 12px; background: #3b82f6; border: none; color: #ffffff; border-radius: 6px; font-size: 12px; font-weight: 700; cursor: pointer;">
-          ${actionBtnText}
+      <div id="au1SaveLockedRow" style="display: ${suggestion.locked ? "flex" : "none"}; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; margin-bottom: 10px; border-radius: 6px; background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.35); color: #fde68a; font-size: 11px;">
+        <span>${escapeHtml(afT("save_locked_hint"))}</span>
+        <button id="btnUnlockAu1Save" type="button" style="padding: 3px 8px; background: #3b82f6; border: none; color: #ffffff; border-radius: 4px; font-size: 11px; font-weight: 700; cursor: pointer; white-space: nowrap;">
+          ${escapeHtml(afT("unlock_btn_short"))}
         </button>
-        <button id="btnIgnoreAu1Save" style="padding: 7px 12px; background: #131622; border: 1px solid #1e2638; color: #94a3b8; border-radius: 6px; font-size: 12px; cursor: pointer;">
-          Never
+      </div>
+
+      <div style="display: flex; gap: 8px;">
+        <button id="btnConfirmAu1Save" type="button" style="flex: 1; padding: 7px 12px; background: #3b82f6; border: none; color: #ffffff; border-radius: 6px; font-size: 12px; font-weight: 700; cursor: pointer;">
+          ${escapeHtml(actionBtnText)}
+        </button>
+        <button id="btnIgnoreAu1Save" type="button" style="padding: 7px 12px; background: #131622; border: 1px solid #1e2638; color: #94a3b8; border-radius: 6px; font-size: 12px; cursor: pointer;">
+          ${escapeHtml(afT("never_btn"))}
         </button>
       </div>
     `;
 
     document.body.appendChild(banner);
 
-    document.getElementById("btnDismissAu1Save").onclick = () => banner.remove();
-    document.getElementById("btnIgnoreAu1Save").onclick = () => banner.remove();
+    const lockedRowEl = document.getElementById("au1SaveLockedRow");
+    const unlockBtnEl = document.getElementById("btnUnlockAu1Save");
+    const dismissBtnEl = document.getElementById("btnDismissAu1Save");
+    const ignoreBtnEl = document.getElementById("btnIgnoreAu1Save");
+    const confirmBtnEl = document.getElementById("btnConfirmAu1Save");
 
-    document.getElementById("btnConfirmAu1Save").onclick = () => {
+    const setBannerBusy = (isBusy) => {
+      [dismissBtnEl, ignoreBtnEl, confirmBtnEl].forEach((b) => {
+        if (!b) return;
+        b.disabled = Boolean(isBusy);
+        if (b.style) b.style.opacity = isBusy ? "0.6" : "1";
+      });
+    };
+
+    const closeBanner = () => {
+      pendingSaveBannerSeq += 1;
+      banner.remove();
+      clearPendingSaveBannerState(banner);
+    };
+
+    dismissBtnEl?.addEventListener("click", (e) => {
+      if (!e || !e.isTrusted) return;
+      if (pendingSaveBannerState.status !== "showing") return;
+      pendingSaveBannerState.status = "dismissing";
+      setBannerBusy(true);
+      if (!isLegacyDirectSave && window.chrome?.runtime?.id) {
+        chrome.runtime.sendMessage({ action: "dismissPendingLoginSave", neverForSite: false }, () => {});
+      }
+      closeBanner();
+    });
+
+    ignoreBtnEl?.addEventListener("click", (e) => {
+      if (!e || !e.isTrusted) return;
+      if (pendingSaveBannerState.status !== "showing") return;
+      pendingSaveBannerState.status = "dismissing";
+      setBannerBusy(true);
+      if (!isLegacyDirectSave && window.chrome?.runtime?.id) {
+        chrome.runtime.sendMessage({ action: "dismissPendingLoginSave", neverForSite: true }, () => {});
+      }
+      closeBanner();
+    });
+
+    unlockBtnEl?.addEventListener("click", (e) => {
+      if (!e || !e.isTrusted) return;
+      e.preventDefault();
+      e.stopPropagation();
+      chrome.runtime.sendMessage({ action: "openUnlockPopup", host: window.location.hostname }, () => {});
+    });
+
+    const showSavedBannerConfirmation = () => {
+      pendingSaveBannerState.status = "saved";
+      const savedText = afT("pw_saved");
+      banner.innerHTML = `
+        <div style="display: flex; align-items: center; gap: 8px; color: #3b82f6; font-weight: 700; font-size: 12.5px; padding: 4px 0;">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#3b82f6" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
+          <span>${escapeHtml(savedText)}</span>
+        </div>
+      `;
+      showInlineToast(savedText);
+      setTimeout(closeBanner, 2200);
+    };
+
+    confirmBtnEl?.addEventListener("click", (e) => {
+      if (!e || !e.isTrusted) return;
+      if (pendingSaveBannerState.status !== "showing") return;
+      pendingSaveBannerState.status = "committing";
+      setBannerBusy(true);
+      if (!isLegacyDirectSave) {
+        chrome.runtime.sendMessage({ action: "commitPendingLoginSave" }, (resp) => {
+          if (chrome.runtime.lastError) {
+            pendingSaveBannerState.status = "showing";
+            setBannerBusy(false);
+            showInlineToast(afT("save_failed_prefix", { err: chrome.runtime.lastError.message }), true);
+            return;
+          }
+          if (resp && resp.locked) {
+            pendingSaveBannerState.status = "showing";
+            setBannerBusy(false);
+            if (lockedRowEl) lockedRowEl.style.display = "flex";
+            showInlineToast(afT("save_locked_hint"), true);
+            return;
+          }
+          if (resp && resp.expired) {
+            showInlineToast(afT("save_expired"), true);
+            closeBanner();
+            return;
+          }
+          if (!resp || !resp.success) {
+            pendingSaveBannerState.status = "showing";
+            setBannerBusy(false);
+            showInlineToast(afT("save_failed_prefix", { err: resp?.error || afT("save_failed_default") }), true);
+            return;
+          }
+          showSavedBannerConfirmation();
+        });
+        return;
+      }
+
+      const pageUrl = (window.location.origin && window.location.origin !== "null")
+        ? window.location.origin
+        : window.location.href;
       const itemToSave = {
         title: suggestion.title,
-        url: "https://" + suggestion.host,
+        url: pageUrl,
         username: suggestion.username,
         password: suggestion.password,
         type: "login",
@@ -858,20 +1225,25 @@
       if (suggestion.id) itemToSave.id = suggestion.id;
 
       chrome.runtime.sendMessage({ action: "saveItem", item: itemToSave }, (resp) => {
-        banner.innerHTML = `
-          <div style="display: flex; align-items: center; gap: 8px; color: #3b82f6; font-weight: 700; font-size: 12.5px; padding: 4px 0;">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#3b82f6" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-            <span>Password Saved to Au1Password!</span>
-          </div>
-        `;
-        setTimeout(() => banner.remove(), 2200);
+        if (chrome.runtime.lastError || !resp || !resp.success) {
+          pendingSaveBannerState.status = "showing";
+          setBannerBusy(false);
+          const errMsg = chrome.runtime.lastError?.message || resp?.error || afT("save_failed_default");
+          showInlineToast(afT("save_failed_prefix", { err: errMsg }), true);
+          return;
+        }
+        showSavedBannerConfirmation();
       });
-    };
+    });
   }
 
   // Detect username field with intelligent priority
   function detectUsernameInput(form) {
-    const inputs = Array.from(form.querySelectorAll('input:not([type="hidden"]):not([type="password"])'));
+    const inputs = Array.from(form.querySelectorAll('input:not([type="hidden"]):not([type="password"])'))
+      .filter(i => {
+        const t = (i.type || "").toLowerCase();
+        return t !== "password" && t !== "hidden" && !i.hasAttribute?.(PW_ATTR);
+      });
     if (inputs.length === 0) return null;
 
     // 1. High confidence: explicit autocomplete or type email
@@ -896,10 +1268,218 @@
     return inputs.find(i => !isSearchOrNonLoginInput(i) && isElementVisiblyRendered(i)) || inputs[0];
   }
 
+  function findCredentialContainer(el) {
+    if (!el || !el.closest) return document;
+    const explicit = el.closest("form") || el.closest(".login-card, .login-box, .signin-box, .auth-container, .auth-card, [role='form']");
+    if (explicit) return explicit;
+    let cur = el.parentElement;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      if (cur.querySelector && cur.querySelector(PASSWORD_INPUT_SELECTOR)) {
+        const hasUsernameField = Array.from(
+          cur.querySelectorAll('input:not([type="hidden"]):not([type="password"])')
+        ).some(i => !isSearchOrNonLoginInput(i) && !i.hasAttribute?.(PW_ATTR));
+        const hasSubmitControl = Array.from(
+          cur.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"], a[role="button"]')
+        ).some(b => !isExcludedFormControl(b));
+        if (hasUsernameField || hasSubmitControl) {
+          return cur;
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return el.closest("div, section, main") || document;
+  }
+
+  function isExcludedFormControl(btn) {
+    if (!btn) return true;
+    if (btn.closest && (btn.closest(".au1-autofill-dropdown") || btn.closest("#au1-save-banner"))) return true;
+    if (btn.classList?.contains("au1-field-badge")) return true;
+    const signal = [
+      btn.getAttribute?.("aria-label") || "",
+      btn.getAttribute?.("title") || "",
+      btn.innerText || btn.textContent || btn.value || ""
+    ].join(" ");
+    return /(show|hide|reveal|mask|eye|toggle|forgot|reset|cancel|back|clear|close|แสดง|ซ่อน|ลืมรหัส|ยกเลิก|ย้อนกลับ)/i.test(signal);
+  }
+
+  function hasVisiblePasswordField() {
+    const els = Array.from(document.querySelectorAll(PASSWORD_INPUT_SELECTOR));
+    return els.some(isElementVisiblyRendered);
+  }
+
+  function hasVisibleOtpField() {
+    const els = Array.from(document.querySelectorAll(
+      'input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="2fa" i], input[name*="totp" i], input[id*="otp" i], input[id*="2fa" i], input[id*="totp" i]'
+    ));
+    return els.some(isElementVisiblyRendered);
+  }
+
+  function hasVisibleAuthError() {
+    const els = Array.from(document.querySelectorAll(
+      '[role="alert"], .error, .error-message, .alert-danger, .alert-error, .invalid-feedback, .text-danger, .text-error, [data-error], [aria-invalid="true"]'
+    ));
+    return els.some((el) => {
+      if (!el || (el.closest && el.closest("#au1-save-banner, .au1-autofill-dropdown"))) return false;
+      if (!isElementVisiblyRendered(el)) return false;
+      if (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT") {
+        return el.getAttribute?.("aria-invalid") === "true";
+      }
+      return ((el.innerText || el.textContent || "").trim().length > 0);
+    });
+  }
+
+  function evaluateLoginOutcome({ isPostNavigation = false, sourceUrl = "", capturedPassInput = null } = {}) {
+    const visiblePw = hasVisiblePasswordField();
+    const visibleOtp = hasVisibleOtpField();
+    const visibleErr = hasVisibleAuthError();
+
+    if (visiblePw && visibleErr) return "failed";
+    if (isPostNavigation && visiblePw) return "failed";
+    if (!visiblePw && visibleOtp) return "pending_2fa";
+    if (!visiblePw && !visibleOtp && !visibleErr) {
+      if (isPostNavigation) return "succeeded";
+      const urlChanged = Boolean(sourceUrl && window.location.href !== sourceUrl);
+      const passGone = !capturedPassInput || !capturedPassInput.isConnected || !isElementVisiblyRendered(capturedPassInput);
+      if (urlChanged || passGone) return "succeeded";
+    }
+    return "still_pending";
+  }
+
+  function stopSpaSettleObserver() {
+    activeSpaToken += 1;
+    if (activeSpaMutationTimer) {
+      clearTimeout(activeSpaMutationTimer);
+      activeSpaMutationTimer = null;
+    }
+    if (activeSpaObserver) {
+      try { activeSpaObserver.disconnect(); } catch (_) {}
+      activeSpaObserver = null;
+    }
+    if (activeSpaPoll) {
+      clearInterval(activeSpaPoll);
+      activeSpaPoll = null;
+    }
+    if (activeSpaTimeout) {
+      clearTimeout(activeSpaTimeout);
+      activeSpaTimeout = null;
+    }
+    if (activeSpaRouteListener) {
+      window.removeEventListener("popstate", activeSpaRouteListener);
+      window.removeEventListener("hashchange", activeSpaRouteListener);
+      activeSpaRouteListener = null;
+    }
+  }
+
+  function checkAndShowPendingSave(explicitOutcome = null) {
+    if (!window.chrome?.runtime?.id) return;
+    if (!explicitOutcome && lastCaptureAt > 0) return;
+    if (pendingSaveQueryInFlight) return;
+    const existing = document.getElementById("au1-save-banner");
+    if (
+      existing &&
+      pendingSaveBannerState.active &&
+      pendingSaveBannerState.bannerEl === existing &&
+      (pendingSaveBannerState.status === "committing" ||
+        pendingSaveBannerState.status === "dismissing" ||
+        pendingSaveBannerState.status === "saved")
+    ) {
+      return;
+    }
+    const outcome = explicitOutcome || evaluateLoginOutcome({ isPostNavigation: true });
+    pendingSaveQueryInFlight = true;
+    const querySeq = pendingSaveBannerSeq;
+    chrome.runtime.sendMessage({ action: "getPendingLoginSave", outcome }, (res) => {
+      pendingSaveQueryInFlight = false;
+      if (chrome.runtime.lastError || querySeq !== pendingSaveBannerSeq) return;
+      if (res && res.success && res.eligible) {
+        showSmartSaveBanner(res);
+      }
+    });
+  }
+
+  function startSpaSettleObserver(context) {
+    stopSpaSettleObserver();
+    const myToken = activeSpaToken;
+    const evaluateNow = () => {
+      if (myToken !== activeSpaToken) return;
+      const outcome = evaluateLoginOutcome({
+        isPostNavigation: false,
+        sourceUrl: context.sourceUrl,
+        capturedPassInput: context.capturedPassInput
+      });
+      if (outcome === "failed") {
+        // If an auth error was already visible from an earlier attempt, wait briefly for in-flight fetch/DOM swap before cancelling
+        if (context.hadErrAtSubmit && Date.now() - context.startedAt < 450) {
+          return;
+        }
+        stopSpaSettleObserver();
+        chrome.runtime.sendMessage({ action: "dismissPendingLoginSave", neverForSite: false }, () => {});
+        return;
+      }
+      if (outcome === "succeeded") {
+        stopSpaSettleObserver();
+        checkAndShowPendingSave("succeeded");
+      }
+    };
+
+    const scheduleEvaluate = (delayMs) => {
+      if (myToken !== activeSpaToken) return;
+      if (activeSpaMutationTimer) clearTimeout(activeSpaMutationTimer);
+      activeSpaMutationTimer = setTimeout(() => {
+        activeSpaMutationTimer = null;
+        evaluateNow();
+      }, delayMs);
+    };
+
+    if (typeof MutationObserver === "function" && document.body) {
+      activeSpaObserver = new MutationObserver(() => {
+        scheduleEvaluate(80);
+      });
+      try {
+        activeSpaObserver.observe(document.body, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ["style", "class", "hidden", "aria-invalid"]
+        });
+      } catch (_) {}
+    }
+
+    activeSpaRouteListener = () => scheduleEvaluate(80);
+    window.addEventListener("popstate", activeSpaRouteListener);
+    window.addEventListener("hashchange", activeSpaRouteListener);
+    activeSpaPoll = setInterval(evaluateNow, 250);
+    activeSpaTimeout = setTimeout(stopSpaSettleObserver, 6500);
+    scheduleEvaluate(20);
+  }
+
+  function captureCandidateCreds(creds, passInput = null) {
+    if (!creds || !creds.password || !window.chrome?.runtime?.id) return;
+    const now = Date.now();
+    const sig = `${creds.host}|${creds.username}|${creds.password}`;
+    if (sig === lastCaptureSignature && now - lastCaptureAt < 400) return;
+    lastCaptureSignature = sig;
+    lastCaptureAt = now;
+    if (initialPendingSaveTimer) {
+      clearTimeout(initialPendingSaveTimer);
+      initialPendingSaveTimer = null;
+    }
+
+    const sourceUrl = window.location.href;
+    const hadErrAtSubmit = hasVisibleAuthError();
+    chrome.runtime.sendMessage({ action: "captureLoginCandidate", creds }, (res) => {
+      if (chrome.runtime.lastError) return;
+      if (res && res.success && res.captured) {
+        startSpaSettleObserver({ sourceUrl, capturedPassInput: passInput, hadErrAtSubmit, startedAt: now });
+      }
+    });
+  }
+
   // Intercept form submissions
   function handleFormSubmit(form) {
     if (!form || !form.querySelector) return;
-    const passInput = form.querySelector('input[type="password"]');
+    const passInputs = Array.from(form.querySelectorAll(PASSWORD_INPUT_SELECTOR));
+    const passInput = passInputs.find(p => p.value && isElementVisiblyRendered(p)) || passInputs.find(p => p.value);
     if (!passInput || !passInput.value) return;
 
     const userInput = detectUsernameInput(form);
@@ -911,37 +1491,73 @@
       username,
       password
     };
-
-    if (!window.chrome?.runtime?.id) return;
-    chrome.runtime.sendMessage({ action: "inspectLoginSubmit", creds }, (res) => {
-      if (res && res.success && res.suggestion) {
-        showSmartSaveBanner(res.suggestion);
-      }
-    });
+    captureCandidateCreds(creds, passInput);
   }
+
+  // Track active user credential form edits for best-effort pagehide fallback (ignore synthetic autofill events)
+  document.addEventListener("input", (e) => {
+    if (!e || !e.isTrusted) return;
+    const t = e.target;
+    if (markPasswordInput(t)) {
+      const container = findCredentialContainer(t);
+      const userInput = detectUsernameInput(container);
+      lastCredentialState = {
+        container,
+        username: userInput ? userInput.value.trim() : "",
+        password: t.value || "",
+        updatedAt: Date.now()
+      };
+    }
+  }, true);
 
   document.addEventListener("submit", (e) => {
     handleFormSubmit(e.target);
   }, true);
 
-  // Capture button clicks for Single Page Apps (React/Vue/Next)
+  // Capture non-toggle submit/continue button clicks in credential containers
   document.addEventListener("click", (e) => {
-    const btn = e.target.closest("button, input[type='button'], input[type='submit'], [role='button']");
-    if (!btn) return;
-    const btnText = (btn.innerText || btn.value || btn.getAttribute("aria-label") || "").toLowerCase();
-    const isSubmit = btn.type === "submit" || /(log ?in|sign ?in|submit|บันทึก|เข้าสู่ระบบ|ยืนยัน)/i.test(btnText);
-    if (isSubmit) {
-      const form = btn.closest("form") || btn.closest(".login-card, .login-box, .signin-box, .auth-container, [role='form']") || document;
-      setTimeout(() => handleFormSubmit(form), 100);
-    }
+    if (!e || !e.isTrusted) return;
+    const btn = e.target?.closest?.("button, input[type='button'], input[type='submit'], [role='button'], a[role='button']");
+    if (!btn || isExcludedFormControl(btn)) return;
+    const container = findCredentialContainer(btn);
+    handleFormSubmit(container);
   }, true);
 
-  // Capture Enter key on password inputs
+  // Capture Enter key on any input inside a credential container
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && e.target && e.target.type === "password") {
-      const form = e.target.closest("form") || e.target.closest(".login-card, .login-box, .signin-box, .auth-container, [role='form']") || document;
-      setTimeout(() => handleFormSubmit(form), 100);
-    }
+    if (!e || !e.isTrusted || e.key !== "Enter") return;
+    const target = e.target;
+    if (!target || target.tagName !== "INPUT") return;
+    const container = findCredentialContainer(target);
+    handleFormSubmit(container);
   }, true);
+
+  // Best-effort fallback if a page navigates directly via JS before submit/click fired
+  window.addEventListener("pagehide", () => {
+    if (lastCredentialState.password && Date.now() - lastCredentialState.updatedAt < 30_000) {
+      if (Date.now() - lastCaptureAt > 1500) {
+        captureCandidateCreds({
+          host: window.location.hostname,
+          username: lastCredentialState.username,
+          password: lastCredentialState.password
+        }, null);
+      }
+    }
+    lastCredentialState.password = "";
+  });
+
+  if (document.readyState === "complete") {
+    initialPendingSaveTimer = setTimeout(() => {
+      initialPendingSaveTimer = null;
+      checkAndShowPendingSave();
+    }, 150);
+  } else {
+    window.addEventListener("load", () => {
+      initialPendingSaveTimer = setTimeout(() => {
+        initialPendingSaveTimer = null;
+        checkAndShowPendingSave();
+      }, 150);
+    });
+  }
 
 })();
