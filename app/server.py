@@ -3852,6 +3852,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 "session_token": session_token,
                 "username": username,
                 "zk_only": True,
+                "etag": _compute_envelope_etag(envelope),
             }, 200, origin)
 
         elif url.path == "/api/auth/zk/login":

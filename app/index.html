@@ -2968,6 +2968,372 @@
 <!-- ============================================================================== -->
 <script>
   // ==============================================================================
+  // CLIENT-SIDE ZERO-KNOWLEDGE CRYPTO MODULE (Au1Crypto - WebCrypto)
+  // ==============================================================================
+  (function (root) {
+    "use strict";
+
+    const CURRENT_FORMAT_ID = "au1password-vault-v1";
+    const LEGACY_FORMAT_ID = "otter-vault-v1";
+    const DEFAULT_KDF_ITERATIONS = 600000;
+    const LEGACY_KDF_ITERATIONS = 250000;
+    const MIN_KDF_ITERATIONS = 100000;
+    const MAX_KDF_ITERATIONS = 5000000;
+
+    const KDF_ALGORITHM = "PBKDF2-HMAC-SHA256";
+    const CIPHER_ALGORITHM = "AES-256-GCM";
+    const GCM_IV_BYTES = 12;
+    const GCM_TAG_BYTES = 16;
+    const MIN_SALT_BYTES = 16;
+    const BASE64_CHUNK_SIZE = 0x8000;
+    const RANDOM_CHUNK_SIZE = 0x10000;
+
+    function isValidStrictBase64(b64) {
+      if (typeof b64 !== "string" || b64.length % 4 !== 0) return false;
+      if (b64.length === 0) return true;
+      let bodyEnd = b64.length;
+      if (b64.charCodeAt(bodyEnd - 1) === 61) {
+        bodyEnd -= 1;
+        if (b64.charCodeAt(bodyEnd - 1) === 61) bodyEnd -= 1;
+      }
+      for (let i = 0; i < bodyEnd; i += 1) {
+        const c = b64.charCodeAt(i);
+        const valid =
+          (c >= 65 && c <= 90) ||
+          (c >= 97 && c <= 122) ||
+          (c >= 48 && c <= 57) ||
+          c === 43 ||
+          c === 47;
+        if (!valid) return false;
+      }
+      return true;
+    }
+
+    function getWebCrypto() {
+      if (root && root.crypto && root.crypto.subtle && root.crypto.getRandomValues) {
+        return root.crypto;
+      }
+      throw new Error("WebCrypto API (crypto.subtle) is unavailable in this browser context");
+    }
+
+    function toUint8Array(input) {
+      if (input instanceof Uint8Array) return input;
+      if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+      if (input instanceof ArrayBuffer) return new Uint8Array(input);
+      throw new TypeError("Expected Uint8Array, ArrayBuffer, or TypedArray");
+    }
+
+    function bytesToBase64(bytes) {
+      const view = toUint8Array(bytes);
+      const parts = [];
+      for (let i = 0; i < view.length; i += BASE64_CHUNK_SIZE) {
+        const chunk = view.subarray(i, i + BASE64_CHUNK_SIZE);
+        parts.push(String.fromCharCode.apply(null, chunk));
+      }
+      return btoa(parts.join(""));
+    }
+
+    function base64ToBytes(b64) {
+      if (!isValidStrictBase64(b64)) throw new Error("Invalid Base64 string");
+      if (b64.length === 0) return new Uint8Array(0);
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+
+    function randomBytes(length) {
+      if (!Number.isInteger(length) || length < 0) throw new RangeError("randomBytes length must be a non-negative integer");
+      const out = new Uint8Array(length);
+      if (length === 0) return out;
+      const webCrypto = getWebCrypto();
+      for (let i = 0; i < length; i += RANDOM_CHUNK_SIZE) {
+        const end = Math.min(i + RANDOM_CHUNK_SIZE, length);
+        webCrypto.getRandomValues(out.subarray(i, end));
+      }
+      return out;
+    }
+
+    function assertValidIterations(iterations) {
+      if (
+        typeof iterations !== "number" ||
+        !Number.isInteger(iterations) ||
+        iterations < MIN_KDF_ITERATIONS ||
+        iterations > MAX_KDF_ITERATIONS
+      ) {
+        throw new Error(`Invalid KDF iterations (${iterations}): expected integer in [${MIN_KDF_ITERATIONS}, ${MAX_KDF_ITERATIONS}]`);
+      }
+    }
+
+    function assertPassword(password) {
+      if (typeof password !== "string" || password.length === 0) {
+        throw new Error("Master password must be a non-empty string");
+      }
+    }
+
+    function assertSaltBytes(saltBytes) {
+      const view = toUint8Array(saltBytes);
+      if (view.length < MIN_SALT_BYTES) {
+        throw new Error(`Invalid salt length (${view.length}): expected at least ${MIN_SALT_BYTES} bytes`);
+      }
+      return view;
+    }
+
+    function assertCryptoKey(key) {
+      if (!key || typeof key !== "object" || key.type !== "secret" || !key.algorithm) {
+        throw new Error("Expected a valid AES-GCM CryptoKey");
+      }
+    }
+
+    async function derivePbkdf2Bits(password, saltBytes, iterations) {
+      const webCrypto = getWebCrypto();
+      const pwBytes = new TextEncoder().encode(password);
+      try {
+        const keyMaterial = await webCrypto.subtle.importKey("raw", pwBytes, { name: "PBKDF2" }, false, ["deriveBits"]);
+        const bits = await webCrypto.subtle.deriveBits(
+          { name: "PBKDF2", salt: saltBytes, iterations, hash: "SHA-256" },
+          keyMaterial,
+          256
+        );
+        return new Uint8Array(bits);
+      } finally {
+        pwBytes.fill(0);
+      }
+    }
+
+    async function deriveAuthProofBase64(password, authSaltB64, iterations = DEFAULT_KDF_ITERATIONS) {
+      assertPassword(password);
+      assertValidIterations(iterations);
+      const saltBytes = assertSaltBytes(base64ToBytes(authSaltB64));
+      const rawBits = await derivePbkdf2Bits(password, saltBytes, iterations);
+      try {
+        return bytesToBase64(rawBits);
+      } finally {
+        rawBits.fill(0);
+      }
+    }
+
+    async function deriveVaultKeyWithRaw(password, vaultSaltBytes, iterations = DEFAULT_KDF_ITERATIONS) {
+      assertPassword(password);
+      assertValidIterations(iterations);
+      const salt = assertSaltBytes(vaultSaltBytes);
+      const webCrypto = getWebCrypto();
+      const rawBytes = await derivePbkdf2Bits(password, salt, iterations);
+      try {
+        const key = await webCrypto.subtle.importKey(
+          "raw",
+          rawBytes,
+          { name: "AES-GCM", length: 256 },
+          false,
+          ["encrypt", "decrypt"]
+        );
+        const rawB64 = bytesToBase64(rawBytes);
+        return { key, rawB64 };
+      } finally {
+        rawBytes.fill(0);
+      }
+    }
+
+    async function importVaultKeyFromB64(rawB64, extractable = false) {
+      const rawBytes = base64ToBytes(rawB64);
+      try {
+        if (rawBytes.length !== 32) {
+          throw new Error(`Invalid vault key length (${rawBytes.length}): expected 32 bytes`);
+        }
+        const webCrypto = getWebCrypto();
+        return await webCrypto.subtle.importKey(
+          "raw",
+          rawBytes,
+          { name: "AES-GCM", length: 256 },
+          Boolean(extractable),
+          ["encrypt", "decrypt"]
+        );
+      } finally {
+        rawBytes.fill(0);
+      }
+    }
+
+    function parseEnvelopeBoundary(envelope) {
+      if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) {
+        throw new Error("Invalid vault envelope: expected object");
+      }
+      if (envelope.version !== 1) throw new Error(`Unsupported envelope version: ${envelope.version}`);
+      if (envelope.format !== CURRENT_FORMAT_ID && envelope.format !== LEGACY_FORMAT_ID) {
+        throw new Error(`Unsupported vault format: ${envelope.format}`);
+      }
+      if (!envelope.kdf || typeof envelope.kdf !== "object") throw new Error("Invalid vault envelope: missing kdf");
+      if (envelope.kdf.algorithm !== KDF_ALGORITHM) throw new Error(`Unsupported KDF algorithm: ${envelope.kdf.algorithm}`);
+      assertValidIterations(envelope.kdf.iterations);
+      const salt = assertSaltBytes(base64ToBytes(envelope.kdf.salt_base64));
+
+      if (!envelope.cipher || typeof envelope.cipher !== "object") throw new Error("Invalid vault envelope: missing cipher");
+      if (envelope.cipher.algorithm !== CIPHER_ALGORITHM) throw new Error(`Unsupported cipher algorithm: ${envelope.cipher.algorithm}`);
+      const iv = base64ToBytes(envelope.cipher.iv_base64);
+      if (iv.length !== GCM_IV_BYTES) throw new Error(`Invalid IV length (${iv.length}): expected ${GCM_IV_BYTES} bytes`);
+      const tag = base64ToBytes(envelope.cipher.tag_base64);
+      if (tag.length !== GCM_TAG_BYTES) throw new Error(`Invalid tag length (${tag.length}): expected ${GCM_TAG_BYTES} bytes`);
+      const ciphertext = base64ToBytes(envelope.ciphertext_base64);
+      if (ciphertext.length === 0) throw new Error("Invalid vault envelope: empty ciphertext");
+
+      const combined = new Uint8Array(ciphertext.length + tag.length);
+      combined.set(ciphertext, 0);
+      combined.set(tag, ciphertext.length);
+
+      return { format: envelope.format, salt, iterations: envelope.kdf.iterations, iv, combined };
+    }
+
+    async function decryptWithAadFallback(webCrypto, key, iv, combined, primaryFormat) {
+      const enc = new TextEncoder();
+      const alternateFormat = primaryFormat === CURRENT_FORMAT_ID ? LEGACY_FORMAT_ID : CURRENT_FORMAT_ID;
+      try {
+        return await webCrypto.subtle.decrypt(
+          { name: "AES-GCM", iv, additionalData: enc.encode(primaryFormat), tagLength: 128 },
+          key,
+          combined
+        );
+      } catch (err) {
+        if (!err || err.name !== "OperationError") throw err;
+        return await webCrypto.subtle.decrypt(
+          { name: "AES-GCM", iv, additionalData: enc.encode(alternateFormat), tagLength: 128 },
+          key,
+          combined
+        );
+      }
+    }
+
+    function decodeVaultPlaintext(plaintextBuffer) {
+      const jsonStr = new TextDecoder("utf-8", { fatal: true }).decode(plaintextBuffer);
+      const vault = JSON.parse(jsonStr);
+      if (!vault || typeof vault !== "object" || Array.isArray(vault)) {
+        throw new Error("Decrypted vault payload is not a JSON object");
+      }
+      return vault;
+    }
+
+    async function decryptVaultEnvelope(envelope, passwordOrKey) {
+      const parsed = parseEnvelopeBoundary(envelope);
+      const webCrypto = getWebCrypto();
+
+      if (typeof passwordOrKey !== "string") {
+        assertCryptoKey(passwordOrKey);
+        const plaintextBuf = await decryptWithAadFallback(webCrypto, passwordOrKey, parsed.iv, parsed.combined, parsed.format);
+        return { vault: decodeVaultPlaintext(plaintextBuf), key: passwordOrKey };
+      }
+
+      assertPassword(passwordOrKey);
+      const candidateIterations = [parsed.iterations];
+      if (parsed.iterations !== DEFAULT_KDF_ITERATIONS && parsed.iterations !== LEGACY_KDF_ITERATIONS) {
+        candidateIterations.push(DEFAULT_KDF_ITERATIONS, LEGACY_KDF_ITERATIONS);
+      }
+
+      let lastError;
+      for (const iterations of candidateIterations) {
+        const { key, rawB64 } = await deriveVaultKeyWithRaw(passwordOrKey, parsed.salt, iterations);
+        try {
+          const plaintextBuf = await decryptWithAadFallback(webCrypto, key, parsed.iv, parsed.combined, parsed.format);
+          return { vault: decodeVaultPlaintext(plaintextBuf), key, rawKeyB64: rawB64 };
+        } catch (err) {
+          if (!err || err.name !== "OperationError") throw err;
+          lastError = err;
+        }
+      }
+      throw lastError;
+    }
+
+    async function encryptVaultEnvelope(vault, key, kdfParams) {
+      if (!vault || typeof vault !== "object" || Array.isArray(vault)) {
+        throw new Error("Vault payload must be a JSON object");
+      }
+      assertCryptoKey(key);
+      if (!kdfParams || typeof kdfParams !== "object") throw new Error("Missing kdfParams for vault encryption");
+      if (kdfParams.algorithm !== KDF_ALGORITHM) throw new Error(`Unsupported KDF algorithm: ${kdfParams.algorithm}`);
+      assertSaltBytes(base64ToBytes(kdfParams.salt_base64));
+      assertValidIterations(kdfParams.iterations);
+
+      const webCrypto = getWebCrypto();
+      const enc = new TextEncoder();
+      const iv = randomBytes(GCM_IV_BYTES);
+      const plaintext = enc.encode(JSON.stringify(vault));
+      const aad = enc.encode(CURRENT_FORMAT_ID);
+
+      const encryptedBuf = await webCrypto.subtle.encrypt(
+        { name: "AES-GCM", iv, additionalData: aad, tagLength: 128 },
+        key,
+        plaintext
+      );
+      const combined = new Uint8Array(encryptedBuf);
+      const splitIdx = combined.length - GCM_TAG_BYTES;
+      const ciphertext = combined.subarray(0, splitIdx);
+      const tag = combined.subarray(splitIdx);
+
+      const lastModified =
+        typeof vault.updated_at === "number" && Number.isFinite(vault.updated_at)
+          ? Math.floor(vault.updated_at)
+          : Math.floor(Date.now() / 1000);
+      const itemCount = Array.isArray(vault.items) ? vault.items.length : 0;
+
+      return {
+        version: 1,
+        format: CURRENT_FORMAT_ID,
+        kdf: {
+          algorithm: KDF_ALGORITHM,
+          salt_base64: kdfParams.salt_base64,
+          iterations: kdfParams.iterations
+        },
+        cipher: {
+          algorithm: CIPHER_ALGORITHM,
+          iv_base64: bytesToBase64(iv),
+          tag_base64: bytesToBase64(tag)
+        },
+        ciphertext_base64: bytesToBase64(ciphertext),
+        meta: {
+          last_modified: lastModified,
+          item_count: itemCount
+        }
+      };
+    }
+
+    async function createEmptyEncryptedVault(password, iterations = DEFAULT_KDF_ITERATIONS) {
+      assertPassword(password);
+      assertValidIterations(iterations);
+      const vaultSalt = randomBytes(32);
+      const { key, rawB64 } = await deriveVaultKeyWithRaw(password, vaultSalt, iterations);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const vault = {
+        version: 1,
+        items: [],
+        folders: ["Personal", "Work", "Finance", "Social"],
+        created_at: nowSec,
+        updated_at: nowSec
+      };
+      const kdfParams = {
+        algorithm: KDF_ALGORITHM,
+        salt_base64: bytesToBase64(vaultSalt),
+        iterations
+      };
+      const envelope = await encryptVaultEnvelope(vault, key, kdfParams);
+      return { vault, envelope, key, rawKeyB64: rawB64 };
+    }
+
+    root.Au1Crypto = {
+      CURRENT_FORMAT_ID,
+      LEGACY_FORMAT_ID,
+      DEFAULT_KDF_ITERATIONS,
+      MIN_KDF_ITERATIONS,
+      MAX_KDF_ITERATIONS,
+      bytesToBase64,
+      base64ToBytes,
+      randomBytes,
+      deriveAuthProofBase64,
+      deriveVaultKeyWithRaw,
+      importVaultKeyFromB64,
+      decryptVaultEnvelope,
+      encryptVaultEnvelope,
+      createEmptyEncryptedVault
+    };
+  })(typeof globalThis !== "undefined" ? globalThis : window);
+
+  // ==============================================================================
   // ZERO-DEPENDENCY NATIVE QR CODE GENERATOR (Pure Vanilla JS)
   // ==============================================================================
   (function(global) {
@@ -5131,6 +5497,7 @@
     const it = vaultItems.find(i => i.id === id);
     if (it) {
       it.favorite = !it.favorite;
+      it.updated_at = Math.floor(Date.now() / 1000);
       saveVaultItems();
       renderVaultItems(document.getElementById("vaultSearchInput").value);
       renderItemDetail(id);
@@ -5142,6 +5509,7 @@
     const it = vaultItems.find(i => i.id === id);
     if (it) {
       it.archived = !it.archived;
+      it.updated_at = Math.floor(Date.now() / 1000);
       saveVaultItems();
       updateBadges();
       renderVaultItems(document.getElementById("vaultSearchInput").value);
@@ -5153,8 +5521,10 @@
   function softDeleteItem(id) {
     const it = vaultItems.find(i => i.id === id);
     if (it) {
+      const nowSec = Math.floor(Date.now() / 1000);
       it.trashed = true;
-      it.trashed_at = Date.now();
+      it.trashed_at = nowSec;
+      it.updated_at = nowSec;
       saveVaultItems();
       updateBadges();
       renderVaultItems(document.getElementById("vaultSearchInput").value);
@@ -5168,6 +5538,7 @@
     if (it) {
       it.trashed = false;
       delete it.trashed_at;
+      it.updated_at = Math.floor(Date.now() / 1000);
       saveVaultItems();
       updateBadges();
       renderVaultItems(document.getElementById("vaultSearchInput").value);
@@ -5308,11 +5679,12 @@
         document.getElementById("itemDetailPane").innerHTML = `<div style="margin:auto;text-align:center;color:var(--text-dim);font-size:13px;">Items permanently deleted</div>`;
       }
     } else {
-      const now = Date.now();
+      const nowSec = Math.floor(Date.now() / 1000);
       vaultItems.forEach(i => {
         if (idSet.has(i.id)) {
           i.trashed = true;
-          i.trashed_at = now;
+          i.trashed_at = nowSec;
+          i.updated_at = nowSec;
         }
       });
       if (idSet.has(activeItemId)) {
@@ -5320,21 +5692,7 @@
       }
     }
 
-    // Call server API if active session
-    const isTestOrPreview = new URLSearchParams(window.location.search).get("preview") === "1" || new URLSearchParams(window.location.search).get("test") === "1";
-    if (activeSessionToken && !isTestOrPreview) {
-      try {
-        await fetch("/api/vault/items/bulk-delete", {
-          method: "POST",
-          headers: getAuthHeaders(),
-          body: JSON.stringify({ item_ids: idsToDelete, permanent: isTrash })
-        });
-      } catch (e) {
-        saveVaultItems();
-      }
-    } else {
-      saveVaultItems();
-    }
+    await saveVaultItems();
 
     selectedItemIds.clear();
     updateBadges();
@@ -5349,28 +5707,17 @@
     const count = selectedItemIds.size;
     const idsToRestore = Array.from(selectedItemIds);
     const idSet = new Set(idsToRestore);
+    const nowSec = Math.floor(Date.now() / 1000);
 
     vaultItems.forEach(i => {
       if (idSet.has(i.id)) {
         i.trashed = false;
         delete i.trashed_at;
+        i.updated_at = nowSec;
       }
     });
 
-    const isTestOrPreview = new URLSearchParams(window.location.search).get("preview") === "1" || new URLSearchParams(window.location.search).get("test") === "1";
-    if (activeSessionToken && !isTestOrPreview) {
-      try {
-        await fetch("/api/vault/items/bulk-restore", {
-          method: "POST",
-          headers: getAuthHeaders(),
-          body: JSON.stringify({ item_ids: idsToRestore })
-        });
-      } catch (e) {
-        saveVaultItems();
-      }
-    } else {
-      saveVaultItems();
-    }
+    await saveVaultItems();
 
     selectedItemIds.clear();
     updateBadges();
@@ -5961,6 +6308,17 @@
   }
 
   let activeSessionToken = sessionStorage.getItem("au1_session_token") || null;
+  let activeVaultKey = null;
+  let activeVaultKeyB64 = sessionStorage.getItem("au1_vault_key_b64") || null;
+  let activeVaultEnvelope = null;
+  let activeVaultEtag = null;
+  let vaultCreatedAt = Math.floor(Date.now() / 1000);
+  let vaultExtraProps = {};
+  let pending2faTempToken = null;
+  let pending2faPassword = null;
+  let pending2faUsername = null;
+  let current2faSecret = "";
+  let vaultSaveChain = Promise.resolve(true);
 
   function getAuthHeaders(extra = {}) {
     const h = { "Content-Type": "application/json", ...extra };
@@ -5971,27 +6329,229 @@
     return h;
   }
 
-  async function saveVaultItems() {
-    try {
-      const res = await fetch("/api/vault/save", {
-        method: "POST",
-        headers: getAuthHeaders(),
-        body: JSON.stringify({ items: vaultItems, folders: userFolders })
-      });
-      if (res.status === 401) {
-        activeSessionToken = null;
-        sessionStorage.removeItem("au1_session_token");
-        setVaultLockedState(true);
-        showToast(currentLang === "th" ? "เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง" : "Session expired. Please sign in again to save changes.");
-        return false;
+  function clearClientVaultSession({ clearUsername = false } = {}) {
+    activeSessionToken = null;
+    activeVaultKey = null;
+    activeVaultKeyB64 = null;
+    activeVaultEnvelope = null;
+    activeVaultEtag = null;
+    pending2faTempToken = null;
+    pending2faPassword = null;
+    pending2faUsername = null;
+    vaultCreatedAt = Math.floor(Date.now() / 1000);
+    vaultExtraProps = {};
+    vaultItems = [];
+    userFolders = ["Personal", "Work", "Finance", "Social"];
+    activeItemId = null;
+    selectedItemIds.clear();
+    sessionStorage.removeItem("au1_session_token");
+    sessionStorage.removeItem("au1_vault_key_b64");
+    if (clearUsername) {
+      currentUsername = null;
+      sessionStorage.removeItem("au1_username");
+    }
+  }
+
+  function extractVaultExtraProps(vaultObj) {
+    const extra = {};
+    if (vaultObj && typeof vaultObj === "object") {
+      for (const k of Object.keys(vaultObj)) {
+        if (!["version", "items", "folders", "created_at", "updated_at"].includes(k)) {
+          extra[k] = vaultObj[k];
+        }
       }
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const errMsg = data.error || `Save failed (HTTP ${res.status})`;
-        showToast(currentLang === "th" ? `บันทึกไม่สำเร็จ: ${errMsg}` : `Error saving vault: ${errMsg}`);
-        return false;
+    }
+    return extra;
+  }
+
+  function hasKdfChanged(prevEnvelope, nextEnvelope) {
+    if (!prevEnvelope?.kdf || !nextEnvelope?.kdf) return false;
+    return (
+      prevEnvelope.kdf.salt_base64 !== nextEnvelope.kdf.salt_base64 ||
+      prevEnvelope.kdf.iterations !== nextEnvelope.kdf.iterations
+    );
+  }
+
+  function itemTimestampSec(item) {
+    return Math.max(Number(item?.updated_at) || 0, Number(item?.trashed_at) || 0);
+  }
+
+  function mergeVaultsLWW(localVault, remoteVault) {
+    const merged = Object.assign({}, localVault || {}, remoteVault || {});
+    merged.version = remoteVault?.version ?? localVault?.version ?? 1;
+    if (localVault?.created_at !== undefined && merged.created_at === undefined) {
+      merged.created_at = localVault.created_at;
+    }
+    const folderSet = new Set();
+    const mergedFolders = [];
+    for (const list of [remoteVault?.folders, localVault?.folders]) {
+      if (!Array.isArray(list)) continue;
+      for (const f of list) {
+        if (typeof f === "string" && !folderSet.has(f)) {
+          folderSet.add(f);
+          mergedFolders.push(f);
+        }
       }
+    }
+    if (mergedFolders.length > 0 || Array.isArray(remoteVault?.folders) || Array.isArray(localVault?.folders)) {
+      merged.folders = mergedFolders;
+    }
+    const byId = new Map();
+    const order = [];
+    for (const it of Array.isArray(remoteVault?.items) ? remoteVault.items : []) {
+      if (!it || !it.id) continue;
+      byId.set(it.id, JSON.parse(JSON.stringify(it)));
+      order.push(it.id);
+    }
+    for (const it of Array.isArray(localVault?.items) ? localVault.items : []) {
+      if (!it || !it.id) continue;
+      if (!byId.has(it.id)) {
+        byId.set(it.id, JSON.parse(JSON.stringify(it)));
+        order.push(it.id);
+      } else {
+        const remoteItem = byId.get(it.id);
+        if (itemTimestampSec(it) > itemTimestampSec(remoteItem)) {
+          byId.set(it.id, JSON.parse(JSON.stringify(it)));
+        }
+      }
+    }
+    merged.items = order.map(id => byId.get(id));
+    return merged;
+  }
+
+  function commitUnlockedClientVault({ token, username, vault, key, rawKeyB64, envelope, etag }) {
+    if (token) {
+      activeSessionToken = token;
+      sessionStorage.setItem("au1_session_token", token);
+    }
+    if (username) {
+      currentUsername = username;
+      sessionStorage.setItem("au1_username", username);
+    }
+    activeVaultKey = key;
+    if (rawKeyB64) {
+      activeVaultKeyB64 = rawKeyB64;
+      sessionStorage.setItem("au1_vault_key_b64", rawKeyB64);
+    }
+    activeVaultEnvelope = envelope;
+    activeVaultEtag = etag || null;
+    vaultCreatedAt = Number(vault?.created_at) || Math.floor(Date.now() / 1000);
+    vaultExtraProps = extractVaultExtraProps(vault);
+    vaultItems = Array.isArray(vault?.items) ? vault.items : [];
+    if (Array.isArray(vault?.folders) && vault.folders.length > 0) {
+      userFolders = vault.folders;
+    } else {
+      const fromItems = new Set(userFolders);
+      vaultItems.forEach(i => { if (i.folder) fromItems.add(i.folder); });
+      userFolders = Array.from(fromItems);
+    }
+  }
+
+  function buildVaultSnapshot() {
+    return {
+      ...vaultExtraProps,
+      version: 1,
+      items: JSON.parse(JSON.stringify(vaultItems)),
+      folders: JSON.parse(JSON.stringify(userFolders)),
+      created_at: vaultCreatedAt,
+      updated_at: Math.floor(Date.now() / 1000)
+    };
+  }
+
+  async function _performSaveVaultItems() {
+    const urlParams = new URLSearchParams(window.location.search);
+    if (urlParams.get("preview") === "1" || urlParams.get("test") === "1") {
       return true;
+    }
+    if (!activeSessionToken || !activeVaultKey) {
+      handleSessionUnauthorized();
+      return false;
+    }
+
+    const MAX_CONFLICT_RETRIES = 2;
+    let candidateVault = buildVaultSnapshot();
+    let workingEnvelope = activeVaultEnvelope;
+    let workingEtag = activeVaultEtag;
+
+    try {
+      for (let attempt = 0; attempt <= MAX_CONFLICT_RETRIES; attempt += 1) {
+        const kdfParams = workingEnvelope?.kdf || {
+          algorithm: "PBKDF2-HMAC-SHA256",
+          salt_base64: Au1Crypto.bytesToBase64(Au1Crypto.randomBytes(32)),
+          iterations: Au1Crypto.DEFAULT_KDF_ITERATIONS
+        };
+        const newEnvelope = await Au1Crypto.encryptVaultEnvelope(candidateVault, activeVaultKey, kdfParams);
+        const putPayload = { envelope: newEnvelope };
+        if (workingEtag) {
+          putPayload.expected_etag = workingEtag;
+        }
+
+        const res = await fetch("/api/vault/blob", {
+          method: "PUT",
+          headers: getAuthHeaders(),
+          body: JSON.stringify(putPayload)
+        });
+        if (res.status === 401) {
+          handleSessionUnauthorized();
+          return false;
+        }
+        if (res.status === 409) {
+          if (attempt >= MAX_CONFLICT_RETRIES) {
+            showToast(currentLang === "th" ? "เกิดข้อขัดแย้งระหว่างซิงก์ กรุณาลองใหม่" : "Sync conflict: vault modified concurrently. Please retry.");
+            return false;
+          }
+          const getRes = await fetch("/api/vault/blob", { headers: getAuthHeaders() });
+          if (getRes.status === 401) {
+            handleSessionUnauthorized();
+            return false;
+          }
+          const remoteData = await getRes.json().catch(() => ({}));
+          if (!getRes.ok || !remoteData.envelope) {
+            showToast(remoteData.error || "Failed to fetch latest vault during conflict merge");
+            return false;
+          }
+          if (hasKdfChanged(workingEnvelope, remoteData.envelope)) {
+            clearClientVaultSession();
+            setVaultLockedState(true);
+            renderUserBadge();
+            showToast("Vault encryption key changed remotely. Please sign in again.");
+            return false;
+          }
+          let decryptedRemote;
+          try {
+            decryptedRemote = await Au1Crypto.decryptVaultEnvelope(remoteData.envelope, activeVaultKey);
+          } catch (_) {
+            clearClientVaultSession();
+            setVaultLockedState(true);
+            renderUserBadge();
+            showToast("Vault encryption key changed remotely. Please sign in again.");
+            return false;
+          }
+          candidateVault = mergeVaultsLWW(candidateVault, decryptedRemote.vault);
+          vaultItems = Array.isArray(candidateVault.items) ? candidateVault.items : [];
+          if (Array.isArray(candidateVault.folders) && candidateVault.folders.length > 0) {
+            userFolders = candidateVault.folders;
+          }
+          workingEnvelope = remoteData.envelope;
+          workingEtag = remoteData.etag || null;
+          continue;
+        }
+
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.error) {
+          const errMsg = data.error || `Save failed (HTTP ${res.status})`;
+          showToast(currentLang === "th" ? `บันทึกไม่สำเร็จ: ${errMsg}` : `Error saving vault: ${errMsg}`);
+          return false;
+        }
+
+        activeVaultEnvelope = newEnvelope;
+        activeVaultEtag = data.etag || workingEtag;
+        updateBadges();
+        renderFoldersList();
+        renderVaultItems(document.getElementById("vaultSearchInput") ? document.getElementById("vaultSearchInput").value : "");
+        return true;
+      }
+      return false;
     } catch (e) {
       console.error("Save error:", e);
       showToast(currentLang === "th" ? "ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ได้ กรุณาลองใหม่" : "Network error while saving vault. Please try again.");
@@ -5999,38 +6559,49 @@
     }
   }
 
-  async function loadVaultItems() {
+  function saveVaultItems() {
+    vaultSaveChain = vaultSaveChain.then(_performSaveVaultItems, _performSaveVaultItems);
+    return vaultSaveChain;
+  }
+
+  async function loadVaultItems(passwordOrKey = activeVaultKey, usernameOverride = null) {
+    if (!activeSessionToken || !passwordOrKey) {
+      handleSessionUnauthorized();
+      return false;
+    }
     try {
-      const res = await fetch("/api/vault/items", {
+      const res = await fetch("/api/vault/blob", {
         headers: getAuthHeaders()
       });
       if (res.status === 401) {
-        activeSessionToken = null;
-        sessionStorage.removeItem("au1_session_token");
-        setVaultLockedState(true);
-        return;
+        handleSessionUnauthorized();
+        return false;
       }
-      if (res.ok) {
-        const data = await res.json();
-        vaultItems = data.items || [];
-        if (Array.isArray(data.folders) && data.folders.length > 0) {
-          userFolders = data.folders;
-        } else {
-          const fromItems = new Set(userFolders);
-          vaultItems.forEach(i => { if (i.folder) fromItems.add(i.folder); });
-          userFolders = Array.from(fromItems);
-        }
-        updateBadges();
-        renderFoldersList();
-        renderVaultItems();
-        if (vaultItems.length > 0 && !activeItemId) {
-          const first = vaultItems.find(i => !i.trashed && !i.archived) || vaultItems[0];
-          selectItem(first.id);
-        }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.envelope) {
+        throw new Error(data.error || "Failed to load encrypted vault blob");
       }
+      const decrypted = await Au1Crypto.decryptVaultEnvelope(data.envelope, passwordOrKey);
+      commitUnlockedClientVault({
+        token: activeSessionToken,
+        username: usernameOverride || currentUsername,
+        vault: decrypted.vault,
+        key: decrypted.key,
+        rawKeyB64: decrypted.rawKeyB64 || activeVaultKeyB64,
+        envelope: data.envelope,
+        etag: data.etag || null
+      });
+      updateBadges();
+      renderFoldersList();
+      renderVaultItems();
+      if (vaultItems.length > 0 && !activeItemId) {
+        const first = vaultItems.find(i => !i.trashed && !i.archived) || vaultItems[0];
+        selectItem(first.id);
+      }
+      return true;
     } catch (e) {
       console.error("Load vault items error:", e);
-      showToast(currentLang === "th" ? "โหลดข้อมูลคลังไม่สำเร็จ กรุณาลองใหม่" : "Failed to load vault items.");
+      return false;
     }
   }
 
@@ -6126,9 +6697,12 @@
   }
 
   function handleSessionUnauthorized() {
-    activeSessionToken = null;
-    sessionStorage.removeItem("au1_session_token");
+    clearClientVaultSession();
     setVaultLockedState(true);
+    renderUserBadge();
+    updateBadges();
+    renderFoldersList();
+    renderVaultItems();
     showToast(currentLang === "th" ? "เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง" : "Session expired. Please sign in again.");
   }
 
@@ -6457,39 +7031,26 @@
     try {
       const res = await fetch("/api/vault/status", { headers: getAuthHeaders() });
       const st = await res.json();
-      if (st.unlocked && activeSessionToken) {
-        const itemRes = await fetch("/api/vault/items", { headers: getAuthHeaders() });
-        if (itemRes.ok) {
-          setVaultLockedState(false);
-          const data = await itemRes.json();
-          if (data.username) {
-            currentUsername = data.username;
-            sessionStorage.setItem("au1_username", data.username);
+      const savedKeyB64 = sessionStorage.getItem("au1_vault_key_b64");
+      if (st.unlocked && activeSessionToken && savedKeyB64) {
+        try {
+          const importedKey = await Au1Crypto.importVaultKeyFromB64(savedKeyB64, false);
+          activeVaultKeyB64 = savedKeyB64;
+          const loadedOk = await loadVaultItems(importedKey, st.username || currentUsername);
+          if (loadedOk) {
+            setVaultLockedState(false);
+            renderUserBadge();
+            return;
           }
-          renderUserBadge();
-          vaultItems = data.items || [];
-          if (Array.isArray(data.folders) && data.folders.length > 0) {
-            userFolders = data.folders;
-          }
-          updateBadges();
-          renderFoldersList();
-          renderVaultItems();
-          if (vaultItems.length > 0 && !activeItemId) {
-            const first = vaultItems.find(i => !i.trashed && !i.archived) || vaultItems[0];
-            selectItem(first.id);
-          }
-          return;
-        } else if (itemRes.status === 401) {
-          activeSessionToken = null;
-          sessionStorage.removeItem("au1_session_token");
+        } catch (_) {
+          // Fall through to locked state on decrypt/import failure
         }
-      } else if (activeSessionToken) {
-        activeSessionToken = null;
-        sessionStorage.removeItem("au1_session_token");
       }
+      clearClientVaultSession();
       setVaultLockedState(true);
       renderUserBadge();
     } catch (e) {
+      clearClientVaultSession();
       setVaultLockedState(true);
       renderUserBadge();
     }
@@ -6615,6 +7176,7 @@
     const usernameInput = document.getElementById("authUsernameInput");
     const passInput = document.getElementById("masterPasswordInput");
     const confirmInput = document.getElementById("confirmPasswordInput");
+    const btnSubmit = document.getElementById("btnSubmitUnlock");
 
     const username = (usernameInput ? usernameInput.value : "").trim();
     const password = passInput ? passInput.value : "";
@@ -6625,8 +7187,8 @@
       showAuthError(msg, usernameInput);
       return;
     }
-    if (username.length < 3) {
-      const msg = currentLang === "th" ? "ชื่อผู้ใช้ต้องมีอย่างน้อย 3 ตัวอักษร" : "Username must be at least 3 characters";
+    if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(username)) {
+      const msg = currentLang === "th" ? "ชื่อผู้ใช้ต้องมี 3-32 ตัวอักษร (ตัวอักษร, ตัวเลข, _, -, .)" : "Username must be 3-32 characters (letters, numbers, _, -, .)";
       showAuthError(msg, usernameInput);
       return;
     }
@@ -6654,84 +7216,134 @@
         return;
       }
 
+      if (btnSubmit) btnSubmit.disabled = true;
       try {
-        const res = await fetch("/api/auth/register", {
+        const iterations = Au1Crypto.DEFAULT_KDF_ITERATIONS;
+        const authSaltB64 = Au1Crypto.bytesToBase64(Au1Crypto.randomBytes(32));
+        const authProofB64 = await Au1Crypto.deriveAuthProofBase64(password, authSaltB64, iterations);
+        const created = await Au1Crypto.createEmptyEncryptedVault(password, iterations);
+        if (passInput) passInput.value = "";
+        if (confirmInput) confirmInput.value = "";
+
+        const res = await fetch("/api/auth/zk/register", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ username, password })
+          body: JSON.stringify({
+            username,
+            auth_salt_base64: authSaltB64,
+            auth_proof_base64: authProofB64,
+            kdf_iterations: iterations,
+            envelope: created.envelope
+          })
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.error || "Registration failed");
 
-        activeSessionToken = data.token;
-        currentUsername = data.username;
-        sessionStorage.setItem("au1_session_token", data.token);
-        sessionStorage.setItem("au1_username", data.username);
+        const regUser = data.username || username;
+        commitUnlockedClientVault({
+          token: data.token || data.session_token,
+          username: regUser,
+          vault: created.vault,
+          key: created.key,
+          rawKeyB64: created.rawKeyB64,
+          envelope: created.envelope,
+          etag: data.etag || null
+        });
         setVaultLockedState(false);
         renderUserBadge();
-        await loadVaultItems();
-        showToast(currentLang === "th" ? `ยินดีต้อนรับคุณ ${data.username}! สร้างคลังสำเร็จ` : `Welcome ${data.username}! Vault created`);
+        updateBadges();
+        renderFoldersList();
+        renderVaultItems();
+        if (typeof checkPendingImportFromSend === "function") checkPendingImportFromSend();
+        showToast(currentLang === "th" ? `ยินดีต้อนรับคุณ ${regUser}! สร้างคลังสำเร็จ` : `Welcome ${regUser}! Vault created`);
       } catch (ex) {
         showAuthError(ex.message, usernameInput);
+      } finally {
+        if (btnSubmit) btnSubmit.disabled = false;
       }
     } else {
-      // Login mode
+      // Zero-Knowledge Login Mode (prelogin -> zk/login -> GET /api/vault/blob)
+      if (btnSubmit) btnSubmit.disabled = true;
       try {
-        const res = await fetch("/api/auth/login", {
+        const preRes = await fetch("/api/auth/zk/prelogin", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ username, password })
+          body: JSON.stringify({ username })
         });
-        const data = await res.json();
-        if (!res.ok) {
-          // If 401 and user does not exist, check if legacy single-user unlock applies
-          if (res.status === 401) {
-            const legacyRes = await fetch("/api/vault/unlock", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ username, password })
-            });
-            const legData = await legacyRes.json();
-            if (legacyRes.ok && legData.token) {
-              activeSessionToken = legData.token;
-              currentUsername = legData.username || username;
-              sessionStorage.setItem("au1_session_token", legData.token);
-              sessionStorage.setItem("au1_username", currentUsername);
-              setVaultLockedState(false);
-              renderUserBadge();
-              await loadVaultItems();
-              showToast(currentLang === "th" ? "เข้าสู่ระบบสำเร็จ" : "Signed In");
-              return;
-            }
+        const preData = await preRes.json().catch(() => ({}));
+        if (!preRes.ok || preData.error) {
+          throw new Error(preData.error || "Pre-login failed");
+        }
+
+        async function completePasswordUnlock(data, unlockPassword, fallbackUsername, isLegacyUpgrade = false) {
+          if (data.requires_2fa) {
+            pending2faTempToken = data.temp_token;
+            pending2faPassword = unlockPassword;
+            pending2faUsername = data.username || fallbackUsername;
+            show2faPrompt();
+            return;
           }
-          throw new Error(data.error || (currentLang === "th" ? "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง" : "Invalid username or password"));
+          activeSessionToken = data.token || data.session_token;
+          const resolvedUser = data.username || fallbackUsername;
+          const loadedOk = await loadVaultItems(unlockPassword, resolvedUser);
+          if (!loadedOk) {
+            clearClientVaultSession();
+            throw new Error("Incorrect master password or corrupted vault envelope");
+          }
+          setVaultLockedState(false);
+          renderUserBadge();
+          if (typeof checkPendingImportFromSend === "function") checkPendingImportFromSend();
+          const msg = isLegacyUpgrade
+            ? (currentLang === "th" ? `อัปเกรดบัญชีเป็น E2EE และเข้าสู่ระบบแล้ว (${resolvedUser})` : `Account upgraded to E2EE! Welcome back, ${resolvedUser}`)
+            : (currentLang === "th" ? `ยินดีต้อนรับกลับคุณ ${resolvedUser}` : `Welcome back, ${resolvedUser}!`);
+          showToast(msg);
         }
 
-        // Check if 2FA verification is required
-        if (data.requires_2fa) {
-          pending2faTempToken = data.temp_token;
-          show2faPrompt();
-          return;
-        }
+        if (preData.mode === "zk") {
+          if (!preData.auth_salt_base64) {
+            throw new Error("Server response missing auth_salt_base64");
+          }
+          const iterations = Number(preData.kdf_iterations) || Au1Crypto.DEFAULT_KDF_ITERATIONS;
+          const authProofB64 = await Au1Crypto.deriveAuthProofBase64(password, preData.auth_salt_base64, iterations);
+          if (passInput) passInput.value = "";
 
-        activeSessionToken = data.token;
-        currentUsername = data.username;
-        sessionStorage.setItem("au1_session_token", data.token);
-        sessionStorage.setItem("au1_username", data.username);
-        setVaultLockedState(false);
-        renderUserBadge();
-        await loadVaultItems();
-        showToast(currentLang === "th" ? `ยินดีต้อนรับกลับคุณ ${data.username}` : `Welcome back, ${data.username}!`);
+          const res = await fetch("/api/auth/zk/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ username, auth_proof_base64: authProofB64 })
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            throw new Error(data.error || (currentLang === "th" ? "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง" : "Invalid username or password"));
+          }
+          await completePasswordUnlock(data, password, username, false);
+        } else if (preData.mode === "legacy_upgrade_required") {
+          // One-time legacy account migration only when explicitly signaled by prelogin
+          const res = await fetch("/api/auth/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ username, password })
+          });
+          const data = await res.json().catch(() => ({}));
+          if (passInput) passInput.value = "";
+          if (!res.ok) {
+            throw new Error(data.error || (currentLang === "th" ? "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง" : "Invalid username or password"));
+          }
+          await completePasswordUnlock(data, password, username, true);
+        } else {
+          if (passInput) passInput.value = "";
+          throw new Error("Unsupported authentication mode from server");
+        }
       } catch (ex) {
+        if (passInput) passInput.value = "";
         showAuthError(ex.message, passInput);
+      } finally {
+        if (btnSubmit) btnSubmit.disabled = false;
       }
     }
   }
 
   // Two-Factor Authentication (2FA) State & Functions
-  let pending2faTempToken = null;
-  let current2faSecret = "";
-
   function show2faPrompt() {
     const stdContainer = document.getElementById("authStandardContainer");
     const prmptContainer = document.getElementById("auth2faPromptContainer");
@@ -6752,6 +7364,8 @@
 
   function cancel2faPrompt() {
     pending2faTempToken = null;
+    pending2faPassword = null;
+    pending2faUsername = null;
     const stdContainer = document.getElementById("authStandardContainer");
     const prmptContainer = document.getElementById("auth2faPromptContainer");
     const codeInput = document.getElementById("auth2faCodeInput");
@@ -6803,22 +7417,40 @@
     }
 
     try {
+      const unlockPassword = pending2faPassword;
+      if (!pending2faTempToken || !unlockPassword) {
+        throw new Error("2FA session expired. Please sign in again.");
+      }
+
       const res = await fetch("/api/auth/2fa/verify", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ temp_token: pending2faTempToken, totp_code: code })
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || (currentLang === "th" ? "รหัส 2FA ไม่ถูกต้อง กรุณาลองใหม่" : "Invalid 2FA code"));
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 429 || (data.error && data.error.toLowerCase().includes("expired"))) {
+          pending2faTempToken = null;
+          pending2faPassword = null;
+          pending2faUsername = null;
+        }
+        throw new Error(data.error || (currentLang === "th" ? "รหัส 2FA ไม่ถูกต้อง กรุณาลองใหม่" : "Invalid 2FA code"));
+      }
 
-      activeSessionToken = data.token;
-      currentUsername = data.username;
-      sessionStorage.setItem("au1_session_token", data.token);
-      sessionStorage.setItem("au1_username", data.username);
+      activeSessionToken = data.token || data.session_token;
+      const resolvedUser = data.username || pending2faUsername;
+      const loadedOk = await loadVaultItems(unlockPassword, resolvedUser);
+      pending2faPassword = null;
+      pending2faTempToken = null;
+      pending2faUsername = null;
+      if (!loadedOk) {
+        clearClientVaultSession();
+        throw new Error("Failed to decrypt vault after 2FA verification");
+      }
       setVaultLockedState(false);
       renderUserBadge();
-      await loadVaultItems();
       cancel2faPrompt();
+      if (typeof checkPendingImportFromSend === "function") checkPendingImportFromSend();
       showToast(currentLang === "th" ? "ยืนยัน 2FA สำเร็จ เข้าสู่ระบบเรียบร้อย" : "2FA verified! Signed in successfully");
     } catch (ex) {
       if (errEl) {
@@ -6998,14 +7630,12 @@
         headers: getAuthHeaders()
       });
     } catch (_) {}
-    sessionStorage.removeItem("au1_session_token");
-    sessionStorage.removeItem("au1_username");
-    activeSessionToken = null;
-    currentUsername = null;
-    vaultItems = [];
-    userFolders = ["Personal", "Work", "Finance", "Social"];
+    clearClientVaultSession({ clearUsername: true });
     setVaultLockedState(true);
     renderUserBadge();
+    updateBadges();
+    renderFoldersList();
+    renderVaultItems();
     switchAuthTab("login");
     showToast(currentLang === "th" ? "ออกจากระบบแล้ว" : "Signed out");
   }
@@ -7015,9 +7645,12 @@
     try {
       await fetch("/api/vault/lock", { method: "POST", headers: getAuthHeaders() });
     } catch (_) {}
-    activeSessionToken = null;
-    sessionStorage.removeItem("au1_session_token");
+    clearClientVaultSession();
     setVaultLockedState(true);
+    renderUserBadge();
+    updateBadges();
+    renderFoldersList();
+    renderVaultItems();
     showToast("Vault Locked");
   }
 
