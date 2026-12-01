@@ -1063,6 +1063,67 @@ async function main() {
       await pageCdp.waitFor('document.getElementById("u").value === "tfa_rec_user" && document.getElementById("p").value === "ValidPass!302"');
     });
 
+    // --------------------------------------------------------------------------
+    // Scenario 7: Create ZK Account with Recovery Key — Duplicate Username 409 & Retry
+    // --------------------------------------------------------------------------
+    await test("CDP Scenario 7: Create ZK Account with Recovery Key duplicate username shows clear error & retry with fresh username succeeds", async () => {
+      await popupCdp.send("Page.bringToFront");
+      await popupCdp.eval("window.location.reload()");
+      await popupCdp.waitFor('!document.body.classList.contains("vault-locked") && document.getElementById("btnQuickLock")');
+      await popupCdp.clickSelector("#btnQuickLock");
+      await popupCdp.waitFor('document.body.classList.contains("vault-locked")');
+      await browser.swCdp.waitFor('(async () => !(await chrome.storage.session.get("vaultKeyB64")).vaultKeyB64)()');
+
+      muProxy.clear();
+      const dupPass = "CdpDupRegMaster!2026";
+      await popupCdp.clickSelector("#btnToggleAuthMode");
+      await popupCdp.clickSelector("#popupRegWithRecoveryChk");
+      await popupCdp.waitFor('(document.getElementById("popupRegRecoveryDisplay")?.value || "").startsWith("au1rk1_")');
+      const regRecKey = await popupCdp.eval('document.getElementById("popupRegRecoveryDisplay").value');
+      await popupCdp.clickSelector("#popupRegRecoverySavedChk");
+      await popupCdp.typeIntoSelector("#popupRegRecoveryVerifyInput", regRecKey);
+
+      // (a) Duplicate username (case-variant of existing cdp_alice) -> 409 username_taken
+      await popupCdp.typeIntoSelector("#popupUsername", "CDP_Alice");
+      await popupCdp.typeIntoSelector("#popupMasterPass", dupPass);
+      await popupCdp.typeIntoSelector("#popupConfirmPass", dupPass);
+      await popupCdp.clickSelector("#btnPopupUnlock");
+
+      await popupCdp.waitFor('document.getElementById("popupUnlockError").style.display === "block"');
+      const dupUiState = await popupCdp.eval(`({
+        err: document.getElementById("popupUnlockError").textContent,
+        legacyVisible: document.getElementById("legacyUpgradeBox").style.display,
+        pw: document.getElementById("popupMasterPass").value,
+        cpw: document.getElementById("popupConfirmPass").value,
+        rver: document.getElementById("popupRegRecoveryVerifyInput").value
+      })`);
+      assert.ok(dupUiState.err.includes("CDP_Alice"), `Expected username in error, got: ${dupUiState.err}`);
+      assert.match(dupUiState.err, /already taken/i);
+      assert.equal(dupUiState.err.includes("Unable to process recovery request"), false);
+      assert.equal(dupUiState.legacyVisible, "block");
+      assert.equal(dupUiState.pw, dupPass, "Popup must preserve master password on duplicate-username 409");
+      assert.equal(dupUiState.cpw, dupPass, "Popup must preserve confirm password on duplicate-username 409");
+      assert.equal(dupUiState.rver, regRecKey, "Popup must preserve Recovery Key verification on duplicate-username 409");
+
+      // (b) Edit ONLY username to fresh name with SAME Recovery Key -> immediately succeeds 200 & unlocks
+      await popupCdp.typeIntoSelector("#popupUsername", "cdp_fresh_rec");
+      await popupCdp.clickSelector("#btnPopupUnlock");
+      await popupCdp.waitFor('!document.body.classList.contains("vault-locked")');
+
+      const regRequests = muProxy.captured.filter(r => r.method === "POST" && r.url === "/api/auth/zk/register");
+      assert.equal(regRequests.length, 2);
+      assert.equal(regRequests[0].statusCode, 409);
+      assert.equal(JSON.parse(regRequests[0].respText).code, "username_taken");
+      assert.equal(regRequests[1].statusCode, 200);
+      const okBody = JSON.parse(regRequests[1].respText);
+      assert.equal(okBody.recovery_enrolled, true);
+      assert.equal(okBody.recovery_generation, 1);
+
+      const clearedAfterRetry = await popupCdp.eval('document.getElementById("popupMasterPass").value === "" && document.getElementById("popupConfirmPass").value === "" && document.getElementById("popupRegRecoveryVerifyInput").value === ""');
+      assert.equal(clearedAfterRetry, true);
+      assertZeroLeaks(muProxy.captured, [dupPass, regRecKey], "Scenario 7");
+    });
+
     assert.deepEqual(browser.swCdp.exceptions, [], `SW uncaught exceptions: ${browser.swCdp.exceptions.join("; ")}`);
     assert.deepEqual(browser.swCdp.consoleErrors, [], `SW console errors: ${browser.swCdp.consoleErrors.join("; ")}`);
     assertZeroLeaks(muProxy.captured, [alicePass, user1faPass, "ValidPass!302", "SpaSecret!2026", "NeverSecret!2026"], "All scenarios");

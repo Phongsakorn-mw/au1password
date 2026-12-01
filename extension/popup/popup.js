@@ -198,6 +198,7 @@ const EXT_I18N = {
     err_enter_pw: "Please enter a master password",
     err_enter_username: "Please enter your username",
     err_create_failed: "Account creation failed",
+    err_username_taken: "Username '{username}' is already taken. Switch to Unlock if this is your account, use Migrate Legacy Vault if created before E2EE, or choose another username.",
     prompt_2fa_unlock: "2FA enabled: enter your 6-digit Authenticator code and press Unlock.",
     err_legacy_upgrade: "This account hasn't enabled Zero-Knowledge extension auth yet. Use Migrate Legacy Vault on the Web Vault to migrate offline, then unlock here.",
     migrate_legacy_link: "Migrate Legacy Vault",
@@ -418,6 +419,7 @@ const EXT_I18N = {
     err_enter_pw: "กรุณากรอกรหัสผ่านหลัก",
     err_enter_username: "กรุณากรอกชื่อผู้ใช้",
     err_create_failed: "สร้างบัญชีไม่สำเร็จ",
+    err_username_taken: "ชื่อผู้ใช้ '{username}' ถูกใช้งานแล้ว หากเป็นบัญชีของคุณให้สลับไปหน้าปลดล็อก หากเป็นบัญชีรุ่นเก่าให้ใช้เมนูย้ายข้อมูลคลังแบบออฟไลน์ หรือเลือกชื่อผู้ใช้ใหม่",
     prompt_2fa_unlock: "เปิดใช้ 2FA อยู่: กรอกรหัส Authenticator 6 หลักแล้วกดปลดล็อก",
     err_legacy_upgrade: "บัญชีนี้ยังไม่ได้เปิดใช้การยืนยันตัวตนแบบ Zero-Knowledge กรุณาใช้เมนู ย้ายข้อมูลคลังรุ่นเก่าแบบออฟไลน์ บนหน้าเว็บแอป",
     migrate_legacy_link: "ย้ายข้อมูลคลังรุ่นเก่าแบบออฟไลน์",
@@ -2280,8 +2282,6 @@ function handlePopupUnlock(e) {
         popupAuthInFlight = false;
         btnUnlock.textContent = extT("create_btn");
         btnUnlock.disabled = false;
-        if (passInput) passInput.value = "";
-        if (confirmInput) confirmInput.value = "";
 
         const runtimeErr = chrome.runtime.lastError;
         if (!runtimeErr && res && res.unsupported_zk_server) {
@@ -2291,7 +2291,20 @@ function handlePopupUnlock(e) {
           );
           return;
         }
+        if (!runtimeErr && res && (res.username_taken || res.code === "username_taken")) {
+          const takenName = res.username || username;
+          showUnlockError(
+            extT("err_username_taken", { username: takenName }),
+            { legacyServerUrl: res.serverUrl || currentConfiguredServerUrl }
+          );
+          userInput?.classList.add("input-error");
+          userInput?.focus();
+          userInput?.select?.();
+          return;
+        }
         if (!runtimeErr && res && res.success) {
+          if (passInput) passInput.value = "";
+          if (confirmInput) confirmInput.value = "";
           resetPopupRegRecoveryUi();
           authMode = "unlock";
           resetUnlockFormChrome();
@@ -3192,9 +3205,18 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // Master password unlock form
+  const popupUsername = document.getElementById("popupUsername");
   const popupMasterPass = document.getElementById("popupMasterPass");
   const popupConfirmPass = document.getElementById("popupConfirmPass");
   document.getElementById("popupUnlockForm").addEventListener("submit", handlePopupUnlock);
+  window.addEventListener("pagehide", clearSensitiveAuthInputs);
+  window.addEventListener("unload", clearSensitiveAuthInputs);
+  if (popupUsername) {
+    popupUsername.addEventListener("input", () => {
+      popupUsername.classList.remove("input-error");
+      hideUnlockNotices();
+    });
+  }
   if (popupMasterPass) {
     popupMasterPass.addEventListener("input", () => {
       popupMasterPass.classList.remove("input-error");

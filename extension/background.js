@@ -1212,6 +1212,17 @@ async function handleZkRegister(serverUrl, request) {
       return unsupportedZkResponse(serverUrl);
     }
     const data = await readJsonSafe(res);
+    if (res.status === 409 && (data.code === "username_taken" || /already taken|already exists/i.test(data.error || ""))) {
+      return {
+        success: false,
+        status: 409,
+        code: "username_taken",
+        username_taken: true,
+        username,
+        error: data.error || `Username '${username}' is already taken`,
+        serverUrl
+      };
+    }
     if (!res.ok || data.error) {
       throw new Error(data.error || "Account registration failed");
     }

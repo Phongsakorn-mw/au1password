@@ -466,6 +466,7 @@ function createPopupHarness({
     subtle: webcrypto.subtle
   };
 
+  const winListeners = {};
   const windowMock = {
     location: { search: locationSearch },
     chrome: {
@@ -499,7 +500,10 @@ function createPopupHarness({
     open(url, target, features) {
       openedUrls.push({ url, target, features });
     },
-    addEventListener() {},
+    addEventListener(type, fn) {
+      if (!winListeners[type]) winListeners[type] = [];
+      winListeners[type].push(fn);
+    },
     updateAccountUI: null
   };
 
@@ -548,6 +552,9 @@ function createPopupHarness({
     openedUrls,
     clipboardWrites,
     localData,
+    dispatchWindowEvent(type) {
+      for (const fn of winListeners[type] || []) fn({ type });
+    },
     setRuntimeLastError(err) { runtimeLastError = err; },
     setSendMessageResponder(fn) { sendMessageResponder = fn; },
     getMathRandomCalls: () => mathRandomCalls,
@@ -2789,6 +2796,9 @@ async function main() {
       for (const k of enKeys) {
         assert.ok(typeof dict.en[k] === "string" && dict.en[k].length > 0, `${name}.en.${k} must be non-empty string`);
         assert.ok(typeof dict.th[k] === "string" && dict.th[k].length > 0, `${name}.th.${k} must be non-empty string`);
+        const enPlaceholders = (dict.en[k].match(/\{[a-zA-Z0-9_]+\}/g) || []).sort();
+        const thPlaceholders = (dict.th[k].match(/\{[a-zA-Z0-9_]+\}/g) || []).sort();
+        assert.deepEqual(enPlaceholders, thPlaceholders, `${name}.${k} en/th placeholder mismatch`);
       }
     }
 
@@ -3660,6 +3670,220 @@ async function main() {
       tab: { id: 88, windowId: 12, url: "https://app.example/login" }
     })).resp;
     assert.equal(spoofOpenRes.success, false);
+  });
+
+  await test("background & popup: duplicate-username zk/register with Recovery Key returns username_taken in EN/TH, preserves passwords/Recovery Key, and retry with fresh username succeeds", async () => {
+    const takenUsername = "existing_alice";
+    const freshUsername = "fresh_alice_2";
+    const regPassword = "StrongRegisterPw!2026";
+    const issuedChallenges = [];
+    const registerCalls = [];
+
+    const bg = createBackgroundHarness({ localStore: { serverUrl: "https://au1password.onrender.com" } });
+    bg.setFetch(async (url, opts = {}) => {
+      const bodyStr = typeof opts.body === "string" ? opts.body : "";
+      const body = bodyStr ? JSON.parse(bodyStr) : {};
+      if (url.endsWith("/api/vault/status")) {
+        return { ok: true, status: 200, json: async () => ({ exists: true, user_count: 1, mode: "multi_user", zk_supported: true, unlocked: false }) };
+      }
+      if (url.endsWith("/api/auth/zk/registration-challenge")) {
+        const ch = {
+          purpose: "registration",
+          account_id: Au1Crypto.randomUuid(),
+          challenge_id: Au1Crypto.randomUuid(),
+          subject: String(body.username || "").trim().toLowerCase(),
+          consumed: false
+        };
+        issuedChallenges.push(ch);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            purpose: "registration",
+            account_id: ch.account_id,
+            challenge_id: ch.challenge_id,
+            nonce_base64url: "nonce_test"
+          })
+        };
+      }
+      if (url.endsWith("/api/auth/zk/register")) {
+        registerCalls.push(body);
+        if (String(body.username || "").toLowerCase() === takenUsername.toLowerCase()) {
+          return {
+            ok: false,
+            status: 409,
+            json: async () => ({
+              error: `Username '${body.username}' is already taken`,
+              code: "username_taken"
+            })
+          };
+        }
+        const ch = issuedChallenges.find(c => c.challenge_id === body.registration_challenge_id && c.account_id === body.account_id);
+        if (!ch || ch.consumed || ch.subject !== String(body.username || "").toLowerCase()) {
+          return { ok: false, status: 409, json: async () => ({ error: "Unable to process recovery request" }) };
+        }
+        ch.consumed = true;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            token: "tok_reg_fresh_1",
+            username: body.username,
+            account_id: body.account_id,
+            etag: "etag_fresh_1",
+            recovery_generation: 1,
+            recovery_enrolled: true
+          })
+        };
+      }
+      if (url.endsWith("/api/sync/status")) {
+        return { ok: true, status: 200, json: async () => ({ active_provider: "local" }) };
+      }
+      if (url.endsWith("/api/recovery/state")) {
+        return { ok: true, status: 200, json: async () => ({ success: true, recovery_enrolled: true, recovery_generation: 1, backup_active: false, backup_remaining_count: 0 }) };
+      }
+      if (url.endsWith("/api/auth/2fa/status")) {
+        return { ok: true, status: 200, json: async () => ({ enabled: false }) };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    // 1. Direct background register with Recovery Key against duplicate username -> structured username_taken
+    const kp = await Au1Crypto.generateRecoveryKeyPair();
+    if (kp.scalarBytes) kp.scalarBytes.fill(0);
+    const dupBgRes = (await bg.sendMessage({
+      action: "register",
+      username: takenUsername,
+      password: regPassword,
+      confirmPassword: regPassword,
+      recoveryKeyString: kp.recoveryKeyString
+    })).resp;
+    assert.equal(dupBgRes.success, false);
+    assert.equal(dupBgRes.status, 409);
+    assert.equal(dupBgRes.code, "username_taken");
+    assert.equal(dupBgRes.username_taken, true);
+    assert.equal(dupBgRes.username, takenUsername);
+    assert.equal(dupBgRes.error.includes("Unable to process recovery request"), false);
+
+    // 2. Generic recovery challenge conflict 409 must NOT be labeled username_taken
+    const bgConflict = createBackgroundHarness({ localStore: { serverUrl: "https://au1password.onrender.com" } });
+    bgConflict.setFetch(async (url) => {
+      if (url.endsWith("/api/auth/zk/register")) {
+        return { ok: false, status: 409, json: async () => ({ error: "Unable to process recovery request" }) };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+    const generic409 = (await bgConflict.sendMessage({
+      action: "register",
+      username: "any_new_user",
+      password: regPassword,
+      confirmPassword: regPassword
+    })).resp;
+    assert.equal(generic409.success, false);
+    assert.equal(Boolean(generic409.username_taken), false);
+    assert.equal(generic409.error, "Unable to process recovery request");
+
+    // 3. Full Popup -> Background -> Fetch flow: EN + TH duplicate error, password & Recovery Key preserved, edit username -> succeeds on next click
+    const pop = createPopupHarness();
+    let pendingReplyResolve = null;
+    const armReply = (action) => new Promise(resolve => { pendingReplyResolve = { action, resolve }; });
+    pop.setSendMessageResponder((msg, cb) => {
+      bg.sendMessage(msg).then(({ resp }) => {
+        cb(resp);
+        if (pendingReplyResolve && pendingReplyResolve.action === msg.action) {
+          const r = pendingReplyResolve.resolve;
+          pendingReplyResolve = null;
+          r(resp);
+        }
+      }).catch(err => {
+        cb({ success: false, error: err.message });
+        if (pendingReplyResolve && pendingReplyResolve.action === msg.action) {
+          const r = pendingReplyResolve.resolve;
+          pendingReplyResolve = null;
+          r({ success: false, error: err.message });
+        }
+      });
+    });
+    pop.sandbox.loadVaultData();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    pop.sandbox.setAuthMode("register");
+
+    const recChk = pop.getEl("popupRegWithRecoveryChk");
+    recChk.checked = true;
+    const waitKeyGen = armReply("generateRecoveryKeyPair");
+    recChk.dispatchEvent({ type: "change", target: recChk });
+    await waitKeyGen;
+    const generatedKey = pop.getEl("popupRegRecoveryDisplay").value;
+    assert.ok(generatedKey.startsWith("au1rk1_"), "Expected generated Recovery Key in popup");
+    pop.getEl("popupRegRecoverySavedChk").checked = true;
+    pop.getEl("popupRegRecoveryVerifyInput").value = generatedKey;
+
+    // Submit duplicate username in EN
+    pop.sandbox.setPopupLanguage("en");
+    pop.getEl("popupUsername").value = takenUsername;
+    pop.getEl("popupMasterPass").value = regPassword;
+    pop.getEl("popupConfirmPass").value = regPassword;
+    const waitEnDup = armReply("register");
+    pop.sandbox.handlePopupUnlock({ preventDefault() {} });
+    await waitEnDup;
+
+    const errEn = pop.getEl("popupUnlockError").textContent;
+    assert.ok(errEn.includes(takenUsername), `EN error must mention username, got: ${errEn}`);
+    assert.match(errEn, /already taken/i);
+    assert.equal(errEn.includes("Unable to process recovery request"), false);
+    assert.equal(pop.getEl("legacyUpgradeBox").style.display, "block");
+    assert.equal(pop.getEl("linkLegacyUpgrade").href, "https://au1password.onrender.com/?action=migrate-legacy");
+    assert.equal(pop.getEl("popupUsername").classList.contains("input-error"), true);
+    assert.equal(pop.getEl("popupMasterPass").value, regPassword, "Must preserve password on username_taken failure");
+    assert.equal(pop.getEl("popupConfirmPass").value, regPassword, "Must preserve confirm password on username_taken failure");
+    assert.equal(pop.getEl("popupRegRecoveryVerifyInput").value, generatedKey, "Must preserve Recovery Key verification on username_taken");
+
+    // Submit duplicate username in TH
+    pop.sandbox.setPopupLanguage("th");
+    const waitThDup = armReply("register");
+    pop.sandbox.handlePopupUnlock({ preventDefault() {} });
+    await waitThDup;
+    const errTh = pop.getEl("popupUnlockError").textContent;
+    assert.ok(errTh.includes(takenUsername) && errTh.includes("ถูกใช้งานแล้ว"), `Expected Thai username_taken message, got: ${errTh}`);
+    assert.equal(errTh.includes("Unable to process recovery request"), false);
+
+    // Edit ONLY username (keep same Recovery Key and passwords) and click Create Account -> succeeds
+    pop.sandbox.setPopupLanguage("en");
+    pop.getEl("popupUsername").value = freshUsername;
+    pop.getEl("popupUsername").dispatchEvent({ type: "input" });
+    assert.equal(pop.getEl("popupUsername").classList.contains("input-error"), false);
+    assert.equal(pop.getEl("popupUnlockError").style.display, "none");
+
+    const waitFreshOk = armReply("register");
+    pop.sandbox.handlePopupUnlock({ preventDefault() {} });
+    await waitFreshOk;
+    await new Promise(resolve => setTimeout(resolve, 30));
+
+    assert.equal(pop.bodyEl.classList.contains("vault-locked"), false, "Retry with fresh username + same Recovery Key must unlock vault");
+    assert.equal(pop.getEl("popupMasterPass").value, "", "Successful register must wipe password input");
+    assert.equal(pop.getEl("popupConfirmPass").value, "", "Successful register must wipe confirm password input");
+    assert.equal(pop.getEl("popupRegRecoveryVerifyInput").value, "", "Successful register must wipe recovery key verify input");
+    assert.equal(issuedChallenges.filter(c => c.subject === freshUsername).length, 1, "Retry must fetch fresh registration-challenge for new username");
+
+    // 4. Pagehide/unload and mode switch wipe preserved passwords after failed register
+    const popWipe = createPopupHarness();
+    popWipe.setSendMessageResponder((msg, cb) => {
+      if (msg.action === "register") {
+        return cb({ success: false, status: 409, code: "username_taken", username_taken: true, username: takenUsername, error: "taken" });
+      }
+      cb({ success: false });
+    });
+    popWipe.sandbox.setAuthMode("register");
+    popWipe.getEl("popupUsername").value = takenUsername;
+    popWipe.getEl("popupMasterPass").value = regPassword;
+    popWipe.getEl("popupConfirmPass").value = regPassword;
+    popWipe.sandbox.handlePopupUnlock({ preventDefault() {} });
+    assert.equal(popWipe.getEl("popupMasterPass").value, regPassword);
+    popWipe.dispatchWindowEvent("pagehide");
+    assert.equal(popWipe.getEl("popupMasterPass").value, "", "pagehide must wipe preserved password");
+    assert.equal(popWipe.getEl("popupConfirmPass").value, "", "pagehide must wipe preserved confirm password");
   });
 
   console.log(`\nExtension Runtime QA Summary: ${passed} passed, ${failed} failed`);

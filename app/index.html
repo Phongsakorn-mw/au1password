@@ -5202,6 +5202,7 @@
       signup_recovery_saved: "I saved this Recovery Key safely.",
       signup_recovery_verify_ph: "Paste Recovery Key to confirm (au1rk1_...)",
       signup_pw_min12: "Master password must be at least 12 characters",
+      signup_username_taken: "Username '{username}' is already taken. Switch to Sign In if this is your account, use Migrate Legacy Vault if created before E2EE, or choose another username.",
       signup_recovery_confirm_err: "Please confirm you saved your Recovery Key and paste it into the verification box.",
       twofa_prompt_title: "2FA Verification",
       twofa_prompt_sub: "Enter 6-digit code from your Authenticator app.",
@@ -5403,7 +5404,7 @@
       legacy_mig_submit_btn: "Create ZK Account & Upload Vault",
       legacy_mig_submitting_btn: "Encrypting & Uploading…",
       legacy_mig_retry_upload_btn: "Retry Encrypted Upload",
-      legacy_mig_conflict_409: "This username is already taken or still reserved by a legacy account on this server. Choose a new username (e.g. name_zk) or ask your administrator to archive the old legacy record.",
+      legacy_mig_conflict_409: "Username '{username}' is already taken or still reserved by a legacy account on this server. Choose a new username (e.g. name_zk) or ask your administrator to archive the old legacy record.",
       legacy_mig_upload_retry_err: "Account registered, but encrypted vault upload failed ({err}). Your migrated vault is safely preserved in memory—click Retry Encrypted Upload.",
       legacy_mig_success_toast: "Legacy vault migrated locally ({count} items) to {username}!",
       legacy_mig_loaded_bundle: "Verified SHA-256 export bundle ({format}) — ready for offline decryption.",
@@ -5557,6 +5558,7 @@
       signup_recovery_saved: "ฉันได้บันทึก Recovery Key นี้ไว้อย่างปลอดภัยแล้ว",
       signup_recovery_verify_ph: "วาง Recovery Key เพื่อยืนยัน (au1rk1_...)",
       signup_pw_min12: "รหัสผ่านหลักต้องมีความยาวอย่างน้อย 12 ตัวอักษร",
+      signup_username_taken: "ชื่อผู้ใช้ '{username}' ถูกใช้งานแล้ว หากเป็นบัญชีของคุณให้สลับไปหน้าเข้าสู่ระบบ หากเป็นบัญชีรุ่นเก่าให้ใช้เมนูย้ายข้อมูลคลังแบบออฟไลน์ หรือเลือกชื่อผู้ใช้ใหม่",
       signup_recovery_confirm_err: "กรุณายืนยันว่าได้บันทึก Recovery Key แล้วและวางคีย์ลงในช่องตรวจสอบ",
       twofa_prompt_title: "ยืนยันตัวตน 2FA",
       twofa_prompt_sub: "กรอกรหัส 6 หลักจากแอป Authenticator ของคุณ",
@@ -5758,7 +5760,7 @@
       legacy_mig_submit_btn: "สร้างบัญชี Zero-Knowledge และอัปโหลดคลัง",
       legacy_mig_submitting_btn: "กำลังเข้ารหัสและอัปโหลด…",
       legacy_mig_retry_upload_btn: "ลองอัปโหลดคลังที่เข้ารหัสอีกครั้ง",
-      legacy_mig_conflict_409: "ชื่อผู้ใช้นี้ถูกใช้แล้ว หรือยังถูกสงวนไว้โดยบัญชีรุ่นเก่าบนเซิร์ฟเวอร์นี้ กรุณาเลือกชื่อผู้ใช้ใหม่ (เช่น name_zk) หรือให้ผู้ดูแลระบบเก็บบัญชีเก่าเข้าคลังเก็บก่อน",
+      legacy_mig_conflict_409: "ชื่อผู้ใช้ '{username}' ถูกใช้แล้ว หรือยังถูกสงวนไว้โดยบัญชีรุ่นเก่าบนเซิร์ฟเวอร์นี้ กรุณาเลือกชื่อผู้ใช้ใหม่ (เช่น name_zk) หรือให้ผู้ดูแลระบบเก็บบัญชีเก่าเข้าคลังเก็บก่อน",
       legacy_mig_upload_retry_err: "สร้างบัญชีสำเร็จแล้ว แต่การอัปโหลดคลังที่เข้ารหัสล้มเหลว ({err}) ข้อมูลคลังที่ถอดรหัสแล้วยังปลอดภัยอยู่ในหน่วยความจำ กรุณากดปุ่มลองอัปโหลดอีกครั้ง",
       legacy_mig_success_toast: "ย้ายข้อมูลคลังรุ่นเก่าแบบออฟไลน์ ({count} รายการ) ไปยัง {username} สำเร็จแล้ว!",
       legacy_mig_loaded_bundle: "ตรวจสอบ SHA-256 ไฟล์ส่งออกสำเร็จ ({format}) — พร้อมถอดรหัสในเครื่อง",
@@ -5949,6 +5951,7 @@
     const unlockModal = document.getElementById("unlockModal");
 
     if (locked) {
+      if (typeof clearSensitiveWebAuthInputs === "function") clearSensitiveWebAuthInputs();
       document.body.classList.add("vault-locked");
       if (appWindow) {
         appWindow.setAttribute("inert", "");
@@ -5970,7 +5973,6 @@
         if (!stdContainer || stdContainer.style.display !== "none") {
           const inp = document.getElementById("masterPasswordInput");
           if (inp) {
-            inp.value = "";
             inp.focus();
           }
         }
@@ -9365,7 +9367,10 @@
       if (policyBox) policyBox.style.display = "block";
       if (regRecSec) regRecSec.style.display = "block";
       if (forgotRow) forgotRow.style.display = "none";
-      if (legacyEntryRow) legacyEntryRow.style.display = "none";
+      if (legacyEntryRow) {
+        const hintVisible = document.getElementById("authLegacyHintRow")?.style.display === "block";
+        legacyEntryRow.style.display = hintVisible ? "block" : "none";
+      }
       if (btnSubmit) btnSubmit.textContent = t("auth_register_btn");
       if (switchPrompt) switchPrompt.innerHTML = currentLang === "th"
         ? `มีบัญชีอยู่แล้ว? <span style="color:var(--accent); font-weight:600;">เข้าสู่ระบบ</span>`
@@ -9450,14 +9455,36 @@
     downloadTextFile(`au1password-recovery-key-${uname}.txt`, `Au1Password Recovery Key\nAccount: ${uname}\nKey: ${pendingRegRecoveryKey.recoveryKeyString}\n`);
   }
 
+  function isUsernameTakenResponse(res, data) {
+    return Boolean(
+      res &&
+      res.status === 409 &&
+      (data?.code === "username_taken" || /already taken|already exists/i.test(data?.error || ""))
+    );
+  }
+
+  function clearSensitiveWebAuthInputs() {
+    const passInput = document.getElementById("masterPasswordInput");
+    const confirmInput = document.getElementById("confirmPasswordInput");
+    const codeInput = document.getElementById("auth2faCodeInput");
+    const backupInput = document.getElementById("auth2faBackupInput");
+    const importPassInput = document.getElementById("importEncryptedPassInput");
+    if (passInput) passInput.value = "";
+    if (confirmInput) confirmInput.value = "";
+    if (codeInput) codeInput.value = "";
+    if (backupInput) backupInput.value = "";
+    if (importPassInput) importPassInput.value = "";
+    resetModalSecretMask("auth2faBackupInput", "btnToggle2faBackupReveal");
+    resetRegRecoverySection();
+    if (typeof resetAccountRecoveryFlowState === "function") resetAccountRecoveryFlowState();
+    if (typeof resetLegacyMigrationFlowState === "function") resetLegacyMigrationFlowState();
+    if (typeof cleanupSettingsRecoveryUi === "function") cleanupSettingsRecoveryUi();
+  }
+
   function switchAuthTab(mode) {
     authMode = mode;
     clearAuthValidation();
-    const confirmInput = document.getElementById("confirmPasswordInput");
-    if (confirmInput) confirmInput.value = "";
-    if (mode !== "register") {
-      resetRegRecoverySection();
-    }
+    clearSensitiveWebAuthInputs();
     updateAuthTabLabels();
   }
 
@@ -9563,18 +9590,22 @@
           regPayload.recovery_wrapper = wrapper;
         }
 
-        if (passInput) passInput.value = "";
-        if (confirmInput) confirmInput.value = "";
-        const regVerifyEl = document.getElementById("regRecoveryVerifyInput");
-        if (regVerifyEl) regVerifyEl.value = "";
-
         const res = await fetch("/api/auth/zk/register", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(regPayload)
         });
         const data = await res.json().catch(() => ({}));
+        if (isUsernameTakenResponse(res, data)) {
+          const hintRow = document.getElementById("authLegacyHintRow");
+          if (hintRow) hintRow.style.display = "block";
+          const legacyEntryRow = document.getElementById("authLegacyMigrateEntryRow");
+          if (legacyEntryRow) legacyEntryRow.style.display = "block";
+          throw new Error(t("signup_username_taken", { username }));
+        }
         if (!res.ok) throw new Error(data.error || "Registration failed");
+
+        clearSensitiveWebAuthInputs();
 
         const regUser = data.username || username;
         commitUnlockedClientVault({
@@ -10542,9 +10573,9 @@
         body: JSON.stringify(regPayload)
       });
       const regData = await regRes.json().catch(() => ({}));
-      if (regRes.status === 409) {
+      if (isUsernameTakenResponse(regRes, regData)) {
         // Keep decrypted vault in RAM so user can choose an unused username without re-decrypting
-        showLegacyMigBannerError("legacyMigStep2Error", t("legacy_mig_conflict_409"));
+        showLegacyMigBannerError("legacyMigStep2Error", t("legacy_mig_conflict_409", { username }));
         if (usernameEl) { usernameEl.classList.add("input-error"); usernameEl.focus(); }
         return;
       }
@@ -12367,6 +12398,12 @@
   }
 
   document.addEventListener("DOMContentLoaded", () => {
+    const wipeOnUnload = () => {
+      clearSensitiveWebAuthInputs();
+      wipeTransientRecoverySecrets();
+    };
+    window.addEventListener("pagehide", wipeOnUnload);
+    window.addEventListener("unload", wipeOnUnload);
     bindDelegatedUiHandlers();
     loadSavedTheme();
     initLanguage();
