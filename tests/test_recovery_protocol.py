@@ -499,8 +499,76 @@ def run_tests():
             }
             register_status, created = _http_json(f"{base_url}/api/auth/zk/register", "POST", register_body)
             assert register_status == 200 and created.get("account_id") == registration["account_id"] and created.get("recovery_generation") == 1, "Registration challenge did not bind the recovery metadata to the new account"
-            replay_status, _ = _http_json(f"{base_url}/api/auth/zk/register", "POST", {**register_body, "username": f"replay_{secrets.token_hex(4)}"})
+            replay_status, replay_body = _http_json(f"{base_url}/api/auth/zk/register", "POST", {**register_body, "username": f"replay_{secrets.token_hex(4)}"})
             assert replay_status == 409, "Registration challenge was accepted more than once or for a different account"
+            assert replay_body.get("error") == "Unable to process recovery request" and replay_body.get("code") is None, (
+                f"Replayed registration challenge must return generic recovery error, got {replay_body}"
+            )
+
+            # Expired and wrong-account registration challenges still return generic recovery error (409)
+            exp_uname = f"exp_{secrets.token_hex(4)}"
+            exp_st, exp_ch = _http_json(f"{base_url}/api/auth/zk/registration-challenge", "POST", {"username": exp_uname})
+            assert exp_st == 200
+            with sqlite3.connect(Path(temp_dir) / "au1password.db") as conn:
+                conn.execute("UPDATE recovery_challenges SET expires_at = ? WHERE challenge_id = ?", (time.time() - 10, exp_ch["challenge_id"]))
+                conn.commit()
+            exp_reg_st, exp_reg_body = _http_json(
+                f"{base_url}/api/auth/zk/register",
+                "POST",
+                {
+                    **register_body,
+                    "username": exp_uname,
+                    "account_id": exp_ch["account_id"],
+                    "registration_challenge_id": exp_ch["challenge_id"],
+                },
+            )
+            assert exp_reg_st == 409 and exp_reg_body.get("error") == "Unable to process recovery request", (
+                f"Expired registration challenge error mismatch: {exp_reg_st} {exp_reg_body}"
+            )
+
+            mismatch_st, mismatch_ch = _http_json(f"{base_url}/api/auth/zk/registration-challenge", "POST", {"username": f"mis_{secrets.token_hex(4)}"})
+            assert mismatch_st == 200
+            mismatch_reg_st, mismatch_reg_body = _http_json(
+                f"{base_url}/api/auth/zk/register",
+                "POST",
+                {
+                    **register_body,
+                    "username": f"mis_other_{secrets.token_hex(4)}",
+                    "account_id": str(uuid.uuid4()),
+                    "registration_challenge_id": mismatch_ch["challenge_id"],
+                },
+            )
+            assert mismatch_reg_st == 409 and mismatch_reg_body.get("error") == "Unable to process recovery request", (
+                f"Wrong-account registration challenge error mismatch: {mismatch_reg_st} {mismatch_reg_body}"
+            )
+
+            # Malformed recovery field returns 400 generic recovery error, while non-recovery validation error returns specific ValueError
+            bad_rec_st, bad_rec_body = _http_json(
+                f"{base_url}/api/auth/zk/register",
+                "POST",
+                {
+                    **register_body,
+                    "username": f"badrec_{secrets.token_hex(4)}",
+                    "recovery_public_key_base64url": "not-a-valid-p256-key",
+                },
+            )
+            assert bad_rec_st == 400 and bad_rec_body.get("error") == "Unable to process recovery request", (
+                f"Malformed recovery field 400 mismatch: {bad_rec_st} {bad_rec_body}"
+            )
+            bad_salt_st, bad_salt_body = _http_json(
+                f"{base_url}/api/auth/zk/register",
+                "POST",
+                {
+                    "username": f"badsalt_{secrets.token_hex(4)}",
+                    "auth_salt_base64": "short",
+                    "auth_proof_base64": base64.b64encode(auth_proof).decode("ascii"),
+                    "kdf_iterations": 100_000,
+                    "envelope": envelope,
+                },
+            )
+            assert bad_salt_st == 400 and "auth_salt_base64" in bad_salt_body.get("error", ""), (
+                f"Non-recovery 400 error mismatch: {bad_salt_st} {bad_salt_body}"
+            )
 
             account = _new_account(base_url)
             stale_status, _ = _http_json(
@@ -1179,7 +1247,7 @@ def run_tests():
                 },
             )
             assert log_st == 200 and (log_upper.get("session_token") or log_upper.get("token")), f"Case-insensitive ZK login failed ({log_st})"
-            dup_st, _ = _http_json(
+            dup_st, dup_body = _http_json(
                 f"{base_url}/api/auth/zk/register",
                 "POST",
                 {
@@ -1191,6 +1259,45 @@ def run_tests():
                 },
             )
             assert dup_st == 409, f"Case-variant duplicate registration unexpectedly succeeded ({dup_st})"
+            assert dup_body.get("code") == "username_taken" and "already taken" in dup_body.get("error", "").lower(), (
+                f"Case-variant duplicate registration must return username_taken error, got {dup_body}"
+            )
+            assert "Unable to process recovery request" not in dup_body.get("error", ""), f"Unexpected error: {dup_body}"
+
+            # Case-variant duplicate registration WITH fresh registration challenge + recovery key
+            dup_ch_st, dup_ch = _http_json(
+                f"{base_url}/api/auth/zk/registration-challenge",
+                "POST",
+                {"username": enrolled_acc["username"].upper()},
+            )
+            assert dup_ch_st == 200, f"registration-challenge failed: {dup_ch_st} {dup_ch}"
+            dup_rec_priv = ec.generate_private_key(ec.SECP256R1())
+            dup_rec_st, dup_rec_body = _http_json(
+                f"{base_url}/api/auth/zk/register",
+                "POST",
+                {
+                    "username": enrolled_acc["username"].upper(),
+                    "auth_salt_base64": base64.b64encode(signup_salt).decode("ascii"),
+                    "auth_proof_base64": base64.b64encode(enrolled_acc["auth_proof"]).decode("ascii"),
+                    "kdf_iterations": 100_000,
+                    "envelope": signup_env,
+                    "account_id": dup_ch["account_id"],
+                    "registration_challenge_id": dup_ch["challenge_id"],
+                    "recovery_public_key_base64url": _public_key(dup_rec_priv),
+                    "recovery_wrapper": _new_wrapper(1),
+                },
+            )
+            assert dup_rec_st == 409 and dup_rec_body.get("code") == "username_taken", (
+                f"Duplicate registration with recovery key mismatch: {dup_rec_st} {dup_rec_body}"
+            )
+            assert "already taken" in dup_rec_body.get("error", "").lower(), f"Missing already taken: {dup_rec_body}"
+            assert "Unable to process recovery request" not in dup_rec_body.get("error", ""), f"Masked error: {dup_rec_body}"
+            with sqlite3.connect(Path(temp_dir) / "au1password.db") as conn:
+                row_ch = conn.execute(
+                    "SELECT consumed_at FROM recovery_challenges WHERE challenge_id = ?",
+                    (dup_ch["challenge_id"],),
+                ).fetchone()
+                assert row_ch is not None and row_ch[0] is None, "Duplicate username must not consume registration challenge"
 
         def test_unified_pending_2fa_failure_budget():
             def _setup_2fa_and_backup_account(tag):

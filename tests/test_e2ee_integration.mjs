@@ -1488,6 +1488,70 @@ with sqlite3.connect(${JSON.stringify(dbPath)}) as conn:
     assert.ok(enSnap.card.includes("Encrypted Attachments (1)"));
     assert.ok(enSnap.trash.includes("Item in Trash:"));
   });
+
+  await test("Web Client (Chromium + Proxy): Duplicate username on ZK register with Recovery Key shows EN/TH guidance, preserves passwords/key, and retry with fresh username succeeds", async () => {
+    const { cdp } = browser;
+    await cdp.eval(`
+      (async () => {
+        if (!isVaultLocked()) await logoutUser();
+        setLanguage("en");
+        switchAuthTab("register");
+      })()
+    `);
+    await cdp.waitFor("isVaultLocked()");
+
+    await cdp.eval(`
+      (async () => {
+        document.getElementById("regWithRecoveryCheck").checked = true;
+        await onRegRecoveryToggle();
+      })()
+    `);
+    await cdp.waitFor('document.getElementById("regRecoverySetupBox")?.style.display === "block" && (document.getElementById("regRecoveryKeyDisplay")?.value || "").startsWith("au1rk1_")');
+    const regKey = await cdp.eval('document.getElementById("regRecoveryKeyDisplay").value');
+    const retryPw = "WebDupRetryMaster!2026";
+    proxy.clear();
+
+    // 1. Attempt signup with existing username zk_rec_user1 in EN
+    await cdp.eval(`
+      document.getElementById("authUsernameInput").value = "ZK_Rec_User1";
+      document.getElementById("masterPasswordInput").value = ${JSON.stringify(retryPw)};
+      document.getElementById("confirmPasswordInput").value = ${JSON.stringify(retryPw)};
+      document.getElementById("regRecoverySavedChk").checked = true;
+      document.getElementById("regRecoveryVerifyInput").value = ${JSON.stringify(regKey)};
+      handleAuthSubmit();
+    `);
+    await cdp.waitFor('document.getElementById("unlockError")?.style.display === "flex"');
+    const enState = await cdp.eval(`({
+      err: document.getElementById("unlockError").innerText,
+      pw: document.getElementById("masterPasswordInput").value,
+      cpw: document.getElementById("confirmPasswordInput").value,
+      rver: document.getElementById("regRecoveryVerifyInput").value
+    })`);
+    assert.match(enState.err, /ZK_Rec_User1/);
+    assert.match(enState.err, /already taken/i);
+    assert.equal(enState.err.includes("Unable to process recovery request"), false);
+    assert.equal(enState.pw, retryPw, "Web signup 409 must preserve master password input");
+    assert.equal(enState.cpw, retryPw, "Web signup 409 must preserve confirm password input");
+    assert.equal(enState.rver, regKey, "Web signup 409 must preserve recovery verify input");
+
+    // 2. Retry duplicate in TH
+    await cdp.eval(`
+      setLanguage("th");
+      handleAuthSubmit();
+    `);
+    await cdp.waitFor('document.getElementById("unlockError")?.style.display === "flex" && document.getElementById("unlockError").innerText.includes("ถูกใช้งานแล้ว")');
+    await cdp.eval('setLanguage("en");');
+
+    // 3. Edit ONLY username and submit again with same Recovery Key -> succeeds 200
+    await cdp.eval(`
+      document.getElementById("authUsernameInput").value = "zk_rec_user_retry_ok";
+      handleAuthSubmit();
+    `);
+    await cdp.waitFor('!isVaultLocked() && currentUsername === "zk_rec_user_retry_ok"');
+    const clearedAfterOk = await cdp.eval('document.getElementById("masterPasswordInput").value === "" && document.getElementById("confirmPasswordInput").value === ""');
+    assert.equal(clearedAfterOk, true, "Successful Web ZK register must clear password inputs");
+    assertZeroKnowledgeCapture(proxy.captured, [retryPw, regKey], "Web Duplicate Register Retry");
+  });
 } finally {
   if (browser) await browser.cleanup();
   if (proxy) await proxy.close();

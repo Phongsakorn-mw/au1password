@@ -817,9 +817,9 @@ def _get_zk_prelogin_key() -> bytes:
             _ZK_PRELOGIN_KEYS[cache_key] = fallback
             return fallback
 
-def _check_prelogin_rate_limit(client_ip: str, limit: int = 60, window_secs: int = 60) -> int:
+def _check_prelogin_rate_limit(client_ip: str, limit: int = 60, window_secs: int = 60, scope: str = "prelogin") -> int:
     now = time.time()
-    key = f"prelogin:{client_ip}"
+    key = f"{scope}:{client_ip}"
     with state_lock:
         if len(_prelogin_rate_limiter) > 5000:
             stale = [k for k, v in _prelogin_rate_limiter.items() if not v or now - v[-1] > window_secs]
@@ -2622,7 +2622,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             return
         username = username.strip()
         client_ip = self.client_address[0] if self.client_address else "unknown"
-        if _check_prelogin_rate_limit(client_ip) > 0:
+        if _check_prelogin_rate_limit(client_ip, scope="registration_challenge") > 0:
             self._send_recovery_error(429, origin)
             return
         account_id = str(uuid.uuid4())
@@ -2655,7 +2655,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         now = time.time()
         client_ip = self.client_address[0] if self.client_address else "unknown"
         ip_hash = _recovery_ip_hash(client_ip)
-        if _check_prelogin_rate_limit(client_ip, limit=300, window_secs=60) > 0:
+        if _check_prelogin_rate_limit(client_ip, limit=300, window_secs=60, scope="recovery_challenge") > 0:
             self._send_recovery_error(429, origin)
             return
         init_db()
@@ -2976,7 +2976,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         decode_base64url(body.get("signature_base64url"), "signature", expected_length=64)
         client_ip = self.client_address[0] if self.client_address else "unknown"
         ip_hash = _recovery_ip_hash(client_ip)
-        if _check_prelogin_rate_limit(client_ip, limit=300, window_secs=60) > 0:
+        if _check_prelogin_rate_limit(client_ip, limit=300, window_secs=60, scope="recovery_verify") > 0:
             self._send_recovery_error(429, origin)
             return
         now = time.time()
@@ -5334,9 +5334,8 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
 
         elif url.path == "/api/auth/zk/register":
             try:
-                _require_protocol_fields(body, {
-                    "username", "auth_salt_base64", "auth_proof_base64", "envelope"
-                }, {
+                _require_protocol_fields(body, set(), {
+                    "username", "auth_salt_base64", "auth_proof_base64", "envelope",
                     "kdf_iterations", "registration_challenge_id", "account_id",
                     "recovery_public_key_base64url", "recovery_wrapper",
                 })
@@ -5365,24 +5364,29 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 envelope = validate_encrypted_envelope(body.get("envelope"))
                 if kdf_iters != envelope["kdf"]["iterations"]:
                     raise ValueError("kdf_iterations must match the vault envelope")
+            except ValueError as ve:
+                self._send_json({"error": str(ve)}, 400, origin)
+                return
+
+            try:
                 registration_challenge_id = body.get("registration_challenge_id")
                 raw_account_id = body.get("account_id")
                 has_recovery_key = "recovery_public_key_base64url" in body
                 has_recovery_wrapper = "recovery_wrapper" in body
                 if has_recovery_key != has_recovery_wrapper:
-                    raise ValueError("invalid request")
+                    raise RecoveryProtocolError("invalid request")
                 if registration_challenge_id is not None:
                     registration_challenge_id = validate_uuid(registration_challenge_id)
                     account_id = validate_account_id(raw_account_id)
                 else:
                     if raw_account_id is not None or has_recovery_key:
-                        raise ValueError("invalid request")
+                        raise RecoveryProtocolError("invalid request")
                     account_id = str(uuid.uuid4())
                 recovery_public_key = None
                 recovery_wrapper = None
                 if has_recovery_key:
                     if registration_challenge_id is None:
-                        raise ValueError("invalid request")
+                        raise RecoveryProtocolError("invalid request")
                     recovery_public_key = validate_p256_public_key(body.get("recovery_public_key_base64url"))
                     recovery_wrapper = validate_recovery_wrapper(body.get("recovery_wrapper"), 1)
             except (ValueError, RecoveryProtocolError):
@@ -5395,12 +5399,17 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             init_db()
             now = time.time()
             account_state = None
-            conflict = False
+            username_conflict = False
+            recovery_conflict = False
             with _db_lock:
                 with get_db() as conn:
                     with _db_transaction(conn):
-                        if conn.execute("SELECT username FROM users WHERE LOWER(username) = LOWER(?)", (username,)).fetchone():
-                            conflict = True
+                        existing_row = conn.execute(
+                            "SELECT account_id FROM users WHERE LOWER(username) = LOWER(?)",
+                            (username,),
+                        ).fetchone()
+                        if existing_row:
+                            username_conflict = True
                         elif registration_challenge_id:
                             registration = conn.execute(
                                 "SELECT purpose, generation, account_version, subject, expires_at, consumed_at FROM recovery_challenges WHERE challenge_id = ? AND account_id = ?",
@@ -5415,15 +5424,15 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                                 or float(registration[4]) <= now
                                 or registration[5] is not None
                             ):
-                                conflict = True
+                                recovery_conflict = True
                             else:
                                 consumed = conn.execute(
                                     "UPDATE recovery_challenges SET consumed_at = ? WHERE challenge_id = ? AND account_id = ? AND consumed_at IS NULL AND expires_at > ?",
                                     (now, registration_challenge_id, account_id, now),
                                 )
                                 if consumed.rowcount != 1:
-                                    conflict = True
-                        if not conflict:
+                                    recovery_conflict = True
+                        if not username_conflict and not recovery_conflict:
                             conn.execute(
                                 "INSERT INTO users (username, salt, envelope, created_at, updated_at, auth_salt, auth_verifier, account_id, account_version, recovery_generation, recovery_key_id, recovery_public_key, recovery_wrapper_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
                                 (
@@ -5442,7 +5451,14 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                                 ),
                             )
                             account_state = _account_state_payload(_account_row_by_id(conn, account_id))
-            if conflict:
+            if username_conflict:
+                self._send_json(
+                    {"error": f"Username '{username}' is already taken", "code": "username_taken"},
+                    409,
+                    origin,
+                )
+                return
+            if recovery_conflict:
                 self._send_recovery_error(409, origin)
                 return
 

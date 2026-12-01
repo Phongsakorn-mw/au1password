@@ -311,8 +311,8 @@ def run_tests():
             alice_tok = res_reg["token"]
             alice_hdr = {"Authorization": f"Bearer {alice_tok}"}
 
-            # Duplicate username -> 409
-            st_dup, _ = _http_json(
+            # Duplicate username without recovery key -> 409 with username_taken (never generic recovery error)
+            st_dup, res_dup = _http_json(
                 f"{mu_base}/api/auth/zk/register",
                 "POST",
                 {
@@ -324,6 +324,76 @@ def run_tests():
                 },
             )
             assert st_dup == 409, f"Expected 409 for duplicate ZK user, got {st_dup}"
+            assert res_dup.get("code") == "username_taken", f"Expected code=username_taken, got {res_dup}"
+            assert "already taken" in res_dup.get("error", "").lower(), f"Expected 'already taken' in error, got {res_dup}"
+            assert "Unable to process recovery request" not in res_dup.get("error", ""), f"Masked duplicate username error: {res_dup}"
+
+            # Duplicate username WITH valid registration_challenge_id + recovery metadata -> 409 username_taken & challenge NOT consumed
+            from cryptography.hazmat.primitives.asymmetric import ec as _ec
+            from cryptography.hazmat.primitives import serialization as _ser
+            dup_priv = _ec.generate_private_key(_ec.SECP256R1())
+            dup_pub_b64u = base64.urlsafe_b64encode(
+                dup_priv.public_key().public_bytes(_ser.Encoding.X962, _ser.PublicFormat.UncompressedPoint)
+            ).decode("ascii").rstrip("=")
+            st_dup_ch, res_dup_ch = _http_json(
+                f"{mu_base}/api/auth/zk/registration-challenge",
+                "POST",
+                {"username": "ZK_Alice"},
+            )
+            assert st_dup_ch == 200 and res_dup_ch.get("challenge_id") and res_dup_ch.get("account_id")
+            st_dup_rec, res_dup_rec = _http_json(
+                f"{mu_base}/api/auth/zk/register",
+                "POST",
+                {
+                    "username": "ZK_Alice",
+                    "auth_salt_base64": alice_mat["auth_salt_b64"],
+                    "auth_proof_base64": alice_mat["auth_proof_b64"],
+                    "kdf_iterations": alice_mat["iterations"],
+                    "envelope": alice_mat["envelope"],
+                    "account_id": res_dup_ch["account_id"],
+                    "registration_challenge_id": res_dup_ch["challenge_id"],
+                    "recovery_public_key_base64url": dup_pub_b64u,
+                    "recovery_wrapper": {
+                        "format": "au1password-recovery-wrap-v1",
+                        "key_id": "11111111-1111-4111-8111-111111111111",
+                        "generation": 1,
+                        "vault_key_id": "22222222-2222-4222-8222-222222222222",
+                        "vault_format": "au1password-vault-v1",
+                        "kdf_algorithm": "HKDF-SHA256",
+                        "wrap_algorithm": "AES-256-GCM",
+                        "salt_base64": base64.urlsafe_b64encode(os.urandom(32)).decode("ascii").rstrip("="),
+                        "iv_base64": base64.urlsafe_b64encode(os.urandom(12)).decode("ascii").rstrip("="),
+                        "ciphertext_base64": base64.urlsafe_b64encode(os.urandom(48)).decode("ascii").rstrip("="),
+                    },
+                },
+            )
+            assert st_dup_rec == 409, f"Expected 409 for duplicate ZK user with recovery key, got {st_dup_rec} {res_dup_rec}"
+            assert res_dup_rec.get("code") == "username_taken", f"Expected code=username_taken, got {res_dup_rec}"
+            assert "already taken" in res_dup_rec.get("error", "").lower(), f"Expected 'already taken' in error, got {res_dup_rec}"
+            assert "Unable to process recovery request" not in res_dup_rec.get("error", ""), f"Masked duplicate username error: {res_dup_rec}"
+            with sqlite3.connect(Path(mu_dir) / "au1password.db") as conn_chk:
+                ch_row = conn_chk.execute(
+                    "SELECT consumed_at FROM recovery_challenges WHERE challenge_id = ?",
+                    (res_dup_ch["challenge_id"],),
+                ).fetchone()
+                assert ch_row is not None and ch_row[0] is None, "Duplicate username must NOT consume registration_challenge_id"
+
+            # Non-recovery 400 validation errors must return specific ValueError messages, NOT generic recovery error
+            st_bad_iters, res_bad_iters = _http_json(
+                f"{mu_base}/api/auth/zk/register",
+                "POST",
+                {
+                    "username": "zk_bad_iters",
+                    "auth_salt_base64": alice_mat["auth_salt_b64"],
+                    "auth_proof_base64": alice_mat["auth_proof_b64"],
+                    "kdf_iterations": 1000,
+                    "envelope": alice_mat["envelope"],
+                },
+            )
+            assert st_bad_iters == 400 and "kdf_iterations" in res_bad_iters.get("error", ""), (
+                f"Expected specific kdf_iterations 400 error, got {st_bad_iters} {res_bad_iters}"
+            )
+            assert "Unable to process recovery request" not in res_bad_iters.get("error", "")
 
             # zk_only session must be blocked cleanly (403) from legacy plaintext endpoints
             st_items_g, _ = _http_json(f"{mu_base}/api/vault/items", "GET", None, alice_hdr)
