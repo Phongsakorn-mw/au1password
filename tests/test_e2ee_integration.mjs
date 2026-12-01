@@ -1552,6 +1552,135 @@ with sqlite3.connect(${JSON.stringify(dbPath)}) as conn:
     assert.equal(clearedAfterOk, true, "Successful Web ZK register must clear password inputs");
     assertZeroKnowledgeCapture(proxy.captured, [retryPw, regKey], "Web Duplicate Register Retry");
   });
+
+  await test("Web Client Secret Hygiene (Chromium): setVaultLockedState(true), lockVault(), and pagehide wipe #regRecoveryKeyDisplay & secondary auth inputs at t=0ms", async () => {
+    const { cdp } = browser;
+    await cdp.eval(`
+      (async () => {
+        if (isVaultLocked()) {
+          // Ensure we start unlocked via lockVault test path if needed; login as zk_rec_user_retry_ok
+          await logoutUser();
+        }
+        switchAuthTab("register");
+        document.getElementById("regWithRecoveryCheck").checked = true;
+        await onRegRecoveryToggle();
+      })()
+    `);
+    await cdp.waitFor('document.getElementById("regRecoverySetupBox")?.style.display === "block" && (document.getElementById("regRecoveryKeyDisplay")?.value || "").startsWith("au1rk1_")');
+
+    // 1. Synchronous t=0ms wipe on setVaultLockedState(true)
+    const syncLockSnap = await cdp.eval(`(() => {
+      document.getElementById("masterPasswordInput").value = "TempSecretPw!1234";
+      document.getElementById("confirmPasswordInput").value = "TempSecretPw!1234";
+      document.getElementById("regRecoveryVerifyInput").value = document.getElementById("regRecoveryKeyDisplay").value;
+      document.getElementById("auth2faCodeInput").value = "123456";
+      document.getElementById("auth2faBackupInput").value = "au1bc1_secretbackup";
+      document.getElementById("recUsernameInput").value = "rec_user";
+      document.getElementById("recRecoveryKeyInput").value = "au1rk1_rec_secret";
+      document.getElementById("recNewPasswordInput").value = "NewRecPass!1234";
+      document.getElementById("recConfirmPasswordInput").value = "NewRecPass!1234";
+      document.getElementById("recNewKeyDisplay").value = "au1rk1_rec_new";
+      document.getElementById("recNewKeyVerifyInput").value = "au1rk1_rec_new";
+      document.getElementById("legacyMigPasswordInput").value = "LegOldPw!1234";
+      document.getElementById("legacyMigNewPassword").value = "LegNewPw!1234";
+      document.getElementById("legacyMigConfirmPassword").value = "LegNewPw!1234";
+      document.getElementById("legacyMigRecoveryKeyDisplay").value = "au1rk1_leg_new";
+      document.getElementById("legacyMigRecoveryVerifyInput").value = "au1rk1_leg_new";
+
+      setVaultLockedState(true);
+      return {
+        pw: document.getElementById("masterPasswordInput").value,
+        cpw: document.getElementById("confirmPasswordInput").value,
+        regDisp: document.getElementById("regRecoveryKeyDisplay").value,
+        regVer: document.getElementById("regRecoveryVerifyInput").value,
+        regChk: document.getElementById("regWithRecoveryCheck").checked,
+        regBox: document.getElementById("regRecoverySetupBox").style.display,
+        pendingKey: pendingRegRecoveryKey,
+        tfaCode: document.getElementById("auth2faCodeInput").value,
+        tfaBak: document.getElementById("auth2faBackupInput").value,
+        recKey: document.getElementById("recRecoveryKeyInput").value,
+        recNewPw: document.getElementById("recNewPasswordInput").value,
+        recNewDisp: document.getElementById("recNewKeyDisplay").value,
+        legPw: document.getElementById("legacyMigPasswordInput").value,
+        legDisp: document.getElementById("legacyMigRecoveryKeyDisplay").value
+      };
+    })()`);
+    assert.equal(syncLockSnap.pw, "");
+    assert.equal(syncLockSnap.cpw, "");
+    assert.equal(syncLockSnap.regDisp, "", "setVaultLockedState(true) must clear #regRecoveryKeyDisplay synchronously");
+    assert.equal(syncLockSnap.regVer, "");
+    assert.equal(syncLockSnap.regChk, false);
+    assert.equal(syncLockSnap.regBox, "none");
+    assert.equal(syncLockSnap.pendingKey, null, "setVaultLockedState(true) must clear pendingRegRecoveryKey synchronously");
+    assert.equal(syncLockSnap.tfaCode, "");
+    assert.equal(syncLockSnap.tfaBak, "");
+    assert.equal(syncLockSnap.recKey, "");
+    assert.equal(syncLockSnap.recNewPw, "");
+    assert.equal(syncLockSnap.recNewDisp, "");
+    assert.equal(syncLockSnap.legPw, "");
+    assert.equal(syncLockSnap.legDisp, "");
+
+    // 2. Synchronous wipe on lockVault() from an unlocked session and on pagehide
+    await cdp.eval(`
+      (async () => {
+        switchAuthTab("login");
+        document.getElementById("authUsernameInput").value = "zk_rec_user_retry_ok";
+        document.getElementById("masterPasswordInput").value = "WebDupRetryMaster!2026";
+        await handleAuthSubmit();
+      })()
+    `);
+    await cdp.waitFor('!isVaultLocked() && currentUsername === "zk_rec_user_retry_ok"');
+    await cdp.eval(`
+      (async () => {
+        document.getElementById("regWithRecoveryCheck").checked = true;
+        await onRegRecoveryToggle();
+      })()
+    `);
+    await cdp.waitFor('(document.getElementById("regRecoveryKeyDisplay")?.value || "").startsWith("au1rk1_")');
+    await cdp.eval('(async () => { await lockVault(); })()');
+    const afterLockVault = await cdp.eval(`({
+      locked: isVaultLocked(),
+      regDisp: document.getElementById("regRecoveryKeyDisplay").value,
+      pendingKey: pendingRegRecoveryKey
+    })`);
+    assert.equal(afterLockVault.locked, true);
+    assert.equal(afterLockVault.regDisp, "", "lockVault() must clear #regRecoveryKeyDisplay");
+    assert.equal(afterLockVault.pendingKey, null);
+
+    // 3. Synchronous wipe on pagehide
+    await cdp.eval(`
+      (async () => {
+        switchAuthTab("register");
+        document.getElementById("regWithRecoveryCheck").checked = true;
+        await onRegRecoveryToggle();
+      })()
+    `);
+    await cdp.waitFor('(document.getElementById("regRecoveryKeyDisplay")?.value || "").startsWith("au1rk1_")');
+    const afterPagehide = await cdp.eval(`(() => {
+      document.getElementById("masterPasswordInput").value = "UnloadPw!1234";
+      document.getElementById("confirmPasswordInput").value = "UnloadPw!1234";
+      document.getElementById("regRecoveryVerifyInput").value = document.getElementById("regRecoveryKeyDisplay").value;
+      document.getElementById("recRecoveryKeyInput").value = "au1rk1_unload_rec";
+      document.getElementById("legacyMigRecoveryKeyDisplay").value = "au1rk1_unload_leg";
+      window.dispatchEvent(new Event("pagehide"));
+      return {
+        pw: document.getElementById("masterPasswordInput").value,
+        cpw: document.getElementById("confirmPasswordInput").value,
+        regDisp: document.getElementById("regRecoveryKeyDisplay").value,
+        regVer: document.getElementById("regRecoveryVerifyInput").value,
+        pendingKey: pendingRegRecoveryKey,
+        recKey: document.getElementById("recRecoveryKeyInput").value,
+        legDisp: document.getElementById("legacyMigRecoveryKeyDisplay").value
+      };
+    })()`);
+    assert.equal(afterPagehide.pw, "");
+    assert.equal(afterPagehide.cpw, "");
+    assert.equal(afterPagehide.regDisp, "", "pagehide must clear #regRecoveryKeyDisplay");
+    assert.equal(afterPagehide.regVer, "");
+    assert.equal(afterPagehide.pendingKey, null);
+    assert.equal(afterPagehide.recKey, "");
+    assert.equal(afterPagehide.legDisp, "");
+  });
 } finally {
   if (browser) await browser.cleanup();
   if (proxy) await proxy.close();

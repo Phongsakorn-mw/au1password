@@ -5333,6 +5333,15 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             }, 200, origin)
 
         elif url.path == "/api/auth/zk/register":
+            client_ip = self.client_address[0] if self.client_address else "unknown"
+            reg_wait = _check_prelogin_rate_limit(client_ip, limit=60, window_secs=60, scope="zk_register")
+            if reg_wait > 0:
+                self._send_json(
+                    {"error": f"Too many registration requests. Retry in {reg_wait}s."},
+                    429,
+                    origin,
+                )
+                return
             try:
                 _require_protocol_fields(body, set(), {
                     "username", "auth_salt_base64", "auth_proof_base64", "envelope",

@@ -775,6 +775,71 @@ def run_tests():
             log_test("Legacy migration denial: no passwordful lazy backfill or first-writer ZK enrollment", True)
         except Exception as e:
             log_test("Legacy Backfill & Enroll", False, str(e))
+
+        # 8. IP-scoped rate limiting on POST /api/auth/zk/register (isolated from prelogin & registration-challenge buckets)
+        rl_dir = tempfile.mkdtemp(prefix="au1_zk_rl_")
+        rl_proc = None
+        try:
+            rl_proc, rl_base, _ = _start_server(rl_dir)
+            rl_mat = _make_zk_material("RateLimitPass!2026")
+            seed_st, _ = _http_json(
+                f"{rl_base}/api/auth/zk/register",
+                "POST",
+                {
+                    "username": "rl_existing_user",
+                    "auth_salt_base64": rl_mat["auth_salt_b64"],
+                    "auth_proof_base64": rl_mat["auth_proof_b64"],
+                    "kdf_iterations": rl_mat["iterations"],
+                    "envelope": rl_mat["envelope"],
+                },
+            )
+            assert seed_st == 200, f"Seed user failed: {seed_st}"
+
+            # 59 more probes (60 total) must stay under the 60/60s limit
+            for idx in range(59):
+                st_probe, _ = _http_json(
+                    f"{rl_base}/api/auth/zk/register",
+                    "POST",
+                    {
+                        "username": "rl_existing_user" if idx % 2 == 0 else f"rl_probe_{idx}",
+                        "auth_salt_base64": rl_mat["auth_salt_b64"],
+                        "auth_proof_base64": rl_mat["auth_proof_b64"],
+                        "kdf_iterations": rl_mat["iterations"],
+                        "envelope": rl_mat["envelope"],
+                        "account_id": "11111111-1111-4111-8111-111111111111",
+                        "registration_challenge_id": "22222222-2222-4222-8222-222222222222",
+                    },
+                )
+                assert st_probe == 409, f"Expected 409 within rate limit at #{idx + 2}, got {st_probe}"
+
+            # 61st request must be throttled with 429
+            st_429, res_429 = _http_json(
+                f"{rl_base}/api/auth/zk/register",
+                "POST",
+                {
+                    "username": "rl_existing_user",
+                    "auth_salt_base64": rl_mat["auth_salt_b64"],
+                    "auth_proof_base64": rl_mat["auth_proof_b64"],
+                    "kdf_iterations": rl_mat["iterations"],
+                    "envelope": rl_mat["envelope"],
+                },
+            )
+            assert st_429 == 429 and "too many" in res_429.get("error", "").lower(), (
+                f"Expected 429 on 61st zk/register request, got {st_429} {res_429}"
+            )
+
+            # Exhausting zk_register bucket must NOT throttle prelogin or registration-challenge
+            st_pre, _ = _http_json(f"{rl_base}/api/auth/zk/prelogin", "POST", {"username": "rl_existing_user"})
+            assert st_pre == 200, f"prelogin was starved by zk_register bucket: {st_pre}"
+            st_rch, _ = _http_json(f"{rl_base}/api/auth/zk/registration-challenge", "POST", {"username": "rl_fresh_after"})
+            assert st_rch == 200, f"registration-challenge was starved by zk_register bucket: {st_rch}"
+
+            log_test("ZK Register Rate Limit: enforces 429 at 61st request/60s without starving prelogin or registration-challenge", True)
+        except Exception as e:
+            log_test("ZK Register Rate Limit", False, str(e))
+        finally:
+            _stop_server(rl_proc)
+            shutil.rmtree(rl_dir, ignore_errors=True)
     finally:
         _stop_server(mu_proc)
         shutil.rmtree(mu_dir, ignore_errors=True)

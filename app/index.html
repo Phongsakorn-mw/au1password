@@ -9455,22 +9455,36 @@
     downloadTextFile(`au1password-recovery-key-${uname}.txt`, `Au1Password Recovery Key\nAccount: ${uname}\nKey: ${pendingRegRecoveryKey.recoveryKeyString}\n`);
   }
 
+  function isUsernameTakenResponse(res, data) {
+    return Boolean(
+      res &&
+      res.status === 409 &&
+      (data?.code === "username_taken" || /already taken|already exists/i.test(data?.error || ""))
+    );
+  }
+
   function clearSensitiveWebAuthInputs() {
     const passInput = document.getElementById("masterPasswordInput");
     const confirmInput = document.getElementById("confirmPasswordInput");
-    const regVerifyEl = document.getElementById("regRecoveryVerifyInput");
+    const codeInput = document.getElementById("auth2faCodeInput");
+    const backupInput = document.getElementById("auth2faBackupInput");
+    const importPassInput = document.getElementById("importEncryptedPassInput");
     if (passInput) passInput.value = "";
     if (confirmInput) confirmInput.value = "";
-    if (regVerifyEl) regVerifyEl.value = "";
+    if (codeInput) codeInput.value = "";
+    if (backupInput) backupInput.value = "";
+    if (importPassInput) importPassInput.value = "";
+    resetModalSecretMask("auth2faBackupInput", "btnToggle2faBackupReveal");
+    resetRegRecoverySection();
+    if (typeof resetAccountRecoveryFlowState === "function") resetAccountRecoveryFlowState();
+    if (typeof resetLegacyMigrationFlowState === "function") resetLegacyMigrationFlowState();
+    if (typeof cleanupSettingsRecoveryUi === "function") cleanupSettingsRecoveryUi();
   }
 
   function switchAuthTab(mode) {
     authMode = mode;
     clearAuthValidation();
     clearSensitiveWebAuthInputs();
-    if (mode !== "register") {
-      resetRegRecoverySection();
-    }
     updateAuthTabLabels();
   }
 
@@ -9582,7 +9596,7 @@
           body: JSON.stringify(regPayload)
         });
         const data = await res.json().catch(() => ({}));
-        if (res.status === 409 && (data.code === "username_taken" || /already taken|already exists/i.test(data.error || ""))) {
+        if (isUsernameTakenResponse(res, data)) {
           const hintRow = document.getElementById("authLegacyHintRow");
           if (hintRow) hintRow.style.display = "block";
           const legacyEntryRow = document.getElementById("authLegacyMigrateEntryRow");
@@ -10559,7 +10573,7 @@
         body: JSON.stringify(regPayload)
       });
       const regData = await regRes.json().catch(() => ({}));
-      if (regRes.status === 409 && (regData.code === "username_taken" || /already taken|already exists/i.test(regData.error || ""))) {
+      if (isUsernameTakenResponse(regRes, regData)) {
         // Keep decrypted vault in RAM so user can choose an unused username without re-decrypting
         showLegacyMigBannerError("legacyMigStep2Error", t("legacy_mig_conflict_409", { username }));
         if (usernameEl) { usernameEl.classList.add("input-error"); usernameEl.focus(); }
