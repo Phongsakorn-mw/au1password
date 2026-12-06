@@ -2391,7 +2391,10 @@
 
         <div class="form-group" id="ghRepoGroup">
           <label class="form-label" data-i18n="sync_repo_label">Repository (owner/repo)</label>
-          <input type="text" class="form-input" id="ghRepoInput" placeholder="e.g. username/au1password-vault">
+          <div style="display: flex; gap: 6px;">
+            <input type="text" class="form-input" id="ghRepoInput" style="flex: 1;" placeholder="e.g. username/au1password-vault">
+            <button type="button" class="btn-secondary" id="btnAutoCreateGhRepo" style="white-space: nowrap; font-size: 11px; padding: 0 10px;" onclick="autoCreateGithubRepo()" data-i18n="sync_gh_auto_create_repo">+ Auto-Create Private Repo</button>
+          </div>
         </div>
 
         <div class="form-group" id="ghGistGroup" style="display: none;">
@@ -2400,7 +2403,10 @@
         </div>
 
         <div class="form-group">
-          <label class="form-label" data-i18n="sync_gh_pat_label">Personal Access Token (PAT with repo or gist scope)</label>
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 4px;">
+            <label class="form-label" style="margin: 0;" data-i18n="sync_gh_pat_label">Personal Access Token (PAT with repo or gist scope)</label>
+            <a href="https://github.com/settings/tokens/new?description=Au1Password+Vault+Sync&scopes=repo,gist" target="_blank" rel="noopener noreferrer" style="font-size: 11px; color: #60a5fa; text-decoration: none; white-space: nowrap;" data-i18n="sync_gh_create_pat_link">Authorize &amp; Generate PAT ↗</a>
+          </div>
           <input type="password" class="form-input" id="ghTokenInput" placeholder="ghp_xxxxxxxxxxxxxxxxxxxx">
         </div>
 
@@ -5320,6 +5326,8 @@
       sync_gist_label: "Gist ID (leave empty to auto-create)",
       sync_gh_pat_label: "Personal Access Token (PAT with repo or gist scope)",
       sync_save_gh: "Save GitHub Config",
+      sync_gh_auto_create_repo: "+ Auto-Create Private Repo",
+      sync_gh_create_pat_link: "Authorize & Generate PAT ↗",
       sync_gl_url_label: "GitLab Server URL",
       sync_gl_branch_label: "Branch",
       sync_gl_proj_label: "Project ID or URL-encoded Path",
@@ -5676,6 +5684,8 @@
       sync_gist_label: "Gist ID (เว้นว่างเพื่อสร้างใหม่อัตโนมัติ)",
       sync_gh_pat_label: "Personal Access Token (PAT สิทธิ์ repo หรือ gist)",
       sync_save_gh: "บันทึกค่า GitHub",
+      sync_gh_auto_create_repo: "+ สร้าง Private Repo อัตโนมัติ",
+      sync_gh_create_pat_link: "ขอสิทธิ์สร้าง Token (PAT) ↗",
       sync_gl_url_label: "URL เซิร์ฟเวอร์ GitLab",
       sync_gl_branch_label: "Branch",
       sync_gl_proj_label: "Project ID หรือ Path ของโปรเจกต์",
@@ -8977,6 +8987,42 @@
     } catch (e) {
       alert(t("sync_config_err", { err: e.message }));
       return false;
+    }
+  }
+
+  async function autoCreateGithubRepo() {
+    const btn = document.getElementById('btnAutoCreateGhRepo');
+    const token = document.getElementById('ghTokenInput')?.value.trim() || '';
+    const repoName = document.getElementById('ghRepoInput')?.value.trim() || 'au1password-vault';
+    const origText = btn ? btn.textContent : '';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = currentLang === 'th' ? 'กำลังสร้าง…' : 'Creating…';
+    }
+    try {
+      const res = await authFetch('/api/sync/github/create-repo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token, repo_name: repoName, set_active: true })
+      });
+      const data = await res.json();
+      if (data.success) {
+        const repoEl = document.getElementById('ghRepoInput');
+        const branchEl = document.getElementById('ghBranchInput');
+        if (repoEl && data.repo) repoEl.value = data.repo;
+        if (branchEl && data.branch) branchEl.value = data.branch;
+        showToast(data.message || `Ready: ${data.repo}`, 'success');
+        if (typeof loadSyncModalStatus === 'function') loadSyncModalStatus();
+      } else {
+        showToast(data.error || 'Failed to create GitHub repo', 'error');
+      }
+    } catch (err) {
+      showToast('Network error: ' + err.message, 'error');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
     }
   }
 

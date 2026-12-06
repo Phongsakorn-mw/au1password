@@ -1183,6 +1183,80 @@ def github_test_connection(token: str) -> dict:
         data = json.loads(resp.read().decode("utf-8"))
         return {"login": data.get("login"), "name": data.get("name"), "id": data.get("id")}
 
+
+def github_create_private_repo(token: str, repo_name: str = "au1password-vault") -> dict:
+    """Auto-create (or reuse existing private) GitHub repository for Zero-Knowledge vault sync."""
+    if not token:
+        raise ValueError("GitHub Personal Access Token (PAT) is required")
+    user_info = github_test_connection(token)
+    login = str(user_info.get("login") or "").strip()
+    if not login:
+        raise ValueError("Could not determine GitHub username from token")
+
+    raw_name = str(repo_name or "").strip()
+    if "/" in raw_name:
+        raw_name = raw_name.split("/", 1)[1].strip()
+    if not raw_name:
+        raw_name = "au1password-vault"
+    if not re.match(r"^[A-Za-z0-9._-]{1,100}$", raw_name):
+        raise ValueError("Invalid repository name. Use letters, numbers, '.', '_' or '-' only.")
+
+    payload = {
+        "name": raw_name,
+        "description": "Au1Password Zero-Knowledge Encrypted Vault",
+        "private": True,
+        "auto_init": True
+    }
+    req = urllib.request.Request(
+        "https://api.github.com/user/repos",
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST"
+    )
+    req.add_header("Authorization", f"Bearer {token}")
+    req.add_header("Accept", "application/vnd.github.v3+json")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("User-Agent", "Au1Password-Vault/1.0")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return {
+                "full_name": data.get("full_name") or f"{login}/{raw_name}",
+                "default_branch": data.get("default_branch") or "main",
+                "html_url": data.get("html_url") or f"https://github.com/{login}/{raw_name}",
+                "created": True,
+                "already_exists": False,
+                "login": login
+            }
+    except urllib.error.HTTPError as e:
+        if e.code == 403:
+            raise ValueError("GitHub token lacks 'repo' scope to create repositories. Create a PAT with 'repo' scope.")
+        if e.code == 422:
+            # Repo may already exist under this user — inspect and reuse if private
+            check_req = urllib.request.Request(f"https://api.github.com/repos/{login}/{raw_name}")
+            check_req.add_header("Authorization", f"Bearer {token}")
+            check_req.add_header("Accept", "application/vnd.github.v3+json")
+            check_req.add_header("User-Agent", "Au1Password-Vault/1.0")
+            try:
+                with urllib.request.urlopen(check_req, timeout=10) as existing_resp:
+                    existing = json.loads(existing_resp.read().decode("utf-8"))
+                    return {
+                        "full_name": existing.get("full_name") or f"{login}/{raw_name}",
+                        "default_branch": existing.get("default_branch") or "main",
+                        "html_url": existing.get("html_url") or f"https://github.com/{login}/{raw_name}",
+                        "created": False,
+                        "already_exists": True,
+                        "private": bool(existing.get("private", True)),
+                        "login": login
+                    }
+            except Exception:
+                pass
+        body = ""
+        try:
+            body = e.read().decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+        raise ValueError(f"GitHub repo creation failed (HTTP {e.code}): {body[:200]}")
+
 def github_upload_vault(cfg_gh: dict, vault_path: Path) -> dict:
     """Push Zero-Knowledge encrypted vault to GitHub (Private Repo or Gist)."""
     with open(vault_path, "rb") as f:
@@ -5068,6 +5142,53 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 }, 200, origin)
             except Exception as e:
                 self._send_json({"error": f"Pull from cloud failed: {str(e)}"}, 500, origin)
+
+        elif url.path == "/api/sync/github/create-repo":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
+            req_data = self._read_json()
+            raw_token = str(req_data.get("token", "")).strip()
+            repo_name = str(req_data.get("repo_name", "")).strip() or "au1password-vault"
+            set_active = bool(req_data.get("set_active", True))
+            cfg = load_config()
+            token = raw_token
+            if is_masked_or_empty_secret(token):
+                token = str(cfg.get("sync", {}).get("github", {}).get("token", "")).strip()
+            try:
+                created = github_create_private_repo(token, repo_name)
+                with _config_lock:
+                    cfg_latest = load_config()
+                    if "sync" not in cfg_latest:
+                        cfg_latest["sync"] = {}
+                    if "github" not in cfg_latest["sync"]:
+                        cfg_latest["sync"]["github"] = {}
+                    gh_cfg = cfg_latest["sync"]["github"]
+                    gh_cfg["enabled"] = True
+                    gh_cfg["target_type"] = "repo"
+                    gh_cfg["repo"] = created["full_name"]
+                    gh_cfg["branch"] = created["default_branch"]
+                    if not is_masked_or_empty_secret(raw_token):
+                        gh_cfg["token"] = raw_token
+                    if set_active:
+                        cfg_latest["sync"]["active_provider"] = "github"
+                    save_config(cfg_latest)
+                self._send_json({
+                    "success": True,
+                    "repo": created["full_name"],
+                    "branch": created["default_branch"],
+                    "html_url": created["html_url"],
+                    "created": created["created"],
+                    "already_exists": created["already_exists"],
+                    "active_provider": "github" if set_active else cfg_latest["sync"].get("active_provider"),
+                    "message": (
+                        f"Created private repo {created['full_name']}"
+                        if created["created"]
+                        else f"Connected to existing repo {created['full_name']}"
+                    )
+                }, 200, origin)
+            except Exception as e:
+                self._send_json({"error": str(e)}, 400, origin)
 
         elif url.path == "/api/sync/test":
             if not self._validate_session_token():
