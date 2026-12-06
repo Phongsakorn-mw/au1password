@@ -750,9 +750,17 @@ function validateServerUrlInput(rawInput) {
 function extractDomainHostname(urlStr) {
   try {
     if (!urlStr) return "";
-    let formatted = urlStr.trim();
-    if (!formatted.includes("://")) formatted = "https://" + formatted;
-    return new URL(formatted).hostname.toLowerCase();
+    let formatted = String(urlStr).trim();
+    if (!formatted) return "";
+    const isHostPort = /^[a-zA-Z0-9.-]+:\d+(\/|$)/.test(formatted);
+    if (!isHostPort && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(formatted)) {
+      if (!/^https?:\/\//i.test(formatted)) return "";
+    } else {
+      formatted = "https://" + formatted;
+    }
+    const parsed = new URL(formatted);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    return parsed.hostname.toLowerCase();
   } catch (e) {
     return "";
   }
@@ -1041,6 +1049,7 @@ async function handleUnlockWithPin(request) {
 
   if (currentAttempts >= maxAttempts) {
     await performLock({ reason: "locked", notifyServer: true, clearPin: true });
+    await setExtSettings({ lockMode: "master" }).catch(() => {});
     return { success: false, error: "pin_locked_out", remainingAttempts: 0 };
   }
 
@@ -1065,6 +1074,7 @@ async function handleUnlockWithPin(request) {
     const nextAttempts = currentAttempts + 1;
     if (nextAttempts >= maxAttempts) {
       await performLock({ reason: "locked", notifyServer: true, clearPin: true });
+      await setExtSettings({ lockMode: "master" }).catch(() => {});
       return { success: false, error: "pin_locked_out", remainingAttempts: 0 };
     }
     await sessionSet({ pinAttempts: nextAttempts });
@@ -2890,7 +2900,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       if (request.action === "lock") {
         const clearPin = request.clearPin === true || request.keepPin === false;
         await performLock({ reason: "locked", notifyServer: true, clearPin });
-        sendResponse({ success: true, data: { locked: true } });
+        const pinSnap = await getPinStatusSnapshot(false);
+        sendResponse({
+          success: true,
+          data: {
+            locked: true,
+            pinConfigured: pinSnap.pinConfigured,
+            pinUnlockAvailable: pinSnap.pinUnlockAvailable
+          },
+          pinConfigured: pinSnap.pinConfigured,
+          pinUnlockAvailable: pinSnap.pinUnlockAvailable
+        });
         return;
       }
 

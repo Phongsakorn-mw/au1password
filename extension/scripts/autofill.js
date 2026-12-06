@@ -270,10 +270,14 @@
           const clipsY = oy === "hidden" || oy === "clip" || oy === "auto" || oy === "scroll";
           if ((clipsX || clipsY) && parent.getBoundingClientRect) {
             const pRect = parent.getBoundingClientRect();
-            if (clipsX && (pRect.width <= 0 || rect.right <= pRect.left || rect.left >= pRect.right)) {
+            const badgeLeft = rect.right - 26;
+            const badgeRight = rect.right - 4;
+            const badgeTop = rect.top + (rect.height - 22) / 2;
+            const badgeBottom = badgeTop + 22;
+            if (clipsX && (pRect.width <= 0 || rect.right <= pRect.left || rect.left >= pRect.right || badgeRight > pRect.right + 1 || badgeLeft < pRect.left - 1)) {
               return null;
             }
-            if (clipsY && (pRect.height <= 0 || rect.bottom <= pRect.top || rect.top >= pRect.bottom)) {
+            if (clipsY && (pRect.height <= 0 || rect.bottom <= pRect.top || rect.top >= pRect.bottom || badgeBottom > pRect.bottom + 1 || badgeTop < pRect.top - 1)) {
               return null;
             }
           }
@@ -335,7 +339,7 @@
     if (isSearchOrNonLoginInput(el)) return false;
 
     const type = (el.type || "").toLowerCase();
-    let isCandidate = type === "password" || type === "email";
+    let isCandidate = type === "password" || type === "email" || (el.getAttribute && el.getAttribute(PW_ATTR) === "true");
 
     if (!isCandidate) {
       const container = findAuthContainer(el);
@@ -509,6 +513,9 @@
       closeDropdown();
     }
     scheduleBadgeReposition();
+    if (extSettings.showAutofillIcon) {
+      debouncedScan();
+    }
   }, { capture: true, passive: true });
 
   window.addEventListener("resize", () => {

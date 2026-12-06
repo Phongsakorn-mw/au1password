@@ -122,7 +122,7 @@ const EXT_I18N = {
     vault_tab: "Vault",
     gen_tab: "Generator",
     sync_tab: "Auto-Sync",
-    health_tab: "Health",
+    health_tab: "Settings",
     unlock_title: "Unlock",
     create_zk_title: "Create",
     unlock_btn: "Unlock",
@@ -364,6 +364,7 @@ const EXT_I18N = {
     setting_show_inline_toast: "Show inline toast notifications",
     settings_updated_toast: "Settings updated",
     settings_update_failed: "Failed to update settings",
+    pin_not_configured_toast: "Set a Quick PIN first before enabling PIN lock",
     never_save_title: "Suppressed Sites (Never Save)",
     never_save_clear_all: "Clear all",
     never_save_empty: "No suppressed sites",
@@ -388,7 +389,7 @@ const EXT_I18N = {
     vault_tab: "คลังข้อมูล",
     gen_tab: "สุ่มรหัสผ่าน",
     sync_tab: "ซิงค์คลาวด์",
-    health_tab: "ความปลอดภัย",
+    health_tab: "ตั้งค่า",
     unlock_title: "ปลดล็อก",
     create_zk_title: "สร้างบัญชี",
     unlock_btn: "ปลดล็อก",
@@ -630,6 +631,7 @@ const EXT_I18N = {
     setting_show_inline_toast: "แสดงการแจ้งเตือนบนหน้าเว็บ",
     settings_updated_toast: "อัปเดตการตั้งค่าแล้ว",
     settings_update_failed: "อัปเดตการตั้งค่าไม่สำเร็จ",
+    pin_not_configured_toast: "กรุณาตั้งรหัส Quick PIN ก่อนเปิดใช้งานโหมดล็อกด้วย PIN",
     never_save_title: "เว็บไซต์ที่ละเว้น (ไม่บันทึกรหัส)",
     never_save_clear_all: "ล้างทั้งหมด",
     never_save_empty: "ไม่มีเว็บไซต์ที่ถูกละเว้น",
@@ -1090,9 +1092,17 @@ async function getTotp(secret) {
 function extractDomainHostname(urlStr) {
   try {
     if (!urlStr) return "";
-    let formatted = urlStr.trim();
-    if (!formatted.includes("://")) formatted = "https://" + formatted;
-    return new URL(formatted).hostname.toLowerCase();
+    let formatted = String(urlStr).trim();
+    if (!formatted) return "";
+    const isHostPort = /^[a-zA-Z0-9.-]+:\d+(\/|$)/.test(formatted);
+    if (!isHostPort && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(formatted)) {
+      if (!/^https?:\/\//i.test(formatted)) return "";
+    } else {
+      formatted = "https://" + formatted;
+    }
+    const parsed = new URL(formatted);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    return parsed.hostname.toLowerCase();
   } catch (e) {
     return "";
   }
@@ -2424,7 +2434,10 @@ function updateExtSettingsPatch(partial, { successToast = "", onDone = null } = 
     const runtimeErr = chrome.runtime.lastError;
     if (runtimeErr || !res || !res.success) {
       syncExtSettingsUI();
-      showToast(res?.error || runtimeErr?.message || extT("settings_update_failed"), true);
+      const errMsg = res?.error === "pin_not_configured"
+        ? extT("pin_not_configured_toast")
+        : (res?.error || runtimeErr?.message || extT("settings_update_failed"));
+      showToast(errMsg, true);
       if (onDone) onDone(false, res);
       return;
     }
