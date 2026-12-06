@@ -1,16 +1,20 @@
 // Au1Password Extension - Popup Script
 let allItems = [];
+let itemsById = new Map();
+let renderSeq = 0;
 let vaultStateVersion = 0;
 let popupVaultLocked = true;
 let currentHost = "";
 let currentFullUrl = "";
-let rootHost = "";
 let targetAutofillTabId = null;
 let activeCategory = "all";
 let isPasswordVisible = false;
 let isTotpSecretVisible = false;
 let isDrawerTotpCodeVisible = false;
 const revealedTotpIds = new Set();
+const totpCodeCache = new Map();
+let toastTimer = null;
+let searchDebounceTimer = null;
 let isSaving = false;
 let isDeleting = false;
 let currentPopupLang = "en";
@@ -23,6 +27,82 @@ let popupStagedBackup = null;
 let popupBackupRevealed = false;
 let popupTwofaEnabled = false;
 let popupRecoveryState = null;
+
+const DEFAULT_EXT_SETTINGS = {
+  showAutofillIcon: true,
+  showAutofillDropdown: true,
+  showSaveBanner: true,
+  showInlineToast: true,
+  autoLockEnabled: true,
+  autoLockMins: 15,
+  lockMode: "master"
+};
+const PRESET_AUTOLOCK_VALUES = new Set(["1", "5", "15", "30", "60", "0"]);
+let extSettingsState = { ...DEFAULT_EXT_SETTINGS };
+let extSettingsSupported = false;
+let pinConfiguredState = false;
+let pinUnlockAvailableState = false;
+let userChoseMasterPassword = false;
+let neverSaveOriginsState = [];
+let pinActionInFlight = false;
+let pinUnlockInFlight = false;
+
+function getPopupSearchParams() {
+  return new URLSearchParams(window.location.search || "");
+}
+
+function isPreviewMode() {
+  return getPopupSearchParams().get("preview") === "1" || !window.chrome?.runtime?.sendMessage;
+}
+
+function rebuildItemsIndex() {
+  itemsById = new Map();
+  for (const it of allItems) {
+    if (it && it.id) itemsById.set(it.id, it);
+  }
+}
+
+function syncItemsIndexIfNeeded() {
+  if (allItems.length === 0) {
+    if (itemsById.size > 0) itemsById.clear();
+    return;
+  }
+  if (itemsById.size !== allItems.length) {
+    rebuildItemsIndex();
+  }
+}
+
+function appendNodesWithFragment(container, nodes) {
+  if (!container || !nodes || nodes.length === 0) return;
+  if (typeof document.createDocumentFragment === "function") {
+    const frag = document.createDocumentFragment();
+    for (const node of nodes) frag.appendChild(node);
+    container.appendChild(frag);
+  } else {
+    for (const node of nodes) container.appendChild(node);
+  }
+}
+
+function generateRecoveryKeyWithFallback() {
+  if (typeof Au1Crypto !== "undefined" && typeof Au1Crypto.generateRecoveryKeyPair === "function") {
+    return Au1Crypto.generateRecoveryKeyPair().then((kp) => {
+      if (kp.scalarBytes) kp.scalarBytes.fill(0);
+      return kp.recoveryKeyString;
+    });
+  }
+  if (window.chrome?.runtime?.sendMessage) {
+    return new Promise((resolve, reject) => {
+      chrome.runtime.sendMessage({ action: "generateRecoveryKeyPair" }, (kpRes) => {
+        if (!kpRes?.success || !kpRes.recoveryKeyString) {
+          reject(new Error(kpRes?.error || "Failed to generate recovery key"));
+          return;
+        }
+        resolve(kpRes.recoveryKeyString);
+      });
+    });
+  }
+  return Promise.reject(new Error("Recovery key generator unavailable"));
+}
 
 const EXT_I18N = {
   en: {
@@ -244,7 +324,52 @@ const EXT_I18N = {
     rec_enrolled_toast: "Recovery Key enrolled",
     rec_rotated_toast: "Recovery Key rotated",
     rec_revoked_toast: "Recovery Key revoked",
-    bak_activated_toast: "Backup codes activated"
+    bak_activated_toast: "Backup codes activated",
+    autolock_enabled_label: "Enable Auto-Lock",
+    autolock_opt_1: "1 minute",
+    autolock_opt_custom: "Custom (1–1440 min)",
+    autolock_custom_ph: "Minutes (1–1440)",
+    autolock_custom_invalid: "Enter a timeout between 1 and 1440 minutes",
+    autolock_disabled_toast: "Auto-lock disabled",
+    autolock_enabled_toast: "Auto-lock enabled",
+    lock_mode_label: "Lock Mode",
+    lock_mode_master: "Master Password",
+    lock_mode_pin: "Quick PIN",
+    lock_mode_updated_toast: "Lock mode updated",
+    pin_setup_title: "Quick PIN Lock",
+    pin_status_configured: "Configured",
+    pin_status_not_set: "Not Set",
+    pin_setup_hint: "4–8 digits. Unlocks after initial Master Password sign-in in this browser session.",
+    pin_new_ph: "New PIN (4–8 digits)",
+    pin_confirm_ph: "Confirm PIN",
+    pin_save_btn: "Save PIN",
+    pin_disable_btn: "Disable PIN",
+    pin_saving_btn: "Saving…",
+    pin_invalid_format: "PIN must be 4 to 8 digits",
+    pin_mismatch: "PINs do not match",
+    pin_saved_toast: "Quick PIN saved",
+    pin_cleared_toast: "Quick PIN disabled",
+    pin_need_setup_hint: "Set a Quick PIN below to enable PIN unlock",
+    pin_unlock_subtitle: "Enter your 4–8 digit Quick PIN to unlock.",
+    pin_unlock_ph: "Enter Quick PIN",
+    pin_use_master_btn: "Use Master Password",
+    pin_invalid_attempts: "Incorrect PIN ({count} attempt(s) remaining)",
+    pin_invalid_err: "Incorrect PIN",
+    pin_locked_out_msg: "Too many incorrect PIN attempts. Enter your Master Password to unlock.",
+    pin_not_available_msg: "Quick PIN unlock is unavailable for this session. Enter your Master Password.",
+    settings_autofill_title: "Autofill & Display",
+    setting_show_autofill_icon: "Show floating icon on login fields",
+    setting_show_autofill_dropdown: "Show inline autofill dropdown",
+    setting_show_save_banner: "Show post-login save/update banner",
+    setting_show_inline_toast: "Show inline toast notifications",
+    settings_updated_toast: "Settings updated",
+    settings_update_failed: "Failed to update settings",
+    never_save_title: "Suppressed Sites (Never Save)",
+    never_save_clear_all: "Clear all",
+    never_save_empty: "No suppressed sites",
+    never_save_remove: "Remove",
+    never_save_removed_toast: "Removed suppressed site",
+    never_save_cleared_toast: "Cleared all suppressed sites"
   },
   th: {
     locked: "ล็อกอยู่",
@@ -465,7 +590,52 @@ const EXT_I18N = {
     rec_enrolled_toast: "บันทึก Recovery Key แล้ว",
     rec_rotated_toast: "เปลี่ยน Recovery Key แล้ว",
     rec_revoked_toast: "เพิกถอน Recovery Key แล้ว",
-    bak_activated_toast: "เปิดใช้งานรหัสสำรองแล้ว"
+    bak_activated_toast: "เปิดใช้งานรหัสสำรองแล้ว",
+    autolock_enabled_label: "เปิดใช้การล็อกอัตโนมัติ",
+    autolock_opt_1: "1 นาที",
+    autolock_opt_custom: "กำหนดเอง (1–1440 นาที)",
+    autolock_custom_ph: "จำนวนนาที (1–1440)",
+    autolock_custom_invalid: "กรุณาระบุเวลาระหว่าง 1 ถึง 1440 นาที",
+    autolock_disabled_toast: "ปิดการล็อกอัตโนมัติแล้ว",
+    autolock_enabled_toast: "เปิดการล็อกอัตโนมัติแล้ว",
+    lock_mode_label: "โหมดการล็อก",
+    lock_mode_master: "รหัสผ่านหลัก (Master Password)",
+    lock_mode_pin: "รหัส PIN ด่วน",
+    lock_mode_updated_toast: "อัปเดตโหมดการล็อกแล้ว",
+    pin_setup_title: "ล็อกด้วยรหัส PIN ด่วน",
+    pin_status_configured: "ตั้งค่าแล้ว",
+    pin_status_not_set: "ยังไม่ได้ตั้งค่า",
+    pin_setup_hint: "ตัวเลข 4–8 หลัก ใช้ปลดล็อกหลังจากเข้าสู่ระบบด้วยรหัสผ่านหลักในเซสชันนี้แล้ว",
+    pin_new_ph: "PIN ใหม่ (ตัวเลข 4–8 หลัก)",
+    pin_confirm_ph: "ยืนยัน PIN",
+    pin_save_btn: "บันทึก PIN",
+    pin_disable_btn: "ปิดใช้ PIN",
+    pin_saving_btn: "กำลังบันทึก…",
+    pin_invalid_format: "รหัส PIN ต้องเป็นตัวเลข 4 ถึง 8 หลัก",
+    pin_mismatch: "รหัส PIN ทั้งสองช่องไม่ตรงกัน",
+    pin_saved_toast: "บันทึกรหัส PIN แล้ว",
+    pin_cleared_toast: "ปิดการใช้รหัส PIN แล้ว",
+    pin_need_setup_hint: "ตั้งค่ารหัส PIN ด้านล่างเพื่อเปิดใช้การปลดล็อกด้วย PIN",
+    pin_unlock_subtitle: "กรอกรหัส PIN 4–8 หลักเพื่อปลดล็อก",
+    pin_unlock_ph: "กรอกรหัส PIN",
+    pin_use_master_btn: "ใช้รหัสผ่านหลักแทน",
+    pin_invalid_attempts: "รหัส PIN ไม่ถูกต้อง (เหลือโอกาสอีก {count} ครั้ง)",
+    pin_invalid_err: "รหัส PIN ไม่ถูกต้อง",
+    pin_locked_out_msg: "กรอกรหัส PIN ผิดเกินจำนวนที่กำหนด กรุณาปลดล็อกด้วยรหัสผ่านหลัก",
+    pin_not_available_msg: "ไม่สามารถใช้ PIN ปลดล็อกในเซสชันนี้ได้ กรุณากรอกรหัสผ่านหลัก",
+    settings_autofill_title: "การกรอกอัตโนมัติและการแสดงผล",
+    setting_show_autofill_icon: "แสดงไอคอนลอยบนช่องกรอกเข้าสู่ระบบ",
+    setting_show_autofill_dropdown: "แสดงรายการดรอปดาวน์กรอกอัตโนมัติ",
+    setting_show_save_banner: "แสดงแถบแจ้งเตือนบันทึก/อัปเดตรหัสหลังเข้าสู่ระบบ",
+    setting_show_inline_toast: "แสดงการแจ้งเตือนบนหน้าเว็บ",
+    settings_updated_toast: "อัปเดตการตั้งค่าแล้ว",
+    settings_update_failed: "อัปเดตการตั้งค่าไม่สำเร็จ",
+    never_save_title: "เว็บไซต์ที่ละเว้น (ไม่บันทึกรหัส)",
+    never_save_clear_all: "ล้างทั้งหมด",
+    never_save_empty: "ไม่มีเว็บไซต์ที่ถูกละเว้น",
+    never_save_remove: "ลบ",
+    never_save_removed_toast: "ลบเว็บไซต์ที่ละเว้นแล้ว",
+    never_save_cleared_toast: "ล้างรายการเว็บไซต์ที่ละเว้นทั้งหมดแล้ว"
   }
 };
 
@@ -570,20 +740,59 @@ function applyPopupI18n() {
   const isSwitchOpen = Boolean(switchBox && switchBox.style.display === "block");
   setTxt("btnToggleLockedServerSwitch", isSwitchOpen ? "locked_server_hide" : "locked_server_change");
   setTxt("settingsAutoLockTitle", "settings_autolock_title");
+  setTxt("settingAutoLockEnabledLabel", "autolock_enabled_label");
   setTxt("settingsAutoLockLabel", "settings_autolock_label");
   const autoLockSel = document.getElementById("settingAutoLockMins");
   if (autoLockSel) {
     const autoLockOptMap = {
+      "1": "autolock_opt_1",
       "5": "autolock_opt_5",
       "15": "autolock_opt_15",
       "30": "autolock_opt_30",
       "60": "autolock_opt_60",
+      "custom": "autolock_opt_custom",
       "0": "autolock_opt_0"
     };
     Array.from(autoLockSel.options || []).forEach(opt => {
       if (autoLockOptMap[opt.value]) opt.textContent = extT(autoLockOptMap[opt.value]);
     });
   }
+  const customAutoLockInp = document.getElementById("settingAutoLockCustomMins");
+  if (customAutoLockInp) customAutoLockInp.placeholder = extT("autolock_custom_ph");
+  setTxt("btnSaveCustomAutoLock", "settings_save");
+
+  setTxt("settingLockModeLabel", "lock_mode_label");
+  const lockModeSel = document.getElementById("settingLockMode");
+  if (lockModeSel) {
+    const lockModeOptMap = { master: "lock_mode_master", pin: "lock_mode_pin" };
+    Array.from(lockModeSel.options || []).forEach(opt => {
+      if (lockModeOptMap[opt.value]) opt.textContent = extT(lockModeOptMap[opt.value]);
+    });
+  }
+
+  setTxt("pinSetupTitle", "pin_setup_title");
+  setTxt("pinSetupHint", "pin_setup_hint");
+  const pinNewInp = document.getElementById("inputPinNew");
+  if (pinNewInp) pinNewInp.placeholder = extT("pin_new_ph");
+  const pinConfirmInp = document.getElementById("inputPinConfirm");
+  if (pinConfirmInp) pinConfirmInp.placeholder = extT("pin_confirm_ph");
+  if (!pinActionInFlight) setTxt("btnSavePin", "pin_save_btn");
+  setTxt("btnClearPin", "pin_disable_btn");
+  if (typeof syncPinStatusBadgeUI === "function") syncPinStatusBadgeUI();
+
+  setTxt("settingsAutofillTitle", "settings_autofill_title");
+  setTxt("settingShowAutofillIconLabel", "setting_show_autofill_icon");
+  setTxt("settingShowAutofillDropdownLabel", "setting_show_autofill_dropdown");
+  setTxt("settingShowSaveBannerLabel", "setting_show_save_banner");
+  setTxt("settingShowInlineToastLabel", "setting_show_inline_toast");
+  setTxt("neverSaveOriginsTitle", "never_save_title");
+  setTxt("btnClearNeverSaveOrigins", "never_save_clear_all");
+  if (!popupVaultLocked && typeof renderNeverSaveOriginsList === "function") renderNeverSaveOriginsList();
+
+  const pinUnlockInp = document.getElementById("pinUnlockInput");
+  if (pinUnlockInp) pinUnlockInp.placeholder = extT("pin_unlock_ph");
+  if (!pinUnlockInFlight) setTxt("btnUnlockWithPin", "unlock_btn");
+  setTxt("btnSwitchToMasterPassword", "pin_use_master_btn");
   setTxt("popupSettingsRecWarn", "rec_warn_settings");
   setTxt("popupSettingsRecSavedText", "rec_saved_confirm");
   setTxt("btnCopyPopupSettingsRec", "copy");
@@ -637,6 +846,7 @@ function applyPopupI18n() {
   const subTitle = document.getElementById("unlockSubtitle");
   if (subTitle) {
     if (authMode === "register") subTitle.textContent = extT("unlock_sub_register");
+    else if (typeof isPinUnlockVisible === "function" && isPinUnlockVisible()) subTitle.textContent = extT("pin_unlock_subtitle");
     else if (isLocalVaultUninitialized) subTitle.textContent = extT("local_uninitialized_hint");
     else if (isSingleUserServer) subTitle.textContent = extT("unlock_sub_single");
     else {
@@ -802,32 +1012,52 @@ function generatePin(length = 6) {
 }
 
 // 4. TOTP Computation
+const B32_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+function getTotpSecondsLeft(nowMs = Date.now()) {
+  const epoch = Math.floor(nowMs / 1000);
+  return 30 - (epoch % 30);
+}
+
+function parseBase32Secret(secret) {
+  if (!secret) return null;
+  const clean = String(secret).toUpperCase().replace(/[^A-Z2-7]/g, "");
+  if (!clean) return null;
+  let bits = "";
+  for (let i = 0; i < clean.length; i++) {
+    const val = B32_CHARS.indexOf(clean.charAt(i));
+    if (val === -1) return null;
+    bits += val.toString(2).padStart(5, "0");
+  }
+  const bytes = [];
+  for (let i = 0; i + 8 <= bits.length; i += 8) {
+    bytes.push(parseInt(bits.substring(i, i + 8), 2));
+  }
+  if (bytes.length === 0) return null;
+  return { clean, keyBytes: new Uint8Array(bytes) };
+}
+
 async function getTotp(secret) {
   try {
-    if (!secret) return null;
-    const b32chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-    const clean = secret.toUpperCase().replace(/[^A-Z2-7]/g, "");
-    if (!clean) return null;
-    let bits = "";
-    for (let i = 0; i < clean.length; i++) {
-      const val = b32chars.indexOf(clean.charAt(i));
-      if (val === -1) return null;
-      bits += val.toString(2).padStart(5, "0");
+    const parsed = parseBase32Secret(secret);
+    if (!parsed) return null;
+    const nowMs = Date.now();
+    const timeStep = Math.floor(nowMs / 30000);
+    const secondsLeft = getTotpSecondsLeft(nowMs);
+    const cacheKey = `${parsed.clean}:${timeStep}`;
+
+    const cachedOtp = totpCodeCache.get(cacheKey);
+    if (cachedOtp) {
+      return { otp: cachedOtp, secondsLeft };
     }
-    const bytes = [];
-    for (let i = 0; i + 8 <= bits.length; i += 8) {
-      bytes.push(parseInt(bits.substring(i, i + 8), 2));
-    }
-    const keyBytes = new Uint8Array(bytes);
-    const epoch = Math.floor(Date.now() / 1000);
-    const timeStep = Math.floor(epoch / 30);
+
     const timeBuf = new ArrayBuffer(8);
     const timeView = new DataView(timeBuf);
     timeView.setUint32(4, timeStep, false);
 
     const cryptoKey = await crypto.subtle.importKey(
       "raw",
-      keyBytes,
+      parsed.keyBytes,
       { name: "HMAC", hash: "SHA-1" },
       false,
       ["sign"]
@@ -841,7 +1071,15 @@ async function getTotp(secret) {
       ((hmac[offset + 2] & 0xff) << 8) |
       (hmac[offset + 3] & 0xff);
     const otp = (code % 1000000).toString().padStart(6, "0");
-    const secondsLeft = 30 - (epoch % 30);
+
+    if (totpCodeCache.size > 128) {
+      const suffix = `:${timeStep}`;
+      for (const k of totpCodeCache.keys()) {
+        if (!k.endsWith(suffix)) totpCodeCache.delete(k);
+      }
+      if (totpCodeCache.size > 256) totpCodeCache.clear();
+    }
+    totpCodeCache.set(cacheKey, otp);
     return { otp, secondsLeft };
   } catch (e) {
     return null;
@@ -877,10 +1115,14 @@ function itemMatchesHost(item, targetHost) {
 function showToast(text, isError = false) {
   const t = document.getElementById("toast");
   if (!t) return;
+  if (toastTimer) clearTimeout(toastTimer);
   t.textContent = text;
   t.classList.toggle("toast-error", !!isError);
   t.classList.add("show");
-  setTimeout(() => t.classList.remove("show"), 1800);
+  toastTimer = setTimeout(() => {
+    t.classList.remove("show");
+    toastTimer = null;
+  }, 1800);
 }
 
 // Copy helper
@@ -938,32 +1180,41 @@ function switchTab(tabName) {
   tabSync.style.display = tabName === "sync" ? "flex" : "none";
   tabSettings.style.display = tabName === "settings" ? "flex" : "none";
 
-  if (tabName === "gen") {
+  if (tabName === "vault") {
+    if (revealedTotpIds.size > 0) updateAllTotpTimers();
+  } else if (tabName === "gen") {
     refreshGenOutput();
   } else if (tabName === "sync") {
     loadSyncStatus();
   } else if (tabName === "settings") {
     updateHealthMetrics();
-    loadAutoLockSetting();
+    if (typeof loadExtSettings === "function") loadExtSettings();
+    else loadAutoLockSetting();
+    if (typeof loadNeverSaveOrigins === "function") loadNeverSaveOrigins();
     if (typeof loadExtensionRecoverySettings === "function") loadExtensionRecoverySettings();
   }
 }
 
-// In-place live TOTP timer updater (Zero DOM destruction, zero scroll jumps)
+// In-place live TOTP timer updater (skips hidden tab & masked cards; cached per 30s window)
 async function updateAllTotpTimers() {
+  if (popupVaultLocked || document.body.classList.contains("vault-locked")) return;
+  const tabVault = document.getElementById("tabVault");
+  if (!tabVault || tabVault.style.display === "none") return;
+  if (revealedTotpIds.size === 0) return;
+
+  syncItemsIndexIfNeeded();
   const cards = document.querySelectorAll(".item-card[data-id]");
   for (const card of cards) {
     const id = card.dataset.id;
-    const it = allItems.find(x => x.id === id);
+    if (!revealedTotpIds.has(id)) continue;
+    const it = itemsById.get(id);
     if (!it || !it.totp) continue;
     const td = await getTotp(it.totp);
     if (!td) continue;
     const codeEl = card.querySelector(".totp-code");
     const timerEl = card.querySelector(".totp-timer");
     if (codeEl) {
-      codeEl.textContent = revealedTotpIds.has(id)
-        ? `${td.otp.slice(0, 3)} ${td.otp.slice(3)}`
-        : "••• •••";
+      codeEl.textContent = `${td.otp.slice(0, 3)} ${td.otp.slice(3)}`;
     }
     if (timerEl) timerEl.textContent = `${td.secondsLeft}s`;
   }
@@ -977,14 +1228,23 @@ async function createItemCard(it, isSuggested = false, reusedSet = null) {
 
   let totpHtml = "";
   if (it.totp) {
-    const totpData = await getTotp(it.totp);
-    if (totpData) {
-      const isRevealed = revealedTotpIds.has(it.id);
-      const dispCode = isRevealed ? `${totpData.otp.slice(0, 3)} ${totpData.otp.slice(3)}` : "••• •••";
+    const isRevealed = revealedTotpIds.has(it.id);
+    let dispCode = "••• •••";
+    let secondsLeft = null;
+    if (isRevealed) {
+      const totpData = await getTotp(it.totp);
+      if (totpData) {
+        dispCode = `${totpData.otp.slice(0, 3)} ${totpData.otp.slice(3)}`;
+        secondsLeft = totpData.secondsLeft;
+      }
+    } else if (parseBase32Secret(it.totp)) {
+      secondsLeft = getTotpSecondsLeft();
+    }
+    if (secondsLeft !== null) {
       totpHtml = `
         <div class="totp-row">
           <span class="totp-code">${dispCode}</span>
-          <span class="totp-timer">${totpData.secondsLeft}s</span>
+          <span class="totp-timer">${secondsLeft}s</span>
           <button type="button" class="btn-sm btn-toggle-totp" style="margin-left: auto;">${escapeHtml(extT(isRevealed ? "mask" : "reveal"))}</button>
           <button type="button" class="btn-sm btn-copy-totp">${escapeHtml(extT("copy_otp"))}</button>
         </div>
@@ -1113,19 +1373,24 @@ async function createItemCard(it, isSuggested = false, reusedSet = null) {
   if (btnToggleTotp) {
     btnToggleTotp.addEventListener("click", async (e) => {
       e.stopPropagation();
-      if (revealedTotpIds.has(it.id)) {
-        revealedTotpIds.delete(it.id);
-      } else {
+      const willReveal = !revealedTotpIds.has(it.id);
+      if (willReveal) {
         revealedTotpIds.add(it.id);
+      } else {
+        revealedTotpIds.delete(it.id);
       }
-      const td = await getTotp(it.totp);
       const codeEl = card.querySelector(".totp-code");
-      if (codeEl) {
-        codeEl.textContent = (revealedTotpIds.has(it.id) && td)
-          ? `${td.otp.slice(0, 3)} ${td.otp.slice(3)}`
-          : "••• •••";
+      const timerEl = card.querySelector(".totp-timer");
+      if (willReveal) {
+        const td = await getTotp(it.totp);
+        if (codeEl) {
+          codeEl.textContent = td ? `${td.otp.slice(0, 3)} ${td.otp.slice(3)}` : "••• •••";
+        }
+        if (timerEl && td) timerEl.textContent = `${td.secondsLeft}s`;
+      } else if (codeEl) {
+        codeEl.textContent = "••• •••";
       }
-      btnToggleTotp.textContent = extT(revealedTotpIds.has(it.id) ? "mask" : "reveal");
+      btnToggleTotp.textContent = extT(willReveal ? "mask" : "reveal");
     });
   }
 
@@ -1143,13 +1408,13 @@ async function createItemCard(it, isSuggested = false, reusedSet = null) {
 
 // RENDER ALL ITEMS
 async function renderAllItems(query = "") {
+  const seq = ++renderSeq;
+  rebuildItemsIndex();
+
   const matchedContainer = document.getElementById("matchedList");
   const matchedSection = document.getElementById("matchedSection");
   const allContainer = document.getElementById("allItemsList");
   const allSectionTitle = document.getElementById("allSectionTitle");
-
-  matchedContainer.innerHTML = "";
-  allContainer.innerHTML = "";
 
   const q = query.toLowerCase().trim();
 
@@ -1210,25 +1475,36 @@ async function renderAllItems(query = "") {
   const finalMatched = matchedItems.filter(filterFn);
   const finalAll = otherItems.filter(filterFn);
 
+  const matchedCards = [];
+  for (const it of finalMatched) {
+    if (seq !== renderSeq) return;
+    matchedCards.push(await createItemCard(it, true, reusedSet));
+  }
+
+  const allCards = [];
+  for (const it of finalAll) {
+    if (seq !== renderSeq) return;
+    allCards.push(await createItemCard(it, false, reusedSet));
+  }
+
+  if (seq !== renderSeq) return;
+
+  matchedContainer.innerHTML = "";
+  allContainer.innerHTML = "";
+
   // Render Matched Section
-  if (finalMatched.length > 0) {
+  if (matchedCards.length > 0) {
     matchedSection.style.display = "block";
-    for (const it of finalMatched) {
-      const card = await createItemCard(it, true, reusedSet);
-      matchedContainer.appendChild(card);
-    }
+    appendNodesWithFragment(matchedContainer, matchedCards);
   } else {
     matchedSection.style.display = "none";
   }
 
   // Render All Section
-  if (finalAll.length > 0) {
-    allSectionTitle.textContent = finalMatched.length > 0 ? extT("other_vault_items") : extT("all_vault_items");
-    for (const it of finalAll) {
-      const card = await createItemCard(it, false, reusedSet);
-      allContainer.appendChild(card);
-    }
-  } else if (finalMatched.length === 0) {
+  if (allCards.length > 0) {
+    allSectionTitle.textContent = matchedCards.length > 0 ? extT("other_vault_items") : extT("all_vault_items");
+    appendNodesWithFragment(allContainer, allCards);
+  } else if (matchedCards.length === 0) {
     const hasAnyActive = allItems.some(it => !it.trashed && !it.archived);
     const hasFilter = Boolean(q) || activeCategory !== "all";
     const emptyEl = document.createElement("div");
@@ -1342,10 +1618,10 @@ function openItemEditor(item = null) {
     document.getElementById("editFavorite").checked = !!item.favorite;
     document.getElementById("editNotes").value = item.notes || "";
     btnOpenUrl.style.display = item.url ? "block" : "none";
-    updateDrawerTotpPreview(item.totp);
   }
 
   drawer.style.display = "flex";
+  if (item) updateDrawerTotpPreview(item.totp);
   document.getElementById("editTitle").focus();
 }
 
@@ -1376,6 +1652,10 @@ function closeItemEditor() {
 
 // Live TOTP preview in drawer (masked by default until user clicks Reveal)
 async function updateDrawerTotpPreview(secret) {
+  const drawer = document.getElementById("itemEditDrawer");
+  if (!drawer || !drawer.style.display || drawer.style.display === "none") {
+    return;
+  }
   const previewBox = document.getElementById("editTotpPreview");
   const codeEl = document.getElementById("editTotpCode");
   const timerEl = document.getElementById("editTotpTimer");
@@ -1386,12 +1666,24 @@ async function updateDrawerTotpPreview(secret) {
     return;
   }
 
+  if (!isDrawerTotpCodeVisible) {
+    if (parseBase32Secret(secret)) {
+      previewBox.style.display = "flex";
+      codeEl.textContent = "••• •••";
+      timerEl.textContent = `${getTotpSecondsLeft()}s`;
+      if (toggleBtn) toggleBtn.textContent = extT("reveal");
+    } else {
+      previewBox.style.display = "none";
+    }
+    return;
+  }
+
   const td = await getTotp(secret);
   if (td) {
     previewBox.style.display = "flex";
-    codeEl.textContent = isDrawerTotpCodeVisible ? `${td.otp.slice(0, 3)} ${td.otp.slice(3)}` : "••• •••";
+    codeEl.textContent = `${td.otp.slice(0, 3)} ${td.otp.slice(3)}`;
     timerEl.textContent = `${td.secondsLeft}s`;
-    if (toggleBtn) toggleBtn.textContent = extT(isDrawerTotpCodeVisible ? "mask" : "reveal");
+    if (toggleBtn) toggleBtn.textContent = extT("mask");
   } else {
     previewBox.style.display = "none";
   }
@@ -1417,7 +1709,8 @@ function handleSaveItem(e) {
     urlVal = "https://" + urlVal;
   }
 
-  const existing = allItems.find(it => it.id === id);
+  syncItemsIndexIfNeeded();
+  const existing = itemsById.get(id);
   const itemData = {
     ...(existing || {}),
     id: id || generateItemId(),
@@ -1440,8 +1733,7 @@ function handleSaveItem(e) {
   if (btnSaveTop) { btnSaveTop.textContent = extT("saving"); btnSaveTop.disabled = true; }
   isSaving = true;
 
-  const urlParams = new URLSearchParams(window.location.search);
-  const isPreview = urlParams.get("preview") === "1" || !window.chrome?.runtime?.sendMessage;
+  const isPreview = isPreviewMode();
 
   const restoreSaveButtons = () => {
     btnSave.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg> ${escapeHtml(extT("save_sync"))}`;
@@ -1450,7 +1742,7 @@ function handleSaveItem(e) {
     isSaving = false;
   };
 
-  if (window.chrome?.runtime?.sendMessage && !isPreview) {
+  if (!isPreview) {
     chrome.runtime.sendMessage({ action: "saveItem", item: itemData }, (res) => {
       const runtimeErr = chrome.runtime.lastError;
       restoreSaveButtons();
@@ -1473,6 +1765,7 @@ function handleSaveItem(e) {
     } else {
       allItems.unshift(itemData);
     }
+    rebuildItemsIndex();
     restoreSaveButtons();
     showToast(extT("saved_synced"));
     closeItemEditor();
@@ -1502,10 +1795,9 @@ function handleDeleteItem() {
   resetDeleteBtnState();
   showDrawerError("");
 
-  const urlParams = new URLSearchParams(window.location.search);
-  const isPreview = urlParams.get("preview") === "1" || !window.chrome?.runtime?.sendMessage;
+  const isPreview = isPreviewMode();
 
-  if (window.chrome?.runtime?.sendMessage && !isPreview) {
+  if (!isPreview) {
     isDeleting = true;
     if (btn) { btn.disabled = true; btn.textContent = extT("deleting"); }
     chrome.runtime.sendMessage({ action: "deleteItem", id, permanent: false }, (res) => {
@@ -1524,6 +1816,7 @@ function handleDeleteItem() {
     });
   } else {
     allItems = allItems.filter(it => it.id !== id);
+    rebuildItemsIndex();
     showToast(extT("deleted_synced"));
     closeItemEditor();
     renderAllItems(document.getElementById("searchInput").value);
@@ -1537,7 +1830,6 @@ let genCurrentMode = "thai";
 function refreshGenOutput(randomize = false) {
   const outputEl = document.getElementById("genResultOutput");
   const thaiBreakdown = document.getElementById("thaiBreakdownBox");
-  const strengthBar = document.getElementById("strengthBar");
   const strengthText = document.getElementById("strengthText");
 
   if (genCurrentMode === "thai") {
@@ -1787,12 +2079,27 @@ function clearSensitiveAuthInputs() {
   const backupInput = document.getElementById("popup2faBackupCode");
   const totpWrap = document.getElementById("popup2faWrapper");
   const backupWrap = document.getElementById("popup2faBackupInputWrap");
+  const pinUnlockInput = document.getElementById("pinUnlockInput");
+  const inputPinNew = document.getElementById("inputPinNew");
+  const inputPinConfirm = document.getElementById("inputPinConfirm");
   if (passInput) passInput.value = "";
   if (confirmInput) confirmInput.value = "";
   if (totpInput) { totpInput.value = ""; totpInput.style.display = "block"; }
   if (backupInput) { backupInput.value = ""; backupInput.type = "password"; }
   if (backupWrap) backupWrap.style.display = "none";
   if (totpWrap) totpWrap.style.display = "none";
+  if (pinUnlockInput) {
+    pinUnlockInput.value = "";
+    pinUnlockInput.classList.remove("input-error");
+  }
+  if (inputPinNew) {
+    inputPinNew.value = "";
+    inputPinNew.classList.remove("input-error");
+  }
+  if (inputPinConfirm) {
+    inputPinConfirm.value = "";
+    inputPinConfirm.classList.remove("input-error");
+  }
 }
 
 function setPopupBootBanner(mode, msg = "") {
@@ -1851,11 +2158,16 @@ function showUnlockError(message, { legacyServerUrl = null, showServerSwitch = f
 
 function hideUnlockNotices() {
   const errEl = document.getElementById("popupUnlockError");
+  const pinErrEl = document.getElementById("pinUnlockError");
   const legacyBox = document.getElementById("legacyUpgradeBox");
   const bannerEl = document.getElementById("popupLockReasonBanner");
   if (errEl) {
     errEl.textContent = "";
     errEl.style.display = "none";
+  }
+  if (pinErrEl) {
+    pinErrEl.textContent = "";
+    pinErrEl.style.display = "none";
   }
   if (legacyBox) legacyBox.style.display = "none";
   if (bannerEl) bannerEl.style.display = "none";
@@ -1899,6 +2211,10 @@ function setAuthMode(mode) {
   const userInp = document.getElementById("popupUsername");
 
   if (authMode === "register") {
+    const pinBox = document.getElementById("pinUnlockBox");
+    const unlockForm = document.getElementById("popupUnlockForm");
+    if (pinBox) pinBox.style.display = "none";
+    if (unlockForm) unlockForm.style.display = "block";
     if (heading) heading.innerHTML = `${escapeHtml(extT("create_zk_title"))} <span style="color:#3B82F6;">ZK</span> Account`;
     if (subTitle) subTitle.textContent = extT("unlock_sub_register");
     if (confirmWrap) confirmWrap.style.display = "block";
@@ -1918,15 +2234,16 @@ function setAuthMode(mode) {
   }
 
   resetUnlockFormChrome();
+  syncLockedUnlockView();
 
   if (isSingleUserServer) {
     if (acctBox) acctBox.style.display = "none";
     if (inputWrap) inputWrap.style.display = "none";
-    if (subTitle) subTitle.textContent = extT("unlock_sub_single");
+    if (subTitle && !isPinUnlockVisible()) subTitle.textContent = extT("unlock_sub_single");
   } else if (isLocalVaultUninitialized) {
     if (acctBox) acctBox.style.display = "none";
     if (inputWrap) inputWrap.style.display = "block";
-    if (subTitle) subTitle.textContent = extT("local_uninitialized_hint");
+    if (subTitle && !isPinUnlockVisible()) subTitle.textContent = extT("local_uninitialized_hint");
   } else if (window.chrome?.storage?.local) {
     chrome.storage.local.get("lastUsername", (data) => {
       if (authMode === "unlock" && !isSingleUserServer && !isLocalVaultUninitialized && typeof window.updateAccountUI === "function") {
@@ -1938,12 +2255,332 @@ function setAuthMode(mode) {
   }
 }
 
+function isPinUnlockVisible() {
+  const pinBox = document.getElementById("pinUnlockBox");
+  return Boolean(pinBox && pinBox.style.display === "block");
+}
+
+function focusActiveUnlockInput() {
+  if (!popupVaultLocked) return;
+  if (isPinUnlockVisible()) {
+    document.getElementById("pinUnlockInput")?.focus();
+    return;
+  }
+  if (authMode === "unlock") {
+    const inputWrap = document.getElementById("usernameInputWrapper");
+    const uInp = document.getElementById("popupUsername");
+    const passInp = document.getElementById("popupMasterPass");
+    if (inputWrap && inputWrap.style.display !== "none" && uInp && !uInp.value.trim()) {
+      uInp.focus();
+    } else if (passInp) {
+      passInp.focus();
+    }
+  }
+}
+
+function syncLockedUnlockView({ focus = false } = {}) {
+  const pinBox = document.getElementById("pinUnlockBox");
+  const unlockForm = document.getElementById("popupUnlockForm");
+  const recView = document.getElementById("popupRecoveryView");
+  const subTitle = document.getElementById("unlockSubtitle");
+
+  if (recView && recView.style.display === "block") {
+    if (pinBox) pinBox.style.display = "none";
+    return;
+  }
+
+  const showPin = Boolean(popupVaultLocked && authMode === "unlock" && pinUnlockAvailableState && !userChoseMasterPassword);
+  if (pinBox) pinBox.style.display = showPin ? "block" : "none";
+  if (unlockForm) unlockForm.style.display = showPin ? "none" : "block";
+
+  if (subTitle && authMode === "unlock") {
+    if (showPin) {
+      subTitle.textContent = extT("pin_unlock_subtitle");
+    } else if (isLocalVaultUninitialized) {
+      subTitle.textContent = extT("local_uninitialized_hint");
+    } else if (isSingleUserServer) {
+      subTitle.textContent = extT("unlock_sub_single");
+    } else {
+      const hasRemembered = Boolean(document.getElementById("displayUsername")?.textContent?.trim());
+      subTitle.textContent = extT(hasRemembered ? "unlock_sub_remembered" : "unlock_sub_multi");
+    }
+  }
+
+  if (focus) focusActiveUnlockInput();
+}
+
+function syncPinStatusBadgeUI() {
+  const badge = document.getElementById("pinStatusBadge");
+  const clearBtn = document.getElementById("btnClearPin");
+  if (badge) {
+    badge.textContent = extT(pinConfiguredState ? "pin_status_configured" : "pin_status_not_set");
+    badge.className = pinConfiguredState ? "badge unlocked" : "badge";
+  }
+  if (clearBtn) {
+    clearBtn.style.display = pinConfiguredState ? "inline-flex" : "none";
+  }
+}
+
+function syncAutoLockTimeoutUI() {
+  const enabledChk = document.getElementById("settingAutoLockEnabled");
+  const sel = document.getElementById("settingAutoLockMins");
+  const customRow = document.getElementById("customAutoLockRow");
+  const customInp = document.getElementById("settingAutoLockCustomMins");
+  const customBtn = document.getElementById("btnSaveCustomAutoLock");
+
+  const enabled = extSettingsState.autoLockEnabled !== false;
+  if (enabledChk) enabledChk.checked = enabled;
+
+  const mins = Number(extSettingsState.autoLockMins);
+  const effectiveMins = Number.isFinite(mins) ? mins : 15;
+  const minsStr = String(effectiveMins);
+
+  if (sel) {
+    if (PRESET_AUTOLOCK_VALUES.has(minsStr)) {
+      sel.value = minsStr;
+      if (customRow) customRow.style.display = "none";
+    } else {
+      sel.value = "custom";
+      if (customRow) customRow.style.display = "flex";
+      if (customInp) customInp.value = minsStr;
+    }
+    sel.disabled = !enabled;
+  }
+  if (customInp) customInp.disabled = !enabled;
+  if (customBtn) customBtn.disabled = !enabled;
+}
+
+function syncExtSettingsUI() {
+  syncAutoLockTimeoutUI();
+
+  const lockModeSel = document.getElementById("settingLockMode");
+  if (lockModeSel) {
+    lockModeSel.value = extSettingsState.lockMode === "pin" ? "pin" : "master";
+  }
+  syncPinStatusBadgeUI();
+
+  const toggleMap = {
+    settingShowAutofillIcon: "showAutofillIcon",
+    settingShowAutofillDropdown: "showAutofillDropdown",
+    settingShowSaveBanner: "showSaveBanner",
+    settingShowInlineToast: "showInlineToast"
+  };
+  for (const [elId, key] of Object.entries(toggleMap)) {
+    const el = document.getElementById(elId);
+    if (el) el.checked = extSettingsState[key] !== false;
+  }
+}
+
+function applyExtSettingsResponse(res) {
+  if (!res || typeof res !== "object") return;
+  if (res.settings && typeof res.settings === "object") {
+    extSettingsSupported = true;
+    extSettingsState = { ...DEFAULT_EXT_SETTINGS, ...res.settings };
+  }
+  if (typeof res.pinConfigured === "boolean") {
+    pinConfiguredState = res.pinConfigured;
+  }
+  if (typeof res.pinUnlockAvailable === "boolean") {
+    pinUnlockAvailableState = res.pinUnlockAvailable;
+  }
+  syncExtSettingsUI();
+}
+
 function loadAutoLockSetting() {
   const sel = document.getElementById("settingAutoLockMins");
   if (!sel || !window.chrome?.runtime?.sendMessage) return;
   chrome.runtime.sendMessage({ action: "getAutoLockMins" }, (res) => {
     if (chrome.runtime.lastError || !res || !res.success) return;
-    sel.value = String(res.autoLockMins);
+    const val = Number(res.autoLockMins);
+    if (Number.isFinite(val)) {
+      extSettingsState.autoLockMins = val;
+      syncAutoLockTimeoutUI();
+    }
+  });
+}
+
+function loadExtSettings() {
+  syncExtSettingsUI();
+  if (!window.chrome?.runtime?.sendMessage || isPreviewMode()) return;
+  chrome.runtime.sendMessage({ action: "getExtSettings" }, (res) => {
+    const runtimeErr = chrome.runtime.lastError;
+    if (!runtimeErr && res && res.success && res.settings) {
+      applyExtSettingsResponse(res);
+    } else {
+      loadAutoLockSetting();
+    }
+  });
+}
+
+function updateExtSettingsPatch(partial, { successToast = "", onDone = null } = {}) {
+  if (!window.chrome?.runtime?.sendMessage || isPreviewMode()) {
+    extSettingsState = { ...extSettingsState, ...partial };
+    syncExtSettingsUI();
+    if (successToast) showToast(successToast);
+    if (onDone) onDone(true, { settings: extSettingsState });
+    return;
+  }
+  chrome.runtime.sendMessage({ action: "updateExtSettings", settings: partial }, (res) => {
+    const runtimeErr = chrome.runtime.lastError;
+    if (runtimeErr || !res || !res.success) {
+      syncExtSettingsUI();
+      showToast(res?.error || runtimeErr?.message || extT("settings_update_failed"), true);
+      if (onDone) onDone(false, res);
+      return;
+    }
+    applyExtSettingsResponse(res);
+    if (successToast) showToast(successToast);
+    if (onDone) onDone(true, res);
+  });
+}
+
+function renderNeverSaveOriginsList() {
+  const listEl = document.getElementById("neverSaveOriginsList");
+  const clearBtn = document.getElementById("btnClearNeverSaveOrigins");
+  if (!listEl) return;
+  listEl.innerHTML = "";
+  const origins = Array.isArray(neverSaveOriginsState) ? neverSaveOriginsState : [];
+  if (clearBtn) {
+    clearBtn.style.display = origins.length > 0 ? "inline-flex" : "none";
+  }
+  if (origins.length === 0) {
+    const emptyEl = document.createElement("div");
+    emptyEl.className = "suppressed-empty";
+    emptyEl.textContent = extT("never_save_empty");
+    listEl.appendChild(emptyEl);
+    return;
+  }
+  const rows = origins.map((origin) => {
+    const row = document.createElement("div");
+    row.className = "suppressed-site-row";
+    const span = document.createElement("span");
+    span.className = "suppressed-site-origin";
+    span.textContent = origin;
+    span.title = origin;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn-sm btn-secondary btn-remove-suppressed";
+    btn.textContent = extT("never_save_remove");
+    btn.setAttribute("aria-label", `${extT("never_save_remove")} ${origin}`);
+    btn.addEventListener("click", () => {
+      if (!window.chrome?.runtime?.sendMessage || isPreviewMode()) {
+        neverSaveOriginsState = neverSaveOriginsState.filter(o => o !== origin);
+        renderNeverSaveOriginsList();
+        showToast(extT("never_save_removed_toast"));
+        return;
+      }
+      btn.disabled = true;
+      chrome.runtime.sendMessage({ action: "removeNeverSaveOrigin", origin }, (res) => {
+        btn.disabled = false;
+        const runtimeErr = chrome.runtime.lastError;
+        if (runtimeErr || !res || !res.success) {
+          showToast(res?.error || runtimeErr?.message || extT("settings_update_failed"), true);
+          return;
+        }
+        neverSaveOriginsState = Array.isArray(res.origins)
+          ? res.origins
+          : neverSaveOriginsState.filter(o => o !== origin);
+        renderNeverSaveOriginsList();
+        showToast(extT("never_save_removed_toast"));
+      });
+    });
+    row.appendChild(span);
+    row.appendChild(btn);
+    return row;
+  });
+  appendNodesWithFragment(listEl, rows);
+}
+
+function loadNeverSaveOrigins() {
+  renderNeverSaveOriginsList();
+  if (!window.chrome?.runtime?.sendMessage || isPreviewMode()) return;
+  chrome.runtime.sendMessage({ action: "getNeverSaveOrigins" }, (res) => {
+    if (chrome.runtime.lastError || !res || !res.success) return;
+    neverSaveOriginsState = Array.isArray(res.origins) ? res.origins : [];
+    renderNeverSaveOriginsList();
+  });
+}
+
+function showPinUnlockError(message) {
+  const errEl = document.getElementById("pinUnlockError");
+  if (!errEl) return;
+  if (!message) {
+    errEl.textContent = "";
+    errEl.style.display = "none";
+    return;
+  }
+  errEl.textContent = message;
+  errEl.style.display = "block";
+}
+
+function handlePinUnlock(e) {
+  if (e) e.preventDefault();
+  if (pinUnlockInFlight) return;
+
+  const pinInput = document.getElementById("pinUnlockInput");
+  const unlockBtn = document.getElementById("btnUnlockWithPin");
+  const pin = (pinInput ? pinInput.value : "").trim();
+
+  if (pinInput) pinInput.classList.remove("input-error");
+  showPinUnlockError("");
+
+  if (!/^\d{4,8}$/.test(pin)) {
+    showPinUnlockError(extT("pin_invalid_format"));
+    if (pinInput) {
+      pinInput.classList.add("input-error");
+      pinInput.focus();
+    }
+    return;
+  }
+
+  if (!window.chrome?.runtime?.sendMessage) return;
+
+  pinUnlockInFlight = true;
+  if (unlockBtn) {
+    unlockBtn.textContent = extT("unlocking_btn");
+    unlockBtn.disabled = true;
+  }
+
+  chrome.runtime.sendMessage({ action: "unlockWithPin", pin }, (res) => {
+    pinUnlockInFlight = false;
+    if (unlockBtn) {
+      unlockBtn.textContent = extT("unlock_btn");
+      unlockBtn.disabled = false;
+    }
+    if (pinInput) pinInput.value = "";
+
+    const runtimeErr = chrome.runtime.lastError;
+    if (!runtimeErr && res && res.success) {
+      userChoseMasterPassword = false;
+      pinUnlockAvailableState = false;
+      completeAuthUnlockSuccess(res.data?.username || res.username || "", {
+        closeActionPopup: Boolean(res.closeActionPopup)
+      });
+      return;
+    }
+
+    const errCode = res?.error || "";
+    if (errCode === "pin_locked_out" || errCode === "pin_not_available") {
+      pinUnlockAvailableState = false;
+      userChoseMasterPassword = true;
+      syncLockedUnlockView({ focus: true });
+      showUnlockError(extT(errCode === "pin_locked_out" ? "pin_locked_out_msg" : "pin_not_available_msg"));
+      return;
+    }
+
+    let msg;
+    if (errCode === "invalid_pin" && typeof res?.remainingAttempts === "number") {
+      msg = extT("pin_invalid_attempts", { count: res.remainingAttempts });
+    } else if (errCode === "invalid_pin") {
+      msg = extT("pin_invalid_err");
+    } else {
+      msg = runtimeErr?.message || res?.error || extT("pin_invalid_err");
+    }
+    showPinUnlockError(msg);
+    if (pinInput) {
+      pinInput.classList.add("input-error");
+      pinInput.focus();
+    }
   });
 }
 
@@ -1953,7 +2590,17 @@ function setExtensionLockedState(locked) {
 
   if (locked) {
     allItems = [];
+    itemsById.clear();
+    totpCodeCache.clear();
+    renderSeq += 1;
+    if (searchDebounceTimer) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
     revealedTotpIds.clear();
+    neverSaveOriginsState = [];
+    userChoseMasterPassword = false;
+    pinUnlockAvailableState = false;
     popupRecoveryState = null;
     popupSettingsRecMode = null;
     popupSettingsRecKeyString = "";
@@ -1978,6 +2625,8 @@ function setExtensionLockedState(locked) {
   if (locked) {
     if (matchedList) matchedList.innerHTML = "";
     if (allItemsList) allItemsList.innerHTML = "";
+    const neverSaveList = document.getElementById("neverSaveOriginsList");
+    if (neverSaveList) neverSaveList.innerHTML = "";
     const settingsBakList = document.getElementById("popupSettingsBakList");
     if (settingsBakList) settingsBakList.innerHTML = "";
     const settingsBakStagePanel = document.getElementById("popupSettingsBakStagePanel");
@@ -2022,6 +2671,7 @@ function setExtensionLockedState(locked) {
     if (drawer) drawer.style.display = "none";
 
     clearSensitiveAuthInputs();
+    syncLockedUnlockView();
 
     if (authMode === "unlock" && !isSingleUserServer && !isLocalVaultUninitialized && window.chrome?.storage?.local) {
       chrome.storage.local.get("lastUsername", (data) => {
@@ -2031,10 +2681,7 @@ function setExtensionLockedState(locked) {
       });
     }
 
-    const pass = document.getElementById("popupMasterPass");
-    if (pass && popupVaultLocked && authMode === "unlock") {
-      pass.focus();
-    }
+    focusActiveUnlockInput();
   } else {
     document.body.classList.remove("vault-locked");
     if (badge) {
@@ -2060,7 +2707,11 @@ function handleLockVault() {
   clearSensitiveAuthInputs();
   setExtensionLockedState(true);
   if (window.chrome?.runtime?.sendMessage) {
-    chrome.runtime.sendMessage({ action: "lock" }, () => {
+    chrome.runtime.sendMessage({ action: "lock" }, (res) => {
+      if (res?.pinUnlockAvailable) {
+        pinUnlockAvailableState = true;
+        syncLockedUnlockView({ focus: true });
+      }
       showToast(extT("vault_locked_toast"));
     });
   } else {
@@ -2489,8 +3140,8 @@ function renderPopupBackupCodesList() {
 // LOAD VAULT STATUS & ITEMS
 function loadVaultData() {
   const statusBadge = document.getElementById("vaultStatusBadge");
-  const urlParams = new URLSearchParams(window.location.search);
-  const isPreview = urlParams.get("preview") === "1" || !window.chrome?.runtime?.sendMessage;
+  const urlParams = getPopupSearchParams();
+  const isPreview = isPreviewMode();
 
   if (isPreview && window._isExplicitlyLocked) {
     setExtensionLockedState(true);
@@ -2545,6 +3196,7 @@ function loadVaultData() {
         }
       ];
     }
+    rebuildItemsIndex();
 
     renderAllItems(document.getElementById("searchInput").value);
     updateHealthMetrics();
@@ -2595,9 +3247,20 @@ function loadVaultData() {
     const computedSingleUser = Boolean(hasSingleUserShape && (st.exists === true || (st.exists === undefined && st.mode === "single_user")));
     isLocalVaultUninitialized = Boolean(hasSingleUserShape && st.exists === false);
 
+    const statusExtSettings = res.extSettings ?? st?.extSettings;
+    const statusPinConfigured = res.pinConfigured ?? st?.pinConfigured;
+    const statusPinUnlockAvailable = res.pinUnlockAvailable ?? st?.pinUnlockAvailable;
+
     if (st && st.unlocked && !window._isExplicitlyLocked) {
       isSingleUserServer = computedSingleUser;
       setExtensionLockedState(false);
+      if (statusExtSettings || typeof statusPinConfigured === "boolean" || typeof statusPinUnlockAvailable === "boolean") {
+        applyExtSettingsResponse({
+          settings: statusExtSettings,
+          pinConfigured: statusPinConfigured,
+          pinUnlockAvailable: statusPinUnlockAvailable
+        });
+      }
       const itemRequestVersion = vaultStateVersion;
 
       chrome.runtime.sendMessage({ action: "getItems" }, (itemRes) => {
@@ -2605,6 +3268,7 @@ function loadVaultData() {
 
         if (itemRes && itemRes.success) {
           allItems = itemRes.items || [];
+          rebuildItemsIndex();
           renderAllItems(document.getElementById("searchInput").value);
           updateHealthMetrics();
           loadSyncStatus(true);
@@ -2616,6 +3280,13 @@ function loadVaultData() {
     } else {
       isSingleUserServer = computedSingleUser;
       setExtensionLockedState(true);
+      if (statusExtSettings || typeof statusPinConfigured === "boolean" || typeof statusPinUnlockAvailable === "boolean") {
+        applyExtSettingsResponse({
+          settings: statusExtSettings,
+          pinConfigured: statusPinConfigured,
+          pinUnlockAvailable: statusPinUnlockAvailable
+        });
+      }
 
       const bannerEl = document.getElementById("popupLockReasonBanner");
       if (bannerEl) {
@@ -2633,23 +3304,24 @@ function loadVaultData() {
       if (isSingleUserServer && authMode === "unlock") {
         const acctBox = document.getElementById("rememberedAccountBox");
         const inputWrap = document.getElementById("usernameInputWrapper");
-        const subTitle = document.getElementById("unlockSubtitle");
         if (acctBox) acctBox.style.display = "none";
         if (inputWrap) inputWrap.style.display = "none";
-        if (subTitle) subTitle.textContent = extT("unlock_sub_single");
       } else if (isLocalVaultUninitialized && authMode === "unlock") {
         const acctBox = document.getElementById("rememberedAccountBox");
         const inputWrap = document.getElementById("usernameInputWrapper");
-        const subTitle = document.getElementById("unlockSubtitle");
         if (acctBox) acctBox.style.display = "none";
         if (inputWrap) inputWrap.style.display = "block";
-        if (subTitle) subTitle.textContent = extT("local_uninitialized_hint");
       }
+
       if (st?.zk_supported === false) {
+        pinUnlockAvailableState = false;
+        syncLockedUnlockView();
         showUnlockError(
           extT("err_unsupported_zk_server", { url: res?.serverUrl || currentConfiguredServerUrl }),
           { showServerSwitch: true }
         );
+      } else {
+        syncLockedUnlockView({ focus: true });
       }
     }
   });
@@ -2657,7 +3329,7 @@ function loadVaultData() {
 
 // INITIALIZE EXTENSION POPUP
 document.addEventListener("DOMContentLoaded", () => {
-  const urlParams = new URLSearchParams(window.location.search);
+  const urlParams = getPopupSearchParams();
   initPopupLanguage();
 
   const handleLangFlip = () => setPopupLanguage(currentPopupLang === "en" ? "th" : "en");
@@ -2686,17 +3358,7 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
     try {
-      if (typeof Au1Crypto !== "undefined" && typeof Au1Crypto.generateRecoveryKeyPair === "function") {
-        const kp = await Au1Crypto.generateRecoveryKeyPair();
-        if (kp.scalarBytes) kp.scalarBytes.fill(0);
-        popupPendingRegRecoveryKey = kp.recoveryKeyString;
-      } else if (window.chrome?.runtime?.sendMessage) {
-        const kpRes = await new Promise((resolve) => {
-          chrome.runtime.sendMessage({ action: "generateRecoveryKeyPair" }, resolve);
-        });
-        if (!kpRes?.success || !kpRes.recoveryKeyString) throw new Error(kpRes?.error || "Failed to generate recovery key");
-        popupPendingRegRecoveryKey = kpRes.recoveryKeyString;
-      }
+      popupPendingRegRecoveryKey = await generateRecoveryKeyWithFallback();
       if (disp) { disp.value = popupPendingRegRecoveryKey; disp.type = "password"; }
       if (setup) setup.style.display = "block";
     } catch (err) {
@@ -2745,6 +3407,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (window.chrome?.runtime?.sendMessage) chrome.runtime.sendMessage({ action: "cancelRecoveryRestore" }, () => {});
     document.getElementById("popupRecoveryView").style.display = "none";
     document.getElementById("popupUnlockForm").style.display = "block";
+    syncLockedUnlockView({ focus: true });
   });
   document.getElementById("btnTogglePopupRecReveal")?.addEventListener("click", () => togglePopupInputReveal("popupRecKeyInput", "btnTogglePopupRecReveal"));
   document.getElementById("btnTogglePopupRecNewReveal")?.addEventListener("click", () => togglePopupInputReveal("popupRecNewKeyDisplay", "btnTogglePopupRecNewReveal"));
@@ -2823,15 +3486,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (errEl) errEl.style.display = "none";
     popupSettingsRecMode = mode;
     try {
-      if (typeof Au1Crypto !== "undefined" && typeof Au1Crypto.generateRecoveryKeyPair === "function") {
-        const kp = await Au1Crypto.generateRecoveryKeyPair();
-        if (kp.scalarBytes) kp.scalarBytes.fill(0);
-        popupSettingsRecKeyString = kp.recoveryKeyString;
-      } else {
-        const kpRes = await new Promise((resolve) => chrome.runtime.sendMessage({ action: "generateRecoveryKeyPair" }, resolve));
-        if (!kpRes?.success) throw new Error(kpRes?.error || "Failed to generate recovery key");
-        popupSettingsRecKeyString = kpRes.recoveryKeyString;
-      }
+      popupSettingsRecKeyString = await generateRecoveryKeyWithFallback();
       const disp = document.getElementById("popupSettingsRecDisplay");
       if (disp) { disp.value = popupSettingsRecKeyString; disp.type = "password"; }
       document.getElementById("popupSettingsRecSavedChk").checked = false;
@@ -2984,7 +3639,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const passInp = document.getElementById("popupMasterPass");
 
     const canAutoFocusUnlock = () => {
-      if (!popupVaultLocked || authMode !== "unlock") return false;
+      if (!popupVaultLocked || authMode !== "unlock" || isPinUnlockVisible()) return false;
       const ae = document.activeElement;
       return !ae || ae === document.body || ae === document.getElementById("btnSwitchAccount");
     };
@@ -2994,12 +3649,12 @@ document.addEventListener("DOMContentLoaded", () => {
       if (inputWrap) inputWrap.style.display = "none";
       if (nameSpan) nameSpan.textContent = savedUsername.trim();
       if (uInp) uInp.value = savedUsername.trim();
-      if (subTitle) subTitle.textContent = extT("unlock_sub_remembered");
+      if (subTitle && !isPinUnlockVisible()) subTitle.textContent = extT("unlock_sub_remembered");
       if (passInp && canAutoFocusUnlock()) passInp.focus();
     } else {
       if (acctBox) acctBox.style.display = "none";
       if (inputWrap) inputWrap.style.display = "block";
-      if (subTitle) subTitle.textContent = extT(isLocalVaultUninitialized ? "local_uninitialized_hint" : "unlock_sub_multi");
+      if (subTitle && !isPinUnlockVisible()) subTitle.textContent = extT(isLocalVaultUninitialized ? "local_uninitialized_hint" : "unlock_sub_multi");
       if (uInp && canAutoFocusUnlock()) uInp.focus();
     }
   };
@@ -3050,21 +3705,243 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  // Load & bind Auto-Lock Timeout setting
-  loadAutoLockSetting();
+  // Load & bind Extension Settings (Auto-Lock, Lock Mode, Quick PIN, Autofill Display, Suppressed Sites)
+  loadExtSettings();
+
+  const settingAutoLockEnabled = document.getElementById("settingAutoLockEnabled");
+  if (settingAutoLockEnabled) {
+    settingAutoLockEnabled.addEventListener("change", () => {
+      const enabled = Boolean(settingAutoLockEnabled.checked);
+      extSettingsState.autoLockEnabled = enabled;
+      syncAutoLockTimeoutUI();
+      updateExtSettingsPatch(
+        { autoLockEnabled: enabled },
+        { successToast: extT(enabled ? "autolock_enabled_toast" : "autolock_disabled_toast") }
+      );
+    });
+  }
+
   const settingAutoLockMins = document.getElementById("settingAutoLockMins");
   if (settingAutoLockMins) {
     settingAutoLockMins.addEventListener("change", () => {
-      const val = Number(settingAutoLockMins.value);
+      const rawVal = settingAutoLockMins.value;
+      const customRow = document.getElementById("customAutoLockRow");
+      const customInp = document.getElementById("settingAutoLockCustomMins");
+
+      if (rawVal === "custom") {
+        if (customRow) customRow.style.display = "flex";
+        if (customInp) {
+          const cur = Number(extSettingsState.autoLockMins);
+          customInp.value = Number.isInteger(cur) && cur >= 1 && cur <= 1440 ? String(cur) : "15";
+          customInp.focus();
+          customInp.select?.();
+        }
+        return;
+      }
+
+      if (customRow) customRow.style.display = "none";
+      const val = Number(rawVal);
+      if (val === 1) {
+        updateExtSettingsPatch(
+          { autoLockMins: 1, autoLockEnabled: true },
+          { successToast: extT("autolock_set_toast", { mins: 1 }) }
+        );
+        return;
+      }
+
       if (!window.chrome?.runtime?.sendMessage) return;
       chrome.runtime.sendMessage({ action: "setAutoLockMins", autoLockMins: val }, (res) => {
         const runtimeErr = chrome.runtime.lastError;
         if (runtimeErr || !res || !res.success) {
           showToast(res?.error || runtimeErr?.message || extT("autolock_update_failed"), true);
-          loadAutoLockSetting();
+          loadExtSettings();
           return;
         }
+        extSettingsState.autoLockMins = val;
+        if (extSettingsSupported && val > 0) {
+          chrome.runtime.sendMessage({ action: "updateExtSettings", settings: { autoLockMins: val } }, (syncRes) => {
+            if (!chrome.runtime.lastError && syncRes?.success) applyExtSettingsResponse(syncRes);
+          });
+        }
         showToast(val === 0 ? extT("autolock_restart_toast") : extT("autolock_set_toast", { mins: val }));
+      });
+    });
+  }
+
+  const submitCustomAutoLock = () => {
+    const customInp = document.getElementById("settingAutoLockCustomMins");
+    const raw = (customInp?.value || "").trim();
+    const val = Number(raw);
+    if (!raw || !Number.isInteger(val) || val < 1 || val > 1440) {
+      showToast(extT("autolock_custom_invalid"), true);
+      customInp?.classList.add("input-error");
+      customInp?.focus();
+      return;
+    }
+    customInp?.classList.remove("input-error");
+    updateExtSettingsPatch(
+      { autoLockMins: val, autoLockEnabled: true },
+      { successToast: extT("autolock_set_toast", { mins: val }) }
+    );
+  };
+  document.getElementById("btnSaveCustomAutoLock")?.addEventListener("click", submitCustomAutoLock);
+  document.getElementById("settingAutoLockCustomMins")?.addEventListener("input", (e) => {
+    e.target.classList.remove("input-error");
+  });
+  document.getElementById("settingAutoLockCustomMins")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submitCustomAutoLock();
+    }
+  });
+
+  const settingLockMode = document.getElementById("settingLockMode");
+  if (settingLockMode) {
+    settingLockMode.addEventListener("change", () => {
+      const modeVal = settingLockMode.value === "pin" ? "pin" : "master";
+      updateExtSettingsPatch(
+        { lockMode: modeVal },
+        {
+          onDone: (ok, res) => {
+            if (!ok) {
+              if (modeVal === "pin") document.getElementById("inputPinNew")?.focus();
+              return;
+            }
+            if (modeVal === "pin" && !pinConfiguredState && !res?.pinConfigured) {
+              showToast(extT("pin_need_setup_hint"));
+              document.getElementById("inputPinNew")?.focus();
+            } else {
+              showToast(extT("lock_mode_updated_toast"));
+            }
+          }
+        }
+      );
+    });
+  }
+
+  const btnSavePin = document.getElementById("btnSavePin");
+  const inputPinNew = document.getElementById("inputPinNew");
+  const inputPinConfirm = document.getElementById("inputPinConfirm");
+  if (inputPinNew) inputPinNew.addEventListener("input", () => inputPinNew.classList.remove("input-error"));
+  if (inputPinConfirm) inputPinConfirm.addEventListener("input", () => inputPinConfirm.classList.remove("input-error"));
+
+  if (btnSavePin) {
+    btnSavePin.addEventListener("click", () => {
+      if (pinActionInFlight) return;
+      const pin = (inputPinNew?.value || "").trim();
+      const confirmPin = (inputPinConfirm?.value || "").trim();
+      inputPinNew?.classList.remove("input-error");
+      inputPinConfirm?.classList.remove("input-error");
+
+      if (!/^\d{4,8}$/.test(pin)) {
+        showToast(extT("pin_invalid_format"), true);
+        inputPinNew?.classList.add("input-error");
+        inputPinNew?.focus();
+        return;
+      }
+      if (pin !== confirmPin) {
+        showToast(extT("pin_mismatch"), true);
+        inputPinConfirm?.classList.add("input-error");
+        inputPinConfirm?.focus();
+        return;
+      }
+      if (!window.chrome?.runtime?.sendMessage || isPreviewMode()) {
+        if (inputPinNew) inputPinNew.value = "";
+        if (inputPinConfirm) inputPinConfirm.value = "";
+        pinConfiguredState = true;
+        syncPinStatusBadgeUI();
+        showToast(extT("pin_saved_toast"));
+        return;
+      }
+
+      pinActionInFlight = true;
+      btnSavePin.disabled = true;
+      btnSavePin.textContent = extT("pin_saving_btn");
+      chrome.runtime.sendMessage({ action: "setPinLock", pin }, (res) => {
+        pinActionInFlight = false;
+        btnSavePin.disabled = false;
+        btnSavePin.textContent = extT("pin_save_btn");
+        const runtimeErr = chrome.runtime.lastError;
+        if (runtimeErr || !res || !res.success) {
+          showToast(res?.error || runtimeErr?.message || extT("settings_update_failed"), true);
+          return;
+        }
+        if (inputPinNew) inputPinNew.value = "";
+        if (inputPinConfirm) inputPinConfirm.value = "";
+        applyExtSettingsResponse(res);
+        showToast(extT("pin_saved_toast"));
+      });
+    });
+  }
+
+  const btnClearPin = document.getElementById("btnClearPin");
+  if (btnClearPin) {
+    btnClearPin.addEventListener("click", () => {
+      if (pinActionInFlight) return;
+      if (inputPinNew) inputPinNew.value = "";
+      if (inputPinConfirm) inputPinConfirm.value = "";
+      if (!window.chrome?.runtime?.sendMessage || isPreviewMode()) {
+        pinConfiguredState = false;
+        pinUnlockAvailableState = false;
+        extSettingsState.lockMode = "master";
+        syncExtSettingsUI();
+        showToast(extT("pin_cleared_toast"));
+        return;
+      }
+
+      pinActionInFlight = true;
+      btnClearPin.disabled = true;
+      chrome.runtime.sendMessage({ action: "clearPinLock" }, (res) => {
+        pinActionInFlight = false;
+        btnClearPin.disabled = false;
+        const runtimeErr = chrome.runtime.lastError;
+        if (runtimeErr || !res || !res.success) {
+          showToast(res?.error || runtimeErr?.message || extT("settings_update_failed"), true);
+          return;
+        }
+        applyExtSettingsResponse(res);
+        showToast(extT("pin_cleared_toast"));
+      });
+    });
+  }
+
+  [
+    ["settingShowAutofillIcon", "showAutofillIcon"],
+    ["settingShowAutofillDropdown", "showAutofillDropdown"],
+    ["settingShowSaveBanner", "showSaveBanner"],
+    ["settingShowInlineToast", "showInlineToast"]
+  ].forEach(([elId, settingKey]) => {
+    const chk = document.getElementById(elId);
+    if (!chk) return;
+    chk.addEventListener("change", () => {
+      const checked = Boolean(chk.checked);
+      updateExtSettingsPatch(
+        { [settingKey]: checked },
+        { successToast: extT("settings_updated_toast") }
+      );
+    });
+  });
+
+  const btnClearNeverSave = document.getElementById("btnClearNeverSaveOrigins");
+  if (btnClearNeverSave) {
+    btnClearNeverSave.addEventListener("click", () => {
+      if (!window.chrome?.runtime?.sendMessage || isPreviewMode()) {
+        neverSaveOriginsState = [];
+        renderNeverSaveOriginsList();
+        showToast(extT("never_save_cleared_toast"));
+        return;
+      }
+      btnClearNeverSave.disabled = true;
+      chrome.runtime.sendMessage({ action: "clearNeverSaveOrigins" }, (res) => {
+        btnClearNeverSave.disabled = false;
+        const runtimeErr = chrome.runtime.lastError;
+        if (runtimeErr || !res || !res.success) {
+          showToast(res?.error || runtimeErr?.message || extT("settings_update_failed"), true);
+          return;
+        }
+        neverSaveOriginsState = Array.isArray(res.origins) ? res.origins : [];
+        renderNeverSaveOriginsList();
+        showToast(extT("never_save_cleared_toast"));
       });
     });
   }
@@ -3170,8 +4047,6 @@ document.addEventListener("DOMContentLoaded", () => {
       currentFullUrl = rawUrl;
       const u = new URL(rawUrl);
       currentHost = u.hostname.toLowerCase();
-      const parts = currentHost.split(".");
-      rootHost = parts.length >= 2 ? parts.slice(-2).join(".") : currentHost;
       document.getElementById("activeSiteHost").textContent = currentHost;
     } catch (e) {
       document.getElementById("activeSiteHost").textContent = "Local / System Page";
@@ -3198,10 +4073,38 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   } else {
     currentHost = urlParams.get("host") || "online.kasikornbank.com";
-    rootHost = "kasikornbank.com";
     currentFullUrl = "https://online.kasikornbank.com/login";
     document.getElementById("activeSiteHost").textContent = currentHost;
     loadVaultData();
+  }
+
+  // Quick PIN unlock handlers
+  const pinUnlockForm = document.getElementById("pinUnlockForm");
+  const pinUnlockInput = document.getElementById("pinUnlockInput");
+  const btnUnlockWithPin = document.getElementById("btnUnlockWithPin");
+  const btnSwitchToMaster = document.getElementById("btnSwitchToMasterPassword");
+  if (pinUnlockForm) {
+    pinUnlockForm.addEventListener("submit", handlePinUnlock);
+  }
+  if (btnUnlockWithPin) {
+    btnUnlockWithPin.addEventListener("click", (e) => {
+      e.preventDefault();
+      handlePinUnlock();
+    });
+  }
+  if (pinUnlockInput) {
+    pinUnlockInput.addEventListener("input", () => {
+      pinUnlockInput.classList.remove("input-error");
+      showPinUnlockError("");
+    });
+  }
+  if (btnSwitchToMaster) {
+    btnSwitchToMaster.addEventListener("click", () => {
+      userChoseMasterPassword = true;
+      clearSensitiveAuthInputs();
+      hideUnlockNotices();
+      syncLockedUnlockView({ focus: true });
+    });
   }
 
   // Master password unlock form
@@ -3237,16 +4140,25 @@ document.addEventListener("DOMContentLoaded", () => {
   // New Item button
   document.getElementById("btnNewItem").addEventListener("click", () => openItemEditor(null));
 
-  // Search input & Clear
+  // Search input & Clear (debounced ~80ms with renderSeq cancellation)
   const searchInput = document.getElementById("searchInput");
   const btnClearSearch = document.getElementById("btnClearSearch");
 
   searchInput.addEventListener("input", (e) => {
-    btnClearSearch.style.display = e.target.value ? "block" : "none";
-    renderAllItems(e.target.value);
+    const val = e.target.value;
+    btnClearSearch.style.display = val ? "block" : "none";
+    if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = setTimeout(() => {
+      searchDebounceTimer = null;
+      renderAllItems(val);
+    }, 80);
   });
 
   btnClearSearch.addEventListener("click", () => {
+    if (searchDebounceTimer) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
     searchInput.value = "";
     btnClearSearch.style.display = "none";
     renderAllItems("");
@@ -3412,15 +4324,18 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btnSyncPush").addEventListener("click", triggerSyncPush);
   document.getElementById("btnSyncPull").addEventListener("click", () => triggerSyncPull(false));
 
-  // Re-compute TOTPs every second in-place without rebuilding DOM (guarded against CPU burn when locked)
+  // Re-compute TOTPs every second only when unlocked and visible/unmasked
   setInterval(() => {
-    if (document.body.classList.contains("vault-locked")) return;
-    if (allItems.some(i => i.totp)) {
+    if (popupVaultLocked || document.body.classList.contains("vault-locked")) return;
+    if (revealedTotpIds.size > 0) {
       updateAllTotpTimers();
     }
-    const currentDrawerSecret = document.getElementById("editTotp")?.value.trim();
-    if (currentDrawerSecret) {
-      updateDrawerTotpPreview(currentDrawerSecret);
+    const drawer = document.getElementById("itemEditDrawer");
+    if (drawer && drawer.style.display && drawer.style.display !== "none") {
+      const currentDrawerSecret = document.getElementById("editTotp")?.value.trim();
+      if (currentDrawerSecret) {
+        updateDrawerTotpPreview(currentDrawerSecret);
+      }
     }
   }, 1000);
 
@@ -3433,7 +4348,7 @@ document.addEventListener("DOMContentLoaded", () => {
           e.preventDefault();
           e.stopPropagation();
           e.stopImmediatePropagation();
-          document.getElementById("popupMasterPass")?.focus();
+          focusActiveUnlockInput();
         }
       }
     }, true);
@@ -3448,7 +4363,8 @@ document.addEventListener("DOMContentLoaded", () => {
           e.stopPropagation();
         }
         if (e.key === "Tab") {
-          const focusable = lockedView.querySelectorAll('input, button, [tabindex]:not([tabindex="-1"])');
+          const allFocusable = Array.from(lockedView.querySelectorAll('input, button, [tabindex]:not([tabindex="-1"])'));
+          const focusable = allFocusable.filter(el => !el.disabled && el.offsetParent !== null);
           if (focusable.length > 0) {
             const first = focusable[0];
             const last = focusable[focusable.length - 1];
@@ -3462,7 +4378,7 @@ document.addEventListener("DOMContentLoaded", () => {
           }
         }
         if (!lockedView.contains(document.activeElement)) {
-          document.getElementById("popupMasterPass")?.focus();
+          focusActiveUnlockInput();
         }
       }
     }

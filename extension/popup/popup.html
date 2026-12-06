@@ -87,6 +87,20 @@
         </div>
       </div>
 
+      <!-- Quick PIN Unlock Box -->
+      <div id="pinUnlockBox" class="pin-unlock-box" style="display: none;">
+        <form id="pinUnlockForm" novalidate style="width: 100%;">
+          <div class="input-with-button">
+            <input type="password" id="pinUnlockInput" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="Enter Quick PIN">
+            <button type="submit" class="btn-primary" id="btnUnlockWithPin">Unlock</button>
+          </div>
+          <div id="pinUnlockError" class="unlock-error" style="display: none;"></div>
+          <div class="pin-switch-row">
+            <button type="button" class="btn-text-link" id="btnSwitchToMasterPassword">Use Master Password</button>
+          </div>
+        </form>
+      </div>
+
       <form id="popupUnlockForm" novalidate style="width: 100%;">
         <!-- Remembered Account Badge (Displayed on subsequent unlocks) -->
         <div id="rememberedAccountBox" style="display: none; align-items: center; justify-content: space-between; background: rgba(59, 130, 246, 0.08); border: 1px solid rgba(59, 130, 246, 0.22); border-radius: 6px; padding: 6px 10px; margin-bottom: 10px;">
@@ -432,20 +446,83 @@
         </div>
 
         <div class="settings-section-title" id="settingsAutoLockTitle" style="margin-top: 14px;">Security &amp; Auto-Lock</div>
-        <div style="background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 10px; margin-bottom: 12px;">
-          <label for="settingAutoLockMins" id="settingsAutoLockLabel" style="font-size: 11px; color: var(--muted); display: block; margin-bottom: 5px;">Auto-Lock Timeout</label>
+        <div class="settings-panel-box">
+          <label class="setting-toggle-row" for="settingAutoLockEnabled">
+            <span id="settingAutoLockEnabledLabel">Enable Auto-Lock</span>
+            <input type="checkbox" id="settingAutoLockEnabled" class="settings-checkbox" checked>
+          </label>
+
+          <label for="settingAutoLockMins" id="settingsAutoLockLabel" class="settings-field-label">Auto-Lock Timeout</label>
           <select id="settingAutoLockMins" class="settings-select">
+            <option value="1">1 minute</option>
             <option value="5">5 minutes</option>
             <option value="15" selected>15 minutes (Default)</option>
             <option value="30">30 minutes</option>
             <option value="60">60 minutes</option>
+            <option value="custom">Custom (1–1440 min)</option>
             <option value="0">On browser restart (Never timeout)</option>
           </select>
-          <label for="settingLangSelect" style="font-size: 11px; color: var(--muted); display: block; margin: 10px 0 5px 0;" id="settingLangLabel">Language / ภาษา</label>
+
+          <div id="customAutoLockRow" class="settings-inline-row" style="display: none;">
+            <input type="number" id="settingAutoLockCustomMins" class="settings-input" min="1" max="1440" step="1" placeholder="Minutes (1–1440)">
+            <button type="button" class="btn-sm btn-primary" id="btnSaveCustomAutoLock">Save</button>
+          </div>
+
+          <label for="settingLockMode" id="settingLockModeLabel" class="settings-field-label">Lock Mode</label>
+          <select id="settingLockMode" class="settings-select">
+            <option value="master">Master Password</option>
+            <option value="pin">Quick PIN</option>
+          </select>
+
+          <div id="pinSetupPanel" class="settings-subpanel">
+            <div class="settings-subpanel-header">
+              <span class="settings-subpanel-title" id="pinSetupTitle">Quick PIN Lock</span>
+              <span class="badge" id="pinStatusBadge">Not Set</span>
+            </div>
+            <div class="settings-hint" id="pinSetupHint">4–8 digits. Unlocks after initial Master Password sign-in in this browser session.</div>
+            <div class="pin-setup-inputs">
+              <input type="password" id="inputPinNew" class="settings-input" inputmode="numeric" maxlength="8" autocomplete="new-password" placeholder="New PIN (4–8 digits)">
+              <input type="password" id="inputPinConfirm" class="settings-input" inputmode="numeric" maxlength="8" autocomplete="new-password" placeholder="Confirm PIN">
+            </div>
+            <div class="settings-subpanel-actions">
+              <button type="button" class="btn-sm btn-primary" id="btnSavePin">Save PIN</button>
+              <button type="button" class="btn-sm btn-secondary" id="btnClearPin" style="display: none;">Disable PIN</button>
+            </div>
+          </div>
+
+          <label for="settingLangSelect" class="settings-field-label" id="settingLangLabel">Language / ภาษา</label>
           <select id="settingLangSelect" class="settings-select">
             <option value="en">English (EN)</option>
             <option value="th">ภาษาไทย (TH)</option>
           </select>
+        </div>
+
+        <div class="settings-section-title" id="settingsAutofillTitle" style="margin-top: 14px;">Autofill &amp; Display</div>
+        <div class="settings-panel-box">
+          <label class="setting-toggle-row" for="settingShowAutofillIcon">
+            <span id="settingShowAutofillIconLabel">Show floating icon on login fields</span>
+            <input type="checkbox" id="settingShowAutofillIcon" class="settings-checkbox" checked>
+          </label>
+          <label class="setting-toggle-row" for="settingShowAutofillDropdown">
+            <span id="settingShowAutofillDropdownLabel">Show inline autofill dropdown</span>
+            <input type="checkbox" id="settingShowAutofillDropdown" class="settings-checkbox" checked>
+          </label>
+          <label class="setting-toggle-row" for="settingShowSaveBanner">
+            <span id="settingShowSaveBannerLabel">Show post-login save/update banner</span>
+            <input type="checkbox" id="settingShowSaveBanner" class="settings-checkbox" checked>
+          </label>
+          <label class="setting-toggle-row" for="settingShowInlineToast">
+            <span id="settingShowInlineToastLabel">Show inline toast notifications</span>
+            <input type="checkbox" id="settingShowInlineToast" class="settings-checkbox" checked>
+          </label>
+
+          <div class="settings-subpanel">
+            <div class="settings-subpanel-header">
+              <span class="settings-subpanel-title" id="neverSaveOriginsTitle">Suppressed Sites (Never Save)</span>
+              <button type="button" class="btn-text-link" id="btnClearNeverSaveOrigins" style="display: none;">Clear all</button>
+            </div>
+            <div id="neverSaveOriginsList" class="suppressed-sites-list"></div>
+          </div>
         </div>
 
         <div class="settings-section-title" style="margin-top: 14px;" id="popupRecSectionTitle">Recovery Key &amp; Backup Codes</div>

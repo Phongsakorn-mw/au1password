@@ -29,9 +29,40 @@
   const BADGE_ATTR = "data-au1-injected";
   const PW_ATTR = "data-au1-pw";
   const PASSWORD_INPUT_SELECTOR = `input[type="password"], input[${PW_ATTR}="true"]`;
+  const AUTH_CONTAINER_SELECTOR = ".login-card, .login-box, .signin-box, .auth-container, .auth-card, [role='form']";
+  const SEARCH_CONTAINER_SELECTOR = "[role='search'], .search-box, .search-bar, .search-container, .search-input-box, .list-header-search, .header-search, .nav-search";
+  const OTP_INPUT_SELECTOR = 'input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="2fa" i], input[id*="otp" i], input[id*="2fa" i], input[placeholder*="code" i], input[placeholder*="otp" i]';
+  const OTP_STRICT_SELECTOR = 'input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="2fa" i], input[name*="totp" i], input[id*="otp" i], input[id*="2fa" i], input[id*="totp" i]';
+  const AUTH_ERROR_SELECTOR = '[role="alert"], .error, .error-message, .alert-danger, .alert-error, .invalid-feedback, .text-danger, .text-error, [data-error], [aria-invalid="true"]';
+
+  const NON_LOGIN_TYPES = new Set([
+    "search", "hidden", "checkbox", "radio", "submit", "button",
+    "file", "image", "reset", "date", "datetime-local", "month",
+    "week", "time", "number", "range", "color"
+  ]);
+
+  const SEARCH_PATTERN = /(^|\b|_|-)(search|query|filter|find|lookup|keyword|q)($|\b|_|-)|(ค้นหา|ตัวกรอง|กรองข้อมูล|ค้น)/i;
+  const NON_LOGIN_PATTERN = /(^|\b|_|-)(comment|message|chat|reply|post|feedback|review|prompt|caption|coupon|promo|voucher|discount|captcha|recaptcha|turnstile|amount|qty|quantity|price)($|\b|_|-)/i;
+  const USERNAME_PATTERN = /(^|\b|_|-)(username|uname|usr|userid|user_id|user_name|login_id|loginid|login_name|citizen|citizen_id|id_card|idcard)($|\b|_|-)|(เลขประจำตัว|เลขประชาชน|บัตรประชาชน|เลขบัตร|ประชาชน|ชื่อผู้ใช้|รหัสผู้ใช้)/i;
+  const DETECT_USERNAME_PATTERN = /(^|\b|_|-)(username|uname|user|email|login|account|userid|user_id)($|\b|_|-)/i;
+  const EXCLUDED_CONTROL_PATTERN = /(show|hide|reveal|mask|eye|toggle|forgot|reset|cancel|back|clear|close|แสดง|ซ่อน|ลืมรหัส|ยกเลิก|ย้อนกลับ)/i;
+  const VAULT_LOCKED_ERR_PATTERN = /vault is locked|session expired/i;
+  const BASE32_STRIP_PATTERN = /[^A-Z2-7]/g;
+  const HTML_ESCAPE_PATTERN = /[&<>"]/g;
+  const HTML_ESCAPE_MAP = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
+
+  const DEFAULT_EXT_SETTINGS = {
+    showAutofillIcon: true,
+    showAutofillDropdown: true,
+    showSaveBanner: true,
+    showInlineToast: true
+  };
+
   let activeDropdown = null;
   let lastDropdownTrigger = null;
+  let dropdownSeq = 0;
   let afLang = "en";
+  let extSettings = { ...DEFAULT_EXT_SETTINGS };
 
   const AU1_AF_I18N = {
     en: {
@@ -53,10 +84,6 @@
       add_item_domain_hint: "Add an item in Au1Password with URL containing this domain.",
       dropdown_logins_header: "Au1Password Logins ({count})",
       untitled: "Untitled",
-      gen_password_btn: "⚡ Generate Password",
-      gen_user_btn: "👤 User",
-      gen_pw_filled: "Generated Strong Password & Filled",
-      gen_user_filled: "Generated Username: {user}",
       update_pw_title: "Update Password in Au1Password?",
       save_pw_title: "Save Password to Au1Password?",
       update_btn: "Update",
@@ -89,10 +116,6 @@
       add_item_domain_hint: "เพิ่มรายการใน Au1Password ที่มี URL ของเว็บไซต์นี้",
       dropdown_logins_header: "บัญชี Au1Password ({count})",
       untitled: "ไม่มีชื่อรายการ",
-      gen_password_btn: "⚡ สุ่มรหัสผ่าน",
-      gen_user_btn: "👤 ชื่อผู้ใช้",
-      gen_pw_filled: "สุ่มรหัสผ่านที่ปลอดภัยและกรอกแล้ว",
-      gen_user_filled: "สุ่มชื่อผู้ใช้แล้ว: {user}",
       update_pw_title: "อัปเดตรหัสผ่านใน Au1Password?",
       save_pw_title: "บันทึกรหัสผ่านใน Au1Password?",
       update_btn: "อัปเดต",
@@ -123,12 +146,42 @@
     }
   }
 
-  function syncAutofillLanguage() {
+  function normalizeExtSettings(raw) {
+    const src = raw && typeof raw === "object" ? raw : {};
+    const out = {};
+    for (const [k, defVal] of Object.entries(DEFAULT_EXT_SETTINGS)) {
+      out[k] = src[k] !== undefined && src[k] !== null ? Boolean(src[k]) : defVal;
+    }
+    return out;
+  }
+
+  function applyExtSettings(raw) {
+    const prevIcon = extSettings.showAutofillIcon;
+    extSettings = normalizeExtSettings(raw);
+    if (!extSettings.showAutofillIcon) {
+      badgeManager.clearAll();
+    } else if (!prevIcon) {
+      scanAndInject();
+    }
+    if (!extSettings.showAutofillDropdown) {
+      closeDropdown();
+    }
+    if (!extSettings.showSaveBanner) {
+      removeOpenSaveBanner();
+    }
+  }
+
+  function syncAutofillPreferences() {
     if (window.chrome?.storage?.local?.get) {
       try {
-        chrome.storage.local.get("extLang", (data) => {
-          if (data && (data.extLang === "th" || data.extLang === "en")) {
-            afLang = data.extLang;
+        chrome.storage.local.get(["extLang", "extSettings"], (data) => {
+          void chrome.runtime?.lastError;
+          if (!data || typeof data !== "object") return;
+          if (data.extLang) {
+            setAutofillLanguage(data.extLang);
+          }
+          if ("extSettings" in data) {
+            applyExtSettings(data.extSettings);
           }
         });
       } catch (_) {}
@@ -136,51 +189,110 @@
     if (window.chrome?.storage?.onChanged?.addListener) {
       try {
         chrome.storage.onChanged.addListener((changes, areaName) => {
-          if (areaName === "local" && changes && changes.extLang) {
+          if (areaName !== "local" || !changes) return;
+          if (changes.extLang) {
             setAutofillLanguage(changes.extLang.newValue);
+          }
+          if ("extSettings" in changes) {
+            applyExtSettings(changes.extSettings.newValue);
           }
         });
       } catch (_) {}
     }
   }
-  syncAutofillLanguage();
 
-  // The A1P Monogram (A + 1 + P in Classic Tech Blue & White)
-  const SHIELD_SVG = `
-    <svg width="15" height="15" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
-      <path d="M7.5 24.5L15 7.5" stroke="#3B82F6" stroke-width="2.6" stroke-linecap="round"/>
-      <path d="M15 7.5V24.5" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round"/>
-      <path d="M15 7.5H19.5C22 7.5 24 9.5 24 12C24 14.5 22 16.5 19.5 16.5H15" stroke="#3B82F6" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
-      <path d="M11 17.5H15" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round"/>
-    </svg>
-  `;
+  function shieldSvg(size = 15) {
+    return `<svg width="${size}" height="${size}" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M7.5 24.5L15 7.5" stroke="#3B82F6" stroke-width="2.6" stroke-linecap="round"/><path d="M15 7.5V24.5" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round"/><path d="M15 7.5H19.5C22 7.5 24 9.5 24 12C24 14.5 22 16.5 19.5 16.5H15" stroke="#3B82F6" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M11 17.5H15" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round"/></svg>`;
+  }
+
+  const SHIELD_SVG = shieldSvg(15);
+  const SHIELD_SVG_LG = shieldSvg(18);
+
+  function isAu1UiNode(node) {
+    if (!node || node.nodeType !== 1) return false;
+    if (
+      node.id === "au1-save-banner" ||
+      node.classList?.contains("au1-field-badge") ||
+      node.classList?.contains("au1-autofill-dropdown") ||
+      node.classList?.contains("au1-inline-toast")
+    ) {
+      return true;
+    }
+    return Boolean(node.closest?.(".au1-field-badge, .au1-autofill-dropdown, #au1-save-banner, .au1-inline-toast"));
+  }
+
+  function getViewportSize() {
+    const width = typeof window.innerWidth === "number" && window.innerWidth > 0
+      ? window.innerWidth
+      : (document.documentElement?.clientWidth || 0);
+    const height = typeof window.innerHeight === "number" && window.innerHeight > 0
+      ? window.innerHeight
+      : (document.documentElement?.clientHeight || 0);
+    return { width, height };
+  }
 
   // DEF CON 33 / DOM Clickjacking & UI Redressing Defense (Marek Tóth 2025/2026 Disclosure)
-  // Ensure the element is genuinely rendered on-screen, not zero-sized, not hidden, not transparent, not pointer-disabled
-  function isElementVisiblyRendered(el) {
-    if (!el || !el.isConnected) return false;
-    if (el.offsetWidth <= 0 || el.offsetHeight <= 0) return false;
+  function getVisibleInputRect(el) {
+    if (!el || !el.isConnected) return null;
+    if (el.disabled || el.readOnly || el.hidden) return null;
+    if (el.tagName === "INPUT" && (el.type || "").toLowerCase() === "hidden") return null;
+    if (el.offsetWidth <= 0 || el.offsetHeight <= 0) return null;
 
     const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
     if (style) {
-      if (style.display === "none") return false;
-      if (style.visibility === "hidden" || style.visibility === "collapse") return false;
-      if (style.pointerEvents === "none") return false;
-      const opacity = parseFloat(style.opacity || "1");
-      if (opacity < 0.1) return false; // Hidden via transparency
+      if (style.display === "none") return null;
+      if (style.visibility === "hidden" || style.visibility === "collapse") return null;
+      if (style.pointerEvents === "none") return null;
+      const opacity = parseFloat(style.opacity === "" || style.opacity == null ? "1" : style.opacity);
+      if (!Number.isFinite(opacity) || opacity < 0.1) return null;
     }
 
-    const rect = el.getBoundingClientRect();
-    if (rect.width < 10 || rect.height < 10) return false; // Micro-input clickjacking trap
-    if (rect.bottom < 0 || rect.right < 0) return false; // Completely off-screen
-    return true;
+    const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    if (!rect || rect.width < 10 || rect.height < 10) return null;
+
+    const vp = getViewportSize();
+    if (rect.bottom <= 0 || rect.right <= 0) return null;
+    if (vp.height > 0 && rect.top >= vp.height) return null;
+    if (vp.width > 0 && rect.left >= vp.width) return null;
+
+    let parent = el.parentElement;
+    while (parent && parent !== document.documentElement) {
+      const pStyle = window.getComputedStyle ? window.getComputedStyle(parent) : null;
+      if (pStyle) {
+        if (pStyle.display === "none") return null;
+        if (pStyle.visibility === "hidden" || pStyle.visibility === "collapse") return null;
+        const pOpacity = parseFloat(pStyle.opacity === "" || pStyle.opacity == null ? "1" : pStyle.opacity);
+        if (!Number.isFinite(pOpacity) || pOpacity <= 0) return null;
+        if (parent !== document.body && pStyle.display !== "contents") {
+          const ox = pStyle.overflowX || pStyle.overflow || "";
+          const oy = pStyle.overflowY || pStyle.overflow || "";
+          const clipsX = ox === "hidden" || ox === "clip" || ox === "auto" || ox === "scroll";
+          const clipsY = oy === "hidden" || oy === "clip" || oy === "auto" || oy === "scroll";
+          if ((clipsX || clipsY) && parent.getBoundingClientRect) {
+            const pRect = parent.getBoundingClientRect();
+            if (clipsX && (pRect.width <= 0 || rect.right <= pRect.left || rect.left >= pRect.right)) {
+              return null;
+            }
+            if (clipsY && (pRect.height <= 0 || rect.bottom <= pRect.top || rect.top >= pRect.bottom)) {
+              return null;
+            }
+          }
+        }
+      }
+      if (parent === document.body) break;
+      parent = parent.parentElement;
+    }
+
+    return rect;
   }
 
-  // Strict detector for Search or Non-Login Inputs (ไม่ฉีด badge ในช่องค้นหา/แชท/คอมเมนต์)
+  function isElementVisiblyRendered(el) {
+    return Boolean(getVisibleInputRect(el));
+  }
+
   function isSearchOrNonLoginInput(el) {
     if (!el) return true;
 
-    // 1. Explicit ignore flags (Au1 / Bitwarden / 1Password standards)
     if (el.hasAttribute && (
       el.hasAttribute("data-au1-ignore") ||
       el.hasAttribute("data-1p-ignore") ||
@@ -189,95 +301,69 @@
       return true;
     }
 
-    // 2. Element type checks
     const type = (el.type || "").toLowerCase();
-    const nonLoginTypes = [
-      "search", "hidden", "checkbox", "radio", "submit", "button",
-      "file", "image", "reset", "date", "datetime-local", "month",
-      "week", "time", "number", "range", "color"
-    ];
-    if (nonLoginTypes.includes(type)) return true;
+    if (NON_LOGIN_TYPES.has(type)) return true;
 
-    // 3. ARIA / Role
     const role = (el.getAttribute ? el.getAttribute("role") || "" : "").toLowerCase();
     if (role === "search" || role === "searchbox" || role === "combobox") return true;
 
-    // 4. Gather text signals from attributes
     const id = (el.id || "").toLowerCase();
     const name = (el.name || "").toLowerCase();
     const placeholder = (el.placeholder || "").toLowerCase();
     const className = (typeof el.className === "string" ? el.className : "").toLowerCase();
     const ariaLabel = (el.getAttribute ? el.getAttribute("aria-label") || "" : "").toLowerCase();
     const title = (el.getAttribute ? el.getAttribute("title") || "" : "").toLowerCase();
-
     const combined = `${id} ${name} ${placeholder} ${className} ${ariaLabel} ${title}`;
 
-    // 5. Search & Filter Keywords (English & Thai)
-    const searchPattern = /(^|\b|_|-)(search|query|filter|find|lookup|keyword|q)($|\b|_|-)|(ค้นหา|ตัวกรอง|กรองข้อมูล|ค้น)/i;
-    if (searchPattern.test(combined)) {
+    if (SEARCH_PATTERN.test(combined) || NON_LOGIN_PATTERN.test(combined)) {
       return true;
     }
 
-    // 6. Non-login semantic keywords (chat, comment, promo, captcha, amount)
-    const nonLoginPattern = /(^|\b|_|-)(comment|message|chat|reply|post|feedback|review|prompt|caption|coupon|promo|voucher|discount|captcha|recaptcha|turnstile|amount|qty|quantity|price)($|\b|_|-)/i;
-    if (nonLoginPattern.test(combined)) {
+    if (el.closest?.(SEARCH_CONTAINER_SELECTOR)) {
       return true;
-    }
-
-    // 7. Check parent container (closest search container)
-    if (el.closest) {
-      if (el.closest("form[role='search']") || el.closest("[role='search']") ||
-          el.closest(".search-box, .search-bar, .search-container, .search-input-box, .list-header-search, .header-search, .nav-search")) {
-        return true;
-      }
     }
 
     return false;
   }
 
-  // Detect whether an input is a genuine Login / Credential field
+  function findAuthContainer(el) {
+    return el?.closest?.("form") || el?.closest?.(AUTH_CONTAINER_SELECTOR) || null;
+  }
+
   function isLoginOrCredentialField(el) {
     if (!el || el.readOnly || el.disabled) return false;
-    if (!isElementVisiblyRendered(el)) return false;
     if (isSearchOrNonLoginInput(el)) return false;
 
     const type = (el.type || "").toLowerCase();
+    let isCandidate = type === "password" || type === "email";
 
-    // A. Password field is always a credential target
-    if (type === "password") return true;
-
-    // B. Email field
-    if (type === "email") return true;
-
-    // C. Inside a form/container that contains a password field
-    if (el.closest) {
-      const container = el.closest("form") || el.closest(".login-card, .login-box, .signin-box, .auth-container, .auth-card, [role='form']");
-      if (container && container.querySelector && container.querySelector("input[type='password']")) {
-        return true;
+    if (!isCandidate) {
+      const container = findAuthContainer(el);
+      if (container?.querySelector?.(PASSWORD_INPUT_SELECTOR)) {
+        isCandidate = true;
       }
     }
 
-    // D. Standalone Username / Identity field (2-step login flows)
-    const autocomplete = (el.autocomplete || "").toLowerCase();
-    if (autocomplete === "username" || autocomplete === "email" || autocomplete === "webauthn") {
-      return true;
+    if (!isCandidate) {
+      const autocomplete = (el.autocomplete || "").toLowerCase();
+      if (autocomplete === "username" || autocomplete === "email" || autocomplete === "webauthn") {
+        isCandidate = true;
+      }
     }
 
-    const id = (el.id || "").toLowerCase();
-    const name = (el.name || "").toLowerCase();
-    const placeholder = (el.placeholder || "").toLowerCase();
-    const combined = `${id} ${name} ${placeholder}`;
-
-    // Strict username patterns
-    const usernamePattern = /(^|\b|_|-)(username|uname|usr|userid|user_id|user_name|login_id|loginid|login_name|citizen|citizen_id|id_card|idcard)($|\b|_|-)|(เลขประจำตัว|เลขประชาชน|บัตรประชาชน|เลขบัตร|ประชาชน|ชื่อผู้ใช้|รหัสผู้ใช้)/i;
-    if (usernamePattern.test(combined)) {
-      return true;
+    if (!isCandidate) {
+      const id = (el.id || "").toLowerCase();
+      const name = (el.name || "").toLowerCase();
+      const placeholder = (el.placeholder || "").toLowerCase();
+      if (USERNAME_PATTERN.test(`${id} ${name} ${placeholder}`)) {
+        isCandidate = true;
+      }
     }
 
-    return false;
+    if (!isCandidate) return false;
+    return isElementVisiblyRendered(el);
   }
 
-  // Detect inputs that need inline autofill badge
   function findTargetInputs() {
     const list = new Set();
     const allInputs = document.querySelectorAll(`input:not([${BADGE_ATTR}])`);
@@ -289,20 +375,165 @@
     return Array.from(list);
   }
 
-  // Centralized high-performance badge repositioning listener (Throttled via requestAnimationFrame)
-  const activeBadges = new Set();
-  let badgeRafId = null;
-  function scheduleBadgeReposition() {
-    if (badgeRafId) return;
-    badgeRafId = requestAnimationFrame(() => {
-      badgeRafId = null;
-      for (const updateFn of activeBadges) {
-        try { updateFn(); } catch (e) {}
+  class BadgeManager {
+    constructor() {
+      this.entries = new Map();
+      this.rafId = null;
+    }
+
+    get size() {
+      return this.entries.size;
+    }
+
+    has(input) {
+      return this.entries.has(input);
+    }
+
+    add(input, badge) {
+      if (!input || !badge) return;
+      let resizeObserver = null;
+      if (typeof ResizeObserver === "function") {
+        try {
+          resizeObserver = new ResizeObserver(() => {
+            this.scheduleReposition();
+          });
+          resizeObserver.observe(input);
+        } catch (_) {
+          resizeObserver = null;
+        }
       }
-    });
+      this.entries.set(input, {
+        badge,
+        input,
+        resizeObserver,
+        lastDisplay: "none",
+        lastTop: "",
+        lastLeft: ""
+      });
+    }
+
+    remove(input) {
+      const entry = this.entries.get(input);
+      if (!entry) return;
+      this.entries.delete(input);
+      try { entry.resizeObserver?.disconnect?.(); } catch (_) {}
+      try { entry.badge?.remove?.(); } catch (_) {}
+      try { input?.removeAttribute?.(BADGE_ATTR); } catch (_) {}
+      if (lastDropdownTrigger && (lastDropdownTrigger.input === input || lastDropdownTrigger.badge === entry.badge)) {
+        closeDropdown();
+      }
+    }
+
+    clearAll() {
+      if (this.rafId && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(this.rafId);
+      }
+      this.rafId = null;
+      for (const input of Array.from(this.entries.keys())) {
+        this.remove(input);
+      }
+    }
+
+    pruneDisconnected() {
+      for (const [input, entry] of Array.from(this.entries.entries())) {
+        if (!input?.isConnected || !entry.badge?.isConnected) {
+          this.remove(input);
+        }
+      }
+    }
+
+    scheduleReposition() {
+      if (this.rafId || this.entries.size === 0) return;
+      this.rafId = requestAnimationFrame(() => {
+        this.rafId = null;
+        this.repositionNow();
+      });
+    }
+
+    repositionNow() {
+      if (this.entries.size === 0) return;
+      // Phase 1: DOM reads only
+      const snapshots = [];
+      for (const entry of this.entries.values()) {
+        const { input, badge } = entry;
+        if (!extSettings.showAutofillIcon || !input?.isConnected || !badge?.isConnected) {
+          snapshots.push({ entry, remove: true, rect: null });
+          continue;
+        }
+        snapshots.push({ entry, remove: false, rect: getVisibleInputRect(input) });
+      }
+
+      // Phase 2: DOM writes only
+      for (const snap of snapshots) {
+        const { entry, remove, rect } = snap;
+        if (remove) {
+          this.remove(entry.input);
+          continue;
+        }
+        if (!rect) {
+          if (entry.lastDisplay !== "none") {
+            entry.badge.style.display = "none";
+            entry.lastDisplay = "none";
+          }
+          if (activeDropdown && lastDropdownTrigger?.input === entry.input) {
+            closeDropdown();
+          }
+          continue;
+        }
+        const top = `${rect.top + (rect.height - 24) / 2}px`;
+        const left = `${rect.right - 28}px`;
+        if (entry.lastDisplay !== "flex") {
+          entry.badge.style.display = "flex";
+          entry.lastDisplay = "flex";
+        }
+        if (entry.lastTop !== top) {
+          entry.badge.style.top = top;
+          entry.lastTop = top;
+        }
+        if (entry.lastLeft !== left) {
+          entry.badge.style.left = left;
+          entry.lastLeft = left;
+        }
+      }
+    }
   }
-  window.addEventListener("scroll", scheduleBadgeReposition, { passive: true });
-  window.addEventListener("resize", scheduleBadgeReposition, { passive: true });
+
+  const badgeManager = new BadgeManager();
+
+  function scheduleBadgeReposition() {
+    badgeManager.scheduleReposition();
+  }
+
+  window.addEventListener("scroll", (e) => {
+    if (activeDropdown && e?.target !== activeDropdown && !activeDropdown.contains?.(e?.target)) {
+      closeDropdown();
+    }
+    scheduleBadgeReposition();
+  }, { capture: true, passive: true });
+
+  window.addEventListener("resize", () => {
+    closeDropdown();
+    scheduleBadgeReposition();
+  }, { passive: true });
+
+  const handleRouteChange = () => {
+    closeDropdown();
+    badgeManager.pruneDisconnected();
+    scheduleBadgeReposition();
+    debouncedScan();
+  };
+
+  window.addEventListener("popstate", handleRouteChange, { passive: true });
+  window.addEventListener("hashchange", handleRouteChange, { passive: true });
+
+  const handleVisibilityChange = () => {
+    if (!document.hidden) {
+      badgeManager.pruneDisconnected();
+      scheduleBadgeReposition();
+    }
+  };
+  document.addEventListener("visibilitychange", handleVisibilityChange);
+  window.addEventListener("visibilitychange", handleVisibilityChange);
 
   function markPasswordInput(input) {
     if (!input || input.tagName !== "INPUT") return false;
@@ -313,9 +544,9 @@
     return Boolean(input.hasAttribute?.(PW_ATTR));
   }
 
-  // Inject floating shield badge aligned to input right edge
   function injectBadge(input) {
-    if (input.hasAttribute(BADGE_ATTR)) return;
+    if (!extSettings.showAutofillIcon || !document.body) return;
+    if (!input || !input.isConnected || input.hasAttribute?.(BADGE_ATTR) || badgeManager.has(input)) return;
     input.setAttribute(BADGE_ATTR, "true");
     markPasswordInput(input);
 
@@ -324,12 +555,11 @@
     badge.title = "Au1Password Autofill";
     badge.innerHTML = SHIELD_SVG;
 
-    // Styling for inline badge inside input (Au1 Tech Blue Minimal)
     Object.assign(badge.style, {
       position: "fixed",
       zIndex: "2147483640",
       cursor: "pointer",
-      display: "flex",
+      display: "none",
       alignItems: "center",
       justifyContent: "center",
       width: "24px",
@@ -338,7 +568,7 @@
       background: "rgba(59, 130, 246, 0.12)",
       border: "1px solid rgba(59, 130, 246, 0.35)",
       boxShadow: "0 1px 3px rgba(0, 0, 0, 0.1)",
-      transition: "all 0.15s ease",
+      transition: "background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease",
       userSelect: "none"
     });
 
@@ -354,52 +584,38 @@
       badge.style.boxShadow = "0 1px 3px rgba(0, 0, 0, 0.1)";
       badge.style.transform = "scale(1)";
     });
-
-    document.body.appendChild(badge);
-
-    // Centralized batch badge tracking
-    function updateBadgePosition() {
-      if (!input.isConnected) {
-        activeBadges.delete(updateBadgePosition);
-        badge.remove();
-        return;
-      }
-      if (!isElementVisiblyRendered(input)) {
-        badge.style.display = "none";
-        return;
-      }
-      badge.style.display = "flex";
-      const rect = input.getBoundingClientRect();
-      const top = rect.top + (rect.height - 24) / 2;
-      const left = rect.right - 28;
-      badge.style.top = `${top}px`;
-      badge.style.left = `${left}px`;
-    }
-
-    activeBadges.add(updateBadgePosition);
-    updateBadgePosition();
-    requestAnimationFrame(updateBadgePosition);
-
     badge.addEventListener("click", (e) => {
+      if (!e || !e.isTrusted) return;
       e.stopPropagation();
       e.preventDefault();
       toggleDropdown(input, badge);
     });
+
+    document.body.appendChild(badge);
+    badgeManager.add(input, badge);
   }
 
-  // Close active dropdown
   function closeDropdown() {
+    dropdownSeq += 1;
     if (activeDropdown) {
       activeDropdown.remove();
       activeDropdown = null;
     }
+    lastDropdownTrigger = null;
   }
 
   document.addEventListener("click", () => closeDropdown());
-  window.addEventListener("scroll", () => closeDropdown(), { passive: true });
+  document.addEventListener("keydown", (e) => {
+    if (e?.key === "Escape" && activeDropdown) {
+      closeDropdown();
+    }
+  });
 
-  // Show dropdown with matched credentials
   function refreshOpenDropdown() {
+    if (!extSettings.showAutofillDropdown) {
+      closeDropdown();
+      return;
+    }
     if (activeDropdown && lastDropdownTrigger && lastDropdownTrigger.input?.isConnected) {
       const { input, badge } = lastDropdownTrigger;
       closeDropdown();
@@ -408,26 +624,51 @@
   }
 
   function toggleDropdown(input, badge) {
-    if (activeDropdown) {
+    if (activeDropdown || !extSettings.showAutofillDropdown) {
       closeDropdown();
       return;
     }
 
-    if (!window.chrome?.runtime?.id) return;
+    if (!window.chrome?.runtime?.id || !input?.isConnected || !document.body) return;
+    const seq = ++dropdownSeq;
     lastDropdownTrigger = { input, badge };
     const host = window.location.hostname;
     chrome.runtime.sendMessage({ action: "getLoginsForHost", host }, (res) => {
       const runtimeErr = chrome.runtime.lastError;
+      if (
+        seq !== dropdownSeq ||
+        !input.isConnected ||
+        !isElementVisiblyRendered(input) ||
+        !extSettings.showAutofillDropdown ||
+        !document.body
+      ) {
+        return;
+      }
+      if (activeDropdown) {
+        activeDropdown.remove();
+      }
+
       const dd = document.createElement("div");
       dd.className = "au1-autofill-dropdown";
       activeDropdown = dd;
 
       const rect = input.getBoundingClientRect();
+      const vp = getViewportSize();
+      const margin = 8;
+      const rawWidth = Math.max(260, rect.width || 260);
+      const ddWidth = vp.width > 0
+        ? Math.min(rawWidth, Math.max(160, vp.width - margin * 2))
+        : rawWidth;
+      let left = rect.left;
+      if (vp.width > 0) {
+        left = Math.max(margin, Math.min(left, vp.width - ddWidth - margin));
+      }
+
       Object.assign(dd.style, {
         position: "fixed",
         top: `${rect.bottom + 4}px`,
-        left: `${rect.left}px`,
-        width: `${Math.max(260, rect.width)}px`,
+        left: `${left}px`,
+        width: `${ddWidth}px`,
         maxHeight: "280px",
         overflowY: "auto",
         background: "#0f172a",
@@ -443,9 +684,35 @@
 
       dd.addEventListener("click", (e) => e.stopPropagation());
 
+      const mountDropdown = () => {
+        document.body.appendChild(dd);
+        if (vp.height > 0) {
+          let ddHeight = dd.offsetHeight || dd.getBoundingClientRect?.().height || 280;
+          const spaceBelow = vp.height - rect.bottom - margin;
+          const spaceAbove = rect.top - margin;
+          let top = rect.bottom + 4;
+          if (top + ddHeight > vp.height - margin) {
+            if (spaceAbove > spaceBelow) {
+              if (spaceAbove < ddHeight + 4) {
+                const maxH = Math.max(80, Math.floor(spaceAbove - 4));
+                dd.style.maxHeight = `${maxH}px`;
+                ddHeight = dd.offsetHeight || Math.min(ddHeight, maxH);
+              }
+              top = rect.top - ddHeight - 4;
+            } else if (spaceBelow < ddHeight + 4) {
+              const maxH = Math.max(80, Math.floor(spaceBelow - 4));
+              dd.style.maxHeight = `${maxH}px`;
+              ddHeight = dd.offsetHeight || Math.min(ddHeight, maxH);
+            }
+          }
+          top = Math.max(margin, Math.min(top, Math.max(margin, vp.height - ddHeight - margin)));
+          dd.style.top = `${top}px`;
+        }
+      };
+
       if (runtimeErr || !res || !res.success) {
         const isRuntimeErr = Boolean(runtimeErr);
-        const isLocked = !isRuntimeErr && Boolean(res?.locked === true || /vault is locked|session expired/i.test(res?.error || ""));
+        const isLocked = !isRuntimeErr && Boolean(res?.locked === true || VAULT_LOCKED_ERR_PATTERN.test(res?.error || ""));
         if (isLocked) {
           const lockedBox = document.createElement("div");
           lockedBox.style.padding = "12px";
@@ -482,8 +749,7 @@
           });
           lockedBox.appendChild(unlockBtn);
           dd.appendChild(lockedBox);
-          appendGeneratorControls(dd, input);
-          document.body.appendChild(dd);
+          mountDropdown();
           return;
         }
         const errTitle = isRuntimeErr ? afT("err_ext_conn") : afT("vault_locked_offline");
@@ -496,8 +762,7 @@
             <div style="font-size: 11px;">${escapeHtml(errDetail)}</div>
           </div>
         `;
-        appendGeneratorControls(dd, input);
-        document.body.appendChild(dd);
+        mountDropdown();
         return;
       }
 
@@ -509,8 +774,7 @@
             <div style="font-size: 11px;">${escapeHtml(afT("add_item_domain_hint"))}</div>
           </div>
         `;
-        appendGeneratorControls(dd, input);
-        document.body.appendChild(dd);
+        mountDropdown();
         return;
       }
 
@@ -544,12 +808,7 @@
 
         itemRow.innerHTML = `
           <div style="width: 28px; height: 28px; border-radius: 6px; background: rgba(59,130,246,0.12); border: 1px solid rgba(59,130,246,0.3); display: flex; align-items: center; justify-content: center; flex-shrink: 0;">
-            <svg width="15" height="15" viewBox="0 0 32 32" fill="none">
-              <path d="M7.5 24.5L15 7.5" stroke="#3B82F6" stroke-width="2.6" stroke-linecap="round"/>
-              <path d="M15 7.5V24.5" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round"/>
-              <path d="M15 7.5H19.5C22 7.5 24 9.5 24 12C24 14.5 22 16.5 19.5 16.5H15" stroke="#3B82F6" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
-              <path d="M11 17.5H15" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round"/>
-            </svg>
+            ${SHIELD_SVG}
           </div>
           <div style="flex: 1; min-width: 0;">
             <div style="font-weight: 600; color: #f1f5f9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(it.title || afT("untitled"))}</div>
@@ -559,7 +818,7 @@
         `;
 
         itemRow.addEventListener("click", (e) => {
-          if (e && !e.isTrusted) return; // Prevent synthetic clickjacking
+          if (e && !e.isTrusted) return;
           fillAccount(it, input);
           closeDropdown();
         });
@@ -567,21 +826,19 @@
         dd.appendChild(itemRow);
       });
 
-      appendGeneratorControls(dd, input);
-      document.body.appendChild(dd);
+      mountDropdown();
     });
   }
 
   function escapeHtml(str) {
-    return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    return String(str).replace(HTML_ESCAPE_PATTERN, (ch) => HTML_ESCAPE_MAP[ch]);
   }
 
-  // Pure Native TOTP Computation in Content Script
   async function getTotp(secret) {
     try {
       if (!secret) return null;
       const b32chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-      const clean = secret.toUpperCase().replace(/[^A-Z2-7]/g, "");
+      const clean = secret.toUpperCase().replace(BASE32_STRIP_PATTERN, "");
       if (!clean) return null;
       let bits = "";
       for (let i = 0; i < clean.length; i++) {
@@ -623,36 +880,31 @@
     }
   }
 
-  // Perform form autofill (Targeted to active form/container only, never touching search inputs)
   async function fillAccount(item, originInput) {
     const username = item.username || item.user || "";
     const password = item.password || "";
     const totpSecret = item.totp || "";
 
-    // Determine target form / container
     let container = document;
-    if (originInput && originInput.closest) {
-      container = originInput.closest("form") ||
-                  originInput.closest(".login-card, .login-box, .signin-box, .auth-container, .auth-card, [role='form']") ||
+    if (originInput) {
+      container = findAuthContainer(originInput) ||
                   originInput.parentElement?.parentElement ||
                   document;
     }
 
-    // 1. Identify target username input
     let targetUserInput = null;
     if (originInput && originInput.type !== "password" && !isSearchOrNonLoginInput(originInput) && isElementVisiblyRendered(originInput)) {
       targetUserInput = originInput;
     } else {
       const candidates = container.querySelectorAll('input[type="text"], input[type="email"], input:not([type])');
       for (const el of candidates) {
-        if (isLoginOrCredentialField(el) && el.type !== "password" && isElementVisiblyRendered(el)) {
+        if (el.type !== "password" && isLoginOrCredentialField(el)) {
           targetUserInput = el;
           break;
         }
       }
     }
 
-    // 2. Identify target password input
     let targetPassInput = null;
     if (originInput && originInput.type === "password" && isElementVisiblyRendered(originInput)) {
       targetPassInput = originInput;
@@ -666,7 +918,6 @@
       }
     }
 
-    // 3. Fill values
     let filledAny = false;
     if (username && targetUserInput) {
       targetUserInput.focus();
@@ -683,12 +934,11 @@
       filledAny = true;
     }
 
-    // 4. Fill a visible 2FA input without copying the code to the clipboard
     let filledOtpToast = false;
     if (totpSecret) {
       const td = await getTotp(totpSecret);
       if (td && td.otp) {
-        const otpCandidates = Array.from(document.querySelectorAll('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="2fa" i], input[id*="otp" i], input[id*="2fa" i], input[placeholder*="code" i], input[placeholder*="otp" i]'));
+        const otpCandidates = Array.from(document.querySelectorAll(OTP_INPUT_SELECTOR));
         const visibleOtp = otpCandidates.find(isElementVisiblyRendered);
         if (visibleOtp) {
           visibleOtp.value = td.otp;
@@ -705,7 +955,6 @@
       return false;
     }
 
-    // Check for CAPTCHA
     const captchaFrame = document.querySelector('iframe[src*="recaptcha"], iframe[src*="turnstile"], iframe[src*="hcaptcha"], .g-recaptcha, .cf-turnstile');
     if (captchaFrame) {
       showInlineToast(afT("autofilled_captcha"));
@@ -716,9 +965,9 @@
     return true;
   }
 
-  // Scan and attach badges (Debounced & Performance Guarded)
   let scanDebounceTimer = null;
   function debouncedScan() {
+    if (!extSettings.showAutofillIcon) return;
     if (scanDebounceTimer) clearTimeout(scanDebounceTimer);
     scanDebounceTimer = setTimeout(() => {
       scanDebounceTimer = null;
@@ -727,45 +976,69 @@
   }
 
   function scanAndInject() {
+    if (!extSettings.showAutofillIcon || !document.body) return;
     const inputs = findTargetInputs();
     inputs.forEach(injectBadge);
+    scheduleBadgeReposition();
   }
 
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", scanAndInject);
-  } else {
-    scanAndInject();
-  }
-  window.addEventListener("load", scanAndInject);
+  const MUTATION_OBSERVER_OPTS = {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["style", "class", "hidden", "disabled", "readonly", "type"]
+  };
 
-  // Throttled MutationObserver: only triggers when actual inputs or form elements are added
   const observer = new MutationObserver((mutations) => {
-    let relevantNodeAdded = false;
+    let shouldScan = false;
+    let hasRemovedNodes = false;
+    let shouldReposition = false;
+
     for (const m of mutations) {
-      if (m.addedNodes && m.addedNodes.length > 0) {
-        for (const n of m.addedNodes) {
-          if (n.nodeType === 1) { // ELEMENT_NODE
-            if (n.tagName === "INPUT" || (n.querySelector && n.querySelector("input"))) {
-              relevantNodeAdded = true;
+      if (m.type === "childList") {
+        if (m.removedNodes && m.removedNodes.length > 0) {
+          for (const n of m.removedNodes) {
+            if (n.nodeType === 1 && (!isAu1UiNode(n) || n.classList?.contains("au1-field-badge"))) {
+              hasRemovedNodes = true;
+              if (badgeManager.size > 0) shouldReposition = true;
               break;
             }
           }
         }
+        if (m.addedNodes && m.addedNodes.length > 0) {
+          for (const n of m.addedNodes) {
+            if (n.nodeType === 1 && !isAu1UiNode(n)) {
+              if (badgeManager.size > 0) shouldReposition = true;
+              if (!shouldScan && (n.tagName === "INPUT" || (n.querySelector && n.querySelector("input")))) {
+                shouldScan = true;
+              }
+            }
+          }
+        }
+      } else if (m.type === "attributes") {
+        const t = m.target;
+        if (!t || t.nodeType !== 1 || isAu1UiNode(t)) continue;
+        if (badgeManager.size > 0) shouldReposition = true;
+        if (!shouldScan) {
+          if (t.tagName === "INPUT") {
+            if (!t.hasAttribute(BADGE_ATTR) && !isSearchOrNonLoginInput(t)) shouldScan = true;
+          } else if (t.firstElementChild && t.querySelector?.(`input:not([${BADGE_ATTR}])`)) {
+            shouldScan = true;
+          }
+        }
       }
-      if (relevantNodeAdded) break;
     }
-    if (relevantNodeAdded) {
+
+    if (hasRemovedNodes && badgeManager.size > 0) {
+      badgeManager.pruneDisconnected();
+    }
+    if (shouldReposition && badgeManager.size > 0) {
+      scheduleBadgeReposition();
+    }
+    if (shouldScan && extSettings.showAutofillIcon) {
       debouncedScan();
     }
   });
-
-  if (document.body) {
-    observer.observe(document.body, { childList: true, subtree: true });
-  } else {
-    document.addEventListener("DOMContentLoaded", () => {
-      if (document.body) observer.observe(document.body, { childList: true, subtree: true });
-    });
-  }
 
   // Listen for background messages
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -810,9 +1083,7 @@
     }
   });
 
-  // ==============================================================================
-  // PURE NATIVE PASSWORD & USERNAME GENERATOR (ZERO EXTERNAL LIBRARIES)
-  // ==============================================================================
+  // Retained for rejection-sampled CSPRNG test coverage in tests/test_extension_runtime.mjs
   function nativeCryptoRand(min, max) {
     const range = max - min + 1;
     const maxUint32 = 0x100000000;
@@ -826,134 +1097,10 @@
     return min + (rand % range);
   }
 
-  function generatePassword(len = 20, useSymbols = true) {
-    const lowers = "abcdefghjkmnpqrstuvwxyz";
-    const uppers = "ABCDEFGHJKLMNPQRSTUVWXYZ";
-    const numbers = "23456789";
-    const symbols = "!@#$%^&*-_=+?";
-    
-    let pool = lowers + uppers + numbers;
-    if (useSymbols) pool += symbols;
-
-    let res = "";
-    // Guaranteed diversity
-    res += lowers[nativeCryptoRand(0, lowers.length - 1)];
-    res += uppers[nativeCryptoRand(0, uppers.length - 1)];
-    res += numbers[nativeCryptoRand(0, numbers.length - 1)];
-    if (useSymbols) res += symbols[nativeCryptoRand(0, symbols.length - 1)];
-
-    while (res.length < len) {
-      res += pool[nativeCryptoRand(0, pool.length - 1)];
-    }
-
-    // Shuffle characters
-    const arr = res.split("");
-    for (let i = arr.length - 1; i > 0; i--) {
-      const j = nativeCryptoRand(0, i);
-      const tmp = arr[i];
-      arr[i] = arr[j];
-      arr[j] = tmp;
-    }
-    return arr.join("");
-  }
-
-  function generateUsername(serviceHint = "") {
-    const adjectives = ["swift", "cosmic", "stealth", "azure", "quantum", "crimson", "silent", "prime", "shadow", "apex"];
-    const nouns = ["falcon", "matrix", "shield", "cipher", "vault", "pilot", "spark", "orbit", "phoenix", "beacon"];
-    const adj = adjectives[nativeCryptoRand(0, adjectives.length - 1)];
-    const noun = nouns[nativeCryptoRand(0, nouns.length - 1)];
-    const num = nativeCryptoRand(100, 9999);
-    return `${adj}_${noun}${num}`;
-  }
-
-  // Inject Generator panel into Dropdown
-  function appendGeneratorControls(dd, targetInput) {
-    const foot = document.createElement("div");
-    foot.style.borderTop = "1px solid #1e293b";
-    foot.style.padding = "8px 10px 4px 10px";
-    foot.style.display = "flex";
-    foot.style.flexDirection = "column";
-    foot.style.gap = "8px";
-
-    const btnRow = document.createElement("div");
-    btnRow.style.display = "flex";
-    btnRow.style.gap = "6px";
-
-    const btnGen = document.createElement("button");
-    btnGen.textContent = afT("gen_password_btn");
-    Object.assign(btnGen.style, {
-      flex: "1",
-      padding: "7px 10px",
-      background: "rgba(59, 130, 246, 0.15)",
-      border: "1px solid rgba(59, 130, 246, 0.35)",
-      color: "#60a5fa",
-      borderRadius: "6px",
-      fontSize: "11.5px",
-      fontWeight: "700",
-      cursor: "pointer",
-      display: "flex",
-      alignItems: "center",
-      justifyContent: "center",
-      gap: "6px"
-    });
-
-    const btnUser = document.createElement("button");
-    btnUser.textContent = afT("gen_user_btn");
-    Object.assign(btnUser.style, {
-      padding: "7px 10px",
-      background: "#1e293b",
-      border: "1px solid #334155",
-      color: "#cbd5e1",
-      borderRadius: "6px",
-      fontSize: "11.5px",
-      fontWeight: "600",
-      cursor: "pointer"
-    });
-
-    btnGen.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const generated = generatePassword(20, true);
-      fillGeneratedCredential(generated, targetInput, "password");
-      closeDropdown();
-      showInlineToast(afT("gen_pw_filled"));
-    });
-
-    btnUser.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const generated = generateUsername();
-      fillGeneratedCredential(generated, targetInput, "username");
-      closeDropdown();
-      showInlineToast(afT("gen_user_filled", { user: generated }));
-    });
-
-    btnRow.appendChild(btnGen);
-    btnRow.appendChild(btnUser);
-    foot.appendChild(btnRow);
-    dd.appendChild(foot);
-  }
-
-  function fillGeneratedCredential(val, targetInput, type) {
-    if (!targetInput) return;
-    targetInput.value = val;
-    targetInput.dispatchEvent(new Event("input", { bubbles: true }));
-    targetInput.dispatchEvent(new Event("change", { bubbles: true }));
-
-    // If filling password, also find and fill confirm password field if present
-    if (type === "password" && targetInput.type === "password") {
-      const container = targetInput.closest("form") || document;
-      const allPass = Array.from(container.querySelectorAll('input[type="password"]'));
-      allPass.forEach(p => {
-        if (p !== targetInput) {
-          p.value = val;
-          p.dispatchEvent(new Event("input", { bubbles: true }));
-          p.dispatchEvent(new Event("change", { bubbles: true }));
-        }
-      });
-    }
-  }
-
   function showInlineToast(msg, isError = false) {
+    if (!extSettings.showInlineToast || !document.body) return;
     const t = document.createElement("div");
+    t.className = "au1-inline-toast";
     const accent = isError ? "#ef4444" : "#3b82f6";
     Object.assign(t.style, {
       position: "fixed",
@@ -990,6 +1137,8 @@
   let lastCredentialState = { container: null, username: "", password: "", updatedAt: 0 };
   let lastCaptureSignature = "";
   let lastCaptureAt = 0;
+  let lastCaptureUrl = "";
+  let lastCaptureSettled = false;
   let activeSpaObserver = null;
   let activeSpaPoll = null;
   let activeSpaTimeout = null;
@@ -1017,7 +1166,15 @@
     }
   }
 
+  function removeOpenSaveBanner() {
+    pendingSaveBannerSeq += 1;
+    const existing = document.getElementById("au1-save-banner");
+    if (existing) existing.remove();
+    clearPendingSaveBannerState();
+  }
+
   function showSmartSaveBanner(suggestion) {
+    if (!extSettings.showSaveBanner || !document.body) return;
     const existing = document.getElementById("au1-save-banner");
     const candidateKey = buildPendingSaveCandidateKey(suggestion);
     const isSameActiveBanner = Boolean(
@@ -1076,12 +1233,7 @@
     banner.innerHTML = `
       <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 8px;">
         <div style="display: flex; align-items: center; gap: 8px;">
-          <svg width="18" height="18" viewBox="0 0 32 32" fill="none">
-            <path d="M7.5 24.5L15 7.5" stroke="#3B82F6" stroke-width="2.6" stroke-linecap="round"/>
-            <path d="M15 7.5V24.5" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round"/>
-            <path d="M15 7.5H19.5C22 7.5 24 9.5 24 12C24 14.5 22 16.5 19.5 16.5H15" stroke="#3B82F6" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
-            <path d="M11 17.5H15" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round"/>
-          </svg>
+          ${SHIELD_SVG_LG}
           <span style="font-size: 13px; font-weight: 700; color: #f4f4f5;">${escapeHtml(titleText)}</span>
         </div>
         <button id="btnDismissAu1Save" type="button" style="background: transparent; border: none; color: #64748b; font-size: 16px; cursor: pointer; padding: 0 4px;">&times;</button>
@@ -1255,12 +1407,11 @@
     if (high) return high;
 
     // 2. Name / ID / Placeholder matches username pattern
-    const pattern = /(^|\b|_|-)(username|uname|user|email|login|account|userid|user_id)($|\b|_|-)/i;
     const named = inputs.find(i => {
       const n = (i.name || "").toLowerCase();
       const id = (i.id || "").toLowerCase();
       const ph = (i.placeholder || "").toLowerCase();
-      return pattern.test(n) || pattern.test(id) || pattern.test(ph);
+      return DETECT_USERNAME_PATTERN.test(n) || DETECT_USERNAME_PATTERN.test(id) || DETECT_USERNAME_PATTERN.test(ph);
     });
     if (named) return named;
 
@@ -1270,7 +1421,7 @@
 
   function findCredentialContainer(el) {
     if (!el || !el.closest) return document;
-    const explicit = el.closest("form") || el.closest(".login-card, .login-box, .signin-box, .auth-container, .auth-card, [role='form']");
+    const explicit = findAuthContainer(el);
     if (explicit) return explicit;
     let cur = el.parentElement;
     while (cur && cur !== document.body && cur !== document.documentElement) {
@@ -1299,7 +1450,7 @@
       btn.getAttribute?.("title") || "",
       btn.innerText || btn.textContent || btn.value || ""
     ].join(" ");
-    return /(show|hide|reveal|mask|eye|toggle|forgot|reset|cancel|back|clear|close|แสดง|ซ่อน|ลืมรหัส|ยกเลิก|ย้อนกลับ)/i.test(signal);
+    return EXCLUDED_CONTROL_PATTERN.test(signal);
   }
 
   function hasVisiblePasswordField() {
@@ -1308,16 +1459,12 @@
   }
 
   function hasVisibleOtpField() {
-    const els = Array.from(document.querySelectorAll(
-      'input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="2fa" i], input[name*="totp" i], input[id*="otp" i], input[id*="2fa" i], input[id*="totp" i]'
-    ));
+    const els = Array.from(document.querySelectorAll(OTP_STRICT_SELECTOR));
     return els.some(isElementVisiblyRendered);
   }
 
   function hasVisibleAuthError() {
-    const els = Array.from(document.querySelectorAll(
-      '[role="alert"], .error, .error-message, .alert-danger, .alert-error, .invalid-feedback, .text-danger, .text-error, [data-error], [aria-invalid="true"]'
-    ));
+    const els = Array.from(document.querySelectorAll(AUTH_ERROR_SELECTOR));
     return els.some((el) => {
       if (!el || (el.closest && el.closest("#au1-save-banner, .au1-autofill-dropdown"))) return false;
       if (!isElementVisiblyRendered(el)) return false;
@@ -1347,6 +1494,7 @@
 
   function stopSpaSettleObserver() {
     activeSpaToken += 1;
+    lastCaptureSettled = true;
     if (activeSpaMutationTimer) {
       clearTimeout(activeSpaMutationTimer);
       activeSpaMutationTimer = null;
@@ -1371,8 +1519,13 @@
   }
 
   function checkAndShowPendingSave(explicitOutcome = null) {
-    if (!window.chrome?.runtime?.id) return;
-    if (!explicitOutcome && lastCaptureAt > 0) return;
+    if (!extSettings.showSaveBanner || !window.chrome?.runtime?.id) return;
+    const inActiveSpaSettle =
+      !explicitOutcome &&
+      lastCaptureAt > 0 &&
+      !lastCaptureSettled &&
+      (activeSpaPoll !== null || (lastCaptureUrl === window.location.href && (Date.now() - lastCaptureAt) < 7000));
+    if (inActiveSpaSettle) return;
     if (pendingSaveQueryInFlight) return;
     const existing = document.getElementById("au1-save-banner");
     if (
@@ -1399,6 +1552,7 @@
 
   function startSpaSettleObserver(context) {
     stopSpaSettleObserver();
+    lastCaptureSettled = false;
     const myToken = activeSpaToken;
     const evaluateNow = () => {
       if (myToken !== activeSpaToken) return;
@@ -1460,6 +1614,8 @@
     if (sig === lastCaptureSignature && now - lastCaptureAt < 400) return;
     lastCaptureSignature = sig;
     lastCaptureAt = now;
+    lastCaptureUrl = window.location.href;
+    lastCaptureSettled = false;
     if (initialPendingSaveTimer) {
       clearTimeout(initialPendingSaveTimer);
       initialPendingSaveTimer = null;
@@ -1545,6 +1701,19 @@
     }
     lastCredentialState.password = "";
   });
+
+  syncAutofillPreferences();
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", () => {
+      if (document.body) observer.observe(document.body, MUTATION_OBSERVER_OPTS);
+      scanAndInject();
+    });
+  } else {
+    if (document.body) observer.observe(document.body, MUTATION_OBSERVER_OPTS);
+    scanAndInject();
+  }
+  window.addEventListener("load", scanAndInject);
 
   if (document.readyState === "complete") {
     initialPendingSaveTimer = setTimeout(() => {

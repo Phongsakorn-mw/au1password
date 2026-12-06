@@ -6,11 +6,27 @@ if (typeof Au1Crypto === "undefined" && typeof importScripts === "function") {
 const DEFAULT_SERVER_URL = "https://au1password.onrender.com";
 const AUTO_LOCK_ALARM_NAME = "au1_auto_lock";
 const DEFAULT_AUTO_LOCK_MINS = 15;
+const MAX_AUTO_LOCK_MINS = 1440;
 const ALLOWED_AUTO_LOCK_MINS = new Set([0, 5, 15, 30, 60]);
+const AUTO_LOCK_REFRESH_THROTTLE_MS = 10_000;
+const PIN_PBKDF2_ITERATIONS = 210000;
+const DEFAULT_PIN_MAX_ATTEMPTS = 5;
+const PIN_PATTERN = /^\d{4,8}$/;
 const USERNAME_PATTERN = /^[a-zA-Z0-9_.-]{3,32}$/;
 const MAX_CONFLICT_RETRIES = 2;
 const PENDING_SAVE_TTL_MS = 60_000;
 const PENDING_UNLOCK_TTL_MS = 5 * 60_000;
+
+const DEFAULT_EXT_SETTINGS = {
+  showAutofillIcon: true,
+  showAutofillDropdown: true,
+  showSaveBanner: true,
+  showInlineToast: true,
+  autoLockEnabled: true,
+  autoLockMins: 15,
+  lockMode: "master" // "master" | "pin"
+};
+
 const POPUP_ONLY_ACTIONS = new Set([
   "lock",
   "register",
@@ -32,11 +48,26 @@ const POPUP_ONLY_ACTIONS = new Set([
   "deleteItem",
   "setServerUrl",
   "setAutoLockMins",
+  "updateExtSettings",
+  "setPinLock",
+  "clearPinLock",
+  "unlockWithPin",
+  "getNeverSaveOrigins",
+  "removeNeverSaveOrigin",
+  "clearNeverSaveOrigins",
   "getSyncStatus",
   "syncPush",
   "syncPull",
   "autofill"
 ]);
+
+const PIN_SESSION_KEYS = [
+  "pinWrappedKey",
+  "pinSalt",
+  "pinIv",
+  "pinAttempts",
+  "pinMaxAttempts"
+];
 
 const VAULT_SESSION_SECRET_KEYS = [
   "vaultKeyB64",
@@ -52,6 +83,7 @@ const VAULT_SESSION_SECRET_KEYS = [
 
 const SESSION_SECRET_KEYS = [
   ...VAULT_SESSION_SECRET_KEYS,
+  ...PIN_SESSION_KEYS,
   "pendingLoginSaves",
   "pendingUnlockTab"
 ];
@@ -68,6 +100,8 @@ let inMemoryAccountId = null;
 let unlockInFlight = false;
 let inMemoryRecoveryContext = null;
 let unlockPopupWindowId = null;
+let lastAutoLockRefreshAt = 0;
+let lastAutoLockRefreshMins = null;
 
 function zeroBytesArray(arr) {
   if (arr && typeof arr.fill === "function") {
@@ -145,19 +179,146 @@ async function getServerUrl() {
   return DEFAULT_SERVER_URL;
 }
 
-async function getAutoLockMins() {
+function normalizeExtSettings(raw) {
+  const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const mins = Number(src.autoLockMins);
+  return {
+    showAutofillIcon: typeof src.showAutofillIcon === "boolean" ? src.showAutofillIcon : DEFAULT_EXT_SETTINGS.showAutofillIcon,
+    showAutofillDropdown: typeof src.showAutofillDropdown === "boolean" ? src.showAutofillDropdown : DEFAULT_EXT_SETTINGS.showAutofillDropdown,
+    showSaveBanner: typeof src.showSaveBanner === "boolean" ? src.showSaveBanner : DEFAULT_EXT_SETTINGS.showSaveBanner,
+    showInlineToast: typeof src.showInlineToast === "boolean" ? src.showInlineToast : DEFAULT_EXT_SETTINGS.showInlineToast,
+    autoLockEnabled: typeof src.autoLockEnabled === "boolean" ? src.autoLockEnabled : DEFAULT_EXT_SETTINGS.autoLockEnabled,
+    autoLockMins: Number.isInteger(mins) && mins >= 1 && mins <= MAX_AUTO_LOCK_MINS ? mins : DEFAULT_EXT_SETTINGS.autoLockMins,
+    lockMode: src.lockMode === "pin" || src.lockMode === "master" ? src.lockMode : DEFAULT_EXT_SETTINGS.lockMode
+  };
+}
+
+async function getExtSettings() {
   try {
     if (chrome.storage?.local) {
-      const data = await chrome.storage.local.get("autoLockMins");
-      const val = Number(data?.autoLockMins);
-      if (Number.isInteger(val) && ALLOWED_AUTO_LOCK_MINS.has(val)) {
-        return val;
+      const data = await chrome.storage.local.get(["extSettings", "autoLockMins"]);
+      if (data?.extSettings && typeof data.extSettings === "object" && !Array.isArray(data.extSettings)) {
+        return normalizeExtSettings(data.extSettings);
+      }
+      if (data?.autoLockMins !== undefined && data.autoLockMins !== null && typeof data.autoLockMins !== "boolean") {
+        const legacyMins = Number(data.autoLockMins);
+        if (legacyMins === 0) {
+          return { ...DEFAULT_EXT_SETTINGS, autoLockEnabled: false, autoLockMins: DEFAULT_AUTO_LOCK_MINS };
+        }
+        if (Number.isInteger(legacyMins) && legacyMins >= 1 && legacyMins <= MAX_AUTO_LOCK_MINS) {
+          return { ...DEFAULT_EXT_SETTINGS, autoLockEnabled: true, autoLockMins: legacyMins };
+        }
       }
     }
   } catch (e) {
     // Ignore storage errors
   }
-  return DEFAULT_AUTO_LOCK_MINS;
+  return { ...DEFAULT_EXT_SETTINGS };
+}
+
+async function getPinStatusSnapshot(unlockedOverride = null) {
+  const data = await sessionGet([
+    ...PIN_SESSION_KEYS,
+    "encryptedEnvelope",
+    "lastLockReason",
+    "vaultKeyB64",
+    "lockState",
+    "autoLockDeadline"
+  ]);
+  const isUnlocked = unlockedOverride !== null
+    ? Boolean(unlockedOverride)
+    : Boolean(
+      (inMemoryKey && inMemoryVault && !isDeadlineExpired(inMemoryAutoLockDeadline)) ||
+      (data.vaultKeyB64 && data.encryptedEnvelope && data.lockState === "unlocked" && !isDeadlineExpired(data.autoLockDeadline))
+    );
+  const pinConfigured = Boolean(data.pinWrappedKey && data.pinSalt && data.pinIv);
+  const pinUnlockAvailable = Boolean(!isUnlocked && pinConfigured && data.encryptedEnvelope);
+  return {
+    isUnlocked,
+    pinConfigured,
+    pinUnlockAvailable,
+    lastLockReason: data.lastLockReason || null
+  };
+}
+
+async function setExtSettings(patch) {
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+    return { success: false, error: "invalid_settings_payload" };
+  }
+
+  const current = await getExtSettings();
+  const next = { ...current };
+  const booleanKeys = [
+    "showAutofillIcon",
+    "showAutofillDropdown",
+    "showSaveBanner",
+    "showInlineToast",
+    "autoLockEnabled"
+  ];
+  for (const key of booleanKeys) {
+    if (Object.prototype.hasOwnProperty.call(patch, key) && patch[key] !== undefined) {
+      if (typeof patch[key] !== "boolean") {
+        return { success: false, error: `Invalid boolean value for ${key}` };
+      }
+      next[key] = patch[key];
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(patch, "autoLockMins") && patch.autoLockMins !== undefined) {
+    if (
+      typeof patch.autoLockMins !== "number" ||
+      !Number.isInteger(patch.autoLockMins) ||
+      patch.autoLockMins < 1 ||
+      patch.autoLockMins > MAX_AUTO_LOCK_MINS
+    ) {
+      return { success: false, error: "invalid_auto_lock_mins" };
+    }
+    next.autoLockMins = patch.autoLockMins;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(patch, "lockMode") && patch.lockMode !== undefined) {
+    if (patch.lockMode !== "master" && patch.lockMode !== "pin") {
+      return { success: false, error: "invalid_lock_mode" };
+    }
+    if (patch.lockMode === "pin") {
+      const pinSnap = await getPinStatusSnapshot();
+      if (!pinSnap.pinConfigured) {
+        return { success: false, error: "pin_not_configured" };
+      }
+    }
+    next.lockMode = patch.lockMode;
+  }
+
+  const effectiveAutoLockMins = next.autoLockEnabled ? next.autoLockMins : 0;
+  if (chrome.storage?.local) {
+    await chrome.storage.local.set({
+      extSettings: next,
+      autoLockMins: effectiveAutoLockMins
+    });
+  }
+
+  lastAutoLockRefreshAt = 0;
+  lastAutoLockRefreshMins = null;
+
+  const pinSnap = await getPinStatusSnapshot();
+  const autoLockChanged =
+    Object.prototype.hasOwnProperty.call(patch, "autoLockEnabled") ||
+    Object.prototype.hasOwnProperty.call(patch, "autoLockMins");
+  if (pinSnap.isUnlocked && autoLockChanged) {
+    await refreshAutoLock(effectiveAutoLockMins);
+  }
+
+  return {
+    success: true,
+    settings: next,
+    pinConfigured: pinSnap.pinConfigured,
+    pinUnlockAvailable: pinSnap.pinUnlockAvailable
+  };
+}
+
+async function getAutoLockMins() {
+  const settings = await getExtSettings();
+  return settings.autoLockEnabled ? settings.autoLockMins : 0;
 }
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
@@ -225,12 +386,7 @@ function clearAutoLockAlarm() {
   }
 }
 
-async function refreshAutoLock(minsOverride) {
-  const mins = minsOverride !== undefined ? minsOverride : await getAutoLockMins();
-  const deadline = mins > 0 ? Date.now() + mins * 60_000 : 0;
-  inMemoryAutoLockDeadline = deadline;
-  await sessionSet({ autoLockDeadline: deadline });
-
+function scheduleAutoLockAlarm(mins) {
   if (mins > 0) {
     try {
       chrome.alarms?.create?.(AUTO_LOCK_ALARM_NAME, { delayInMinutes: mins });
@@ -240,10 +396,30 @@ async function refreshAutoLock(minsOverride) {
   } else {
     clearAutoLockAlarm();
   }
+}
+
+async function refreshAutoLock(minsOverride) {
+  const mins = minsOverride !== undefined ? minsOverride : await getAutoLockMins();
+  const now = Date.now();
+  if (
+    lastAutoLockRefreshAt > 0 &&
+    now - lastAutoLockRefreshAt < AUTO_LOCK_REFRESH_THROTTLE_MS &&
+    lastAutoLockRefreshMins === mins &&
+    inMemoryAutoLockDeadline !== null
+  ) {
+    return inMemoryAutoLockDeadline;
+  }
+
+  const deadline = mins > 0 ? now + mins * 60_000 : 0;
+  inMemoryAutoLockDeadline = deadline;
+  lastAutoLockRefreshAt = now;
+  lastAutoLockRefreshMins = mins;
+  await sessionSet({ autoLockDeadline: deadline });
+  scheduleAutoLockAlarm(mins);
   return deadline;
 }
 
-async function clearSessionSecrets(reason = "locked", { preservePendingFlows = false } = {}) {
+function wipeInMemorySessionState({ preservePendingFlows = false } = {}) {
   extensionSessionToken = null;
   inMemoryVault = null;
   inMemoryKey = null;
@@ -252,13 +428,55 @@ async function clearSessionSecrets(reason = "locked", { preservePendingFlows = f
   inMemoryAutoLockDeadline = null;
   inMemoryUsername = "";
   inMemoryAccountId = null;
+  lastAutoLockRefreshAt = 0;
+  lastAutoLockRefreshMins = null;
   if (!preservePendingFlows) {
     unlockPopupWindowId = null;
   }
   wipeInMemoryRecoveryContext();
-
   clearAutoLockAlarm();
-  await sessionRemove(preservePendingFlows ? VAULT_SESSION_SECRET_KEYS : SESSION_SECRET_KEYS);
+}
+
+async function canPreservePinSession(reason, { preservePendingFlows = false, keepPin = true, clearPin = false } = {}) {
+  if (preservePendingFlows || clearPin || keepPin === false) return false;
+  if (reason !== "locked" && reason !== "auto_locked") return false;
+  const [settings, sess] = await Promise.all([
+    getExtSettings(),
+    sessionGet(["pinWrappedKey", "pinSalt", "pinIv", "encryptedEnvelope"])
+  ]);
+  return Boolean(
+    settings.lockMode === "pin" &&
+    sess.pinWrappedKey &&
+    sess.pinSalt &&
+    sess.pinIv &&
+    sess.encryptedEnvelope
+  );
+}
+
+async function clearSessionSecrets(
+  reason = "locked",
+  { preservePendingFlows = false, keepPin = true, clearPin = false, preservePinOverride = null } = {}
+) {
+  wipeInMemorySessionState({ preservePendingFlows });
+
+  const preservePin = preservePinOverride !== null
+    ? Boolean(preservePinOverride)
+    : await canPreservePinSession(reason, { preservePendingFlows, keepPin, clearPin });
+  if (preservePin) {
+    await sessionRemove(["vaultKeyB64", "autoLockDeadline", "lastLockReason", "pendingLoginSaves", "pendingUnlockTab"]);
+    await sessionSet(
+      reason === "auto_locked"
+        ? { lockState: "auto_locked", lastLockReason: "auto_locked" }
+        : { lockState: "locked" }
+    );
+    setLockBadge(true);
+    return;
+  }
+
+  const keysToRemove = preservePendingFlows
+    ? [...VAULT_SESSION_SECRET_KEYS, ...PIN_SESSION_KEYS]
+    : SESSION_SECRET_KEYS;
+  await sessionRemove(keysToRemove);
 
   if (reason === "auto_locked" || reason === "key_rotated") {
     await sessionSet({
@@ -269,9 +487,10 @@ async function clearSessionSecrets(reason = "locked", { preservePendingFlows = f
   setLockBadge(true);
 }
 
-async function performLock({ reason = "locked", notifyServer = true } = {}) {
+async function performLock({ reason = "locked", notifyServer = true, keepPin = true, clearPin = false } = {}) {
+  const preservePin = await canPreservePinSession(reason, { keepPin, clearPin });
   let lockRequest = null;
-  if (notifyServer) {
+  if (notifyServer && !preservePin) {
     const [token, serverUrl] = await Promise.all([getSessionToken(), getServerUrl()]);
     if (token) {
       lockRequest = {
@@ -288,7 +507,7 @@ async function performLock({ reason = "locked", notifyServer = true } = {}) {
     }
   }
 
-  await clearSessionSecrets(reason);
+  await clearSessionSecrets(reason, { keepPin, clearPin, preservePinOverride: preservePin });
 
   if (lockRequest) {
     try {
@@ -307,8 +526,12 @@ async function commitUnlockedSession({
   etag,
   token,
   username,
-  accountId
+  accountId,
+  preservePin = false
 }) {
+  lastAutoLockRefreshAt = 0;
+  lastAutoLockRefreshMins = null;
+
   inMemoryVault = vault;
   inMemoryKey = key;
   inMemoryEnvelope = envelope;
@@ -318,7 +541,8 @@ async function commitUnlockedSession({
   inMemoryAccountId = accountId || null;
 
   const mins = await getAutoLockMins();
-  const deadline = mins > 0 ? Date.now() + mins * 60_000 : 0;
+  const now = Date.now();
+  const deadline = mins > 0 ? now + mins * 60_000 : 0;
   inMemoryAutoLockDeadline = deadline;
 
   const sessionPayload = {
@@ -333,19 +557,19 @@ async function commitUnlockedSession({
   if (token) {
     sessionPayload.vaultSessionToken = token;
   }
+  if (preservePin) {
+    sessionPayload.pinAttempts = 0;
+  }
 
-  await sessionRemove(["lastLockReason", "vaultSessionToken"]);
+  const keysToRemove = preservePin
+    ? ["lastLockReason", "vaultSessionToken"]
+    : ["lastLockReason", "vaultSessionToken", ...PIN_SESSION_KEYS];
+  await sessionRemove(keysToRemove);
   await sessionSet(sessionPayload);
 
-  if (mins > 0) {
-    try {
-      chrome.alarms?.create?.(AUTO_LOCK_ALARM_NAME, { delayInMinutes: mins });
-    } catch (e) {
-      // Ignore in restricted contexts
-    }
-  } else {
-    clearAutoLockAlarm();
-  }
+  scheduleAutoLockAlarm(mins);
+  lastAutoLockRefreshAt = now;
+  lastAutoLockRefreshMins = mins;
   setLockBadge(false);
 }
 
@@ -436,21 +660,10 @@ async function ensureUnlockedSession({ refreshTimer = true } = {}) {
   };
 }
 
-async function refreshAutoLockIfUnlocked() {
-  if (inMemoryKey && inMemoryVault && !isDeadlineExpired(inMemoryAutoLockDeadline)) {
-    await refreshAutoLock();
-    return;
-  }
-  const data = await sessionGet(["vaultKeyB64", "lockState", "autoLockDeadline"]);
-  if (data.vaultKeyB64 && data.lockState === "unlocked" && !isDeadlineExpired(data.autoLockDeadline)) {
-    await refreshAutoLock();
-  }
-}
-
 // Startup & Alarm Lifecycle Listeners
 if (chrome.runtime?.onStartup?.addListener) {
   chrome.runtime.onStartup.addListener(() => {
-    clearSessionSecrets("locked").catch(() => {});
+    clearSessionSecrets("locked", { clearPin: true }).catch(() => {});
   });
 }
 
@@ -698,24 +911,242 @@ async function handleTabNavigationComplete(tabId, tab) {
   }
 }
 
-async function isNeverSaveOrigin(origin) {
-  if (!origin || !chrome.storage?.local) return false;
+async function readNeverSaveOriginsMap() {
+  if (!chrome.storage?.local) return {};
   try {
     const data = await chrome.storage.local.get("neverSaveOrigins");
-    return Boolean(data?.neverSaveOrigins && data.neverSaveOrigins[origin] === true);
+    const raw = data?.neverSaveOrigins;
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? { ...raw } : {};
   } catch (_) {
-    return false;
+    return {};
   }
+}
+
+function sortedNeverSaveOrigins(map) {
+  return Object.keys(map).filter(k => map[k] === true).sort();
+}
+
+async function isNeverSaveOrigin(origin) {
+  if (!origin) return false;
+  const map = await readNeverSaveOriginsMap();
+  return map[origin] === true;
 }
 
 async function markNeverSaveOrigin(origin) {
   if (!origin || !chrome.storage?.local) return;
-  const data = await chrome.storage.local.get("neverSaveOrigins");
-  const existing = data?.neverSaveOrigins && typeof data.neverSaveOrigins === "object"
-    ? { ...data.neverSaveOrigins }
-    : {};
+  const existing = await readNeverSaveOriginsMap();
   existing[origin] = true;
   await chrome.storage.local.set({ neverSaveOrigins: existing });
+}
+
+async function derivePinWrappingKey(pin, salt, usage) {
+  const pinBytes = new TextEncoder().encode(pin);
+  try {
+    const baseKey = await crypto.subtle.importKey(
+      "raw",
+      pinBytes,
+      { name: "PBKDF2" },
+      false,
+      ["deriveKey"]
+    );
+    return await crypto.subtle.deriveKey(
+      { name: "PBKDF2", salt, iterations: PIN_PBKDF2_ITERATIONS, hash: "SHA-256" },
+      baseKey,
+      { name: "AES-GCM", length: 256 },
+      false,
+      [usage]
+    );
+  } finally {
+    zeroBytesArray(pinBytes);
+  }
+}
+
+async function handleSetPinLock(request) {
+  await ensureUnlockedSession({ refreshTimer: false });
+  const pin = request?.pin;
+  if (typeof pin !== "string" || !PIN_PATTERN.test(pin)) {
+    return { success: false, error: "invalid_pin_format" };
+  }
+  const { vaultKeyB64 } = await sessionGet(["vaultKeyB64"]);
+  if (!vaultKeyB64) {
+    return { success: false, error: "Vault is locked" };
+  }
+
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const wrapKey = await derivePinWrappingKey(pin, salt, "encrypt");
+  const keyBytes = new TextEncoder().encode(vaultKeyB64);
+  let wrappedBuf;
+  try {
+    wrappedBuf = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv, tagLength: 128 },
+      wrapKey,
+      keyBytes
+    );
+  } finally {
+    zeroBytesArray(keyBytes);
+  }
+
+  await sessionSet({
+    pinWrappedKey: Au1Crypto.bytesToBase64(new Uint8Array(wrappedBuf)),
+    pinSalt: Au1Crypto.bytesToBase64(salt),
+    pinIv: Au1Crypto.bytesToBase64(iv),
+    pinAttempts: 0,
+    pinMaxAttempts: DEFAULT_PIN_MAX_ATTEMPTS
+  });
+
+  const updated = await setExtSettings({ lockMode: "pin" });
+  if (!updated.success) {
+    return updated;
+  }
+  return {
+    success: true,
+    settings: updated.settings,
+    pinConfigured: true,
+    pinUnlockAvailable: false
+  };
+}
+
+async function handleClearPinLock() {
+  await sessionRemove(PIN_SESSION_KEYS);
+  const updated = await setExtSettings({ lockMode: "master" });
+  if (!updated.success) {
+    return updated;
+  }
+  return {
+    success: true,
+    settings: updated.settings,
+    pinConfigured: false,
+    pinUnlockAvailable: false
+  };
+}
+
+async function handleUnlockWithPin(request) {
+  const data = await sessionGet([
+    ...PIN_SESSION_KEYS,
+    "encryptedEnvelope",
+    "vaultEtag",
+    "vaultSessionToken",
+    "vaultAccountId",
+    "lastUsername"
+  ]);
+  if (!data.pinWrappedKey || !data.pinSalt || !data.pinIv || !data.encryptedEnvelope) {
+    return { success: false, error: "pin_not_available" };
+  }
+
+  const rawMax = Number(data.pinMaxAttempts);
+  const maxAttempts = Number.isInteger(rawMax) && rawMax > 0 ? rawMax : DEFAULT_PIN_MAX_ATTEMPTS;
+  const rawAttempts = Number(data.pinAttempts);
+  const currentAttempts = Number.isInteger(rawAttempts) && rawAttempts >= 0 ? rawAttempts : 0;
+
+  if (currentAttempts >= maxAttempts) {
+    await performLock({ reason: "locked", notifyServer: true, clearPin: true });
+    return { success: false, error: "pin_locked_out", remainingAttempts: 0 };
+  }
+
+  const pin = request?.pin;
+  if (typeof pin !== "string" || !PIN_PATTERN.test(pin)) {
+    return { success: false, error: "invalid_pin_format" };
+  }
+
+  let vaultKeyB64;
+  try {
+    const salt = Au1Crypto.base64ToBytes(data.pinSalt);
+    const iv = Au1Crypto.base64ToBytes(data.pinIv);
+    const wrappedBytes = Au1Crypto.base64ToBytes(data.pinWrappedKey);
+    const wrapKey = await derivePinWrappingKey(pin, salt, "decrypt");
+    const ptBuf = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv, tagLength: 128 },
+      wrapKey,
+      wrappedBytes
+    );
+    vaultKeyB64 = new TextDecoder("utf-8", { fatal: true }).decode(ptBuf);
+  } catch (_) {
+    const nextAttempts = currentAttempts + 1;
+    if (nextAttempts >= maxAttempts) {
+      await performLock({ reason: "locked", notifyServer: true, clearPin: true });
+      return { success: false, error: "pin_locked_out", remainingAttempts: 0 };
+    }
+    await sessionSet({ pinAttempts: nextAttempts });
+    return {
+      success: false,
+      error: "invalid_pin",
+      remainingAttempts: maxAttempts - nextAttempts
+    };
+  }
+
+  let key;
+  let decrypted;
+  try {
+    key = await Au1Crypto.importVaultKeyFromB64(vaultKeyB64, false);
+    decrypted = await Au1Crypto.decryptVaultEnvelope(data.encryptedEnvelope, key);
+  } catch (_) {
+    await performLock({ reason: "locked", notifyServer: true, clearPin: true });
+    return { success: false, error: "pin_not_available" };
+  }
+
+  await commitUnlockedSession({
+    vault: decrypted.vault,
+    key,
+    rawKeyB64: vaultKeyB64,
+    envelope: data.encryptedEnvelope,
+    etag: data.vaultEtag || null,
+    token: data.vaultSessionToken || null,
+    username: data.lastUsername || "",
+    accountId: data.vaultAccountId || null,
+    preservePin: true
+  });
+
+  return {
+    success: true,
+    unlocked: true,
+    pinConfigured: true,
+    pinUnlockAvailable: false
+  };
+}
+
+async function broadcastVaultUnlockedToTabs() {
+  const notifiedTabIds = new Set();
+  if (typeof chrome.tabs?.query !== "function" || typeof chrome.tabs?.sendMessage !== "function") {
+    return notifiedTabIds;
+  }
+  const sendToTabs = (tabs) => {
+    if (!Array.isArray(tabs)) return;
+    for (const tab of tabs) {
+      if (!tab?.id || typeof tab.url !== "string" || !/^https?:\/\//i.test(tab.url)) continue;
+      if (notifiedTabIds.has(tab.id)) continue;
+      notifiedTabIds.add(tab.id);
+      try {
+        chrome.tabs.sendMessage(tab.id, { action: "vaultUnlocked" }, () => {
+          void chrome.runtime?.lastError;
+        });
+      } catch (_) {}
+    }
+  };
+  try {
+    await new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      };
+      const ret = chrome.tabs.query({}, (tabs) => {
+        if (!chrome.runtime?.lastError) {
+          sendToTabs(tabs);
+        }
+        done();
+      });
+      if (ret && typeof ret.then === "function") {
+        ret.then((tabs) => {
+          sendToTabs(tabs);
+          done();
+        }, done);
+      }
+    });
+  } catch (_) {}
+  return notifiedTabIds;
 }
 
 async function buildSafePendingMetadata(entry) {
@@ -829,7 +1260,7 @@ async function openUnlockPopupForTab(tabCtx) {
   return { success: true, launchedVia: "popup_window" };
 }
 
-async function notifyPendingUnlockTab() {
+async function notifyPendingUnlockTab(skipTabIds = null) {
   try {
     const data = await sessionGet(["pendingUnlockTab"]);
     const pending = data?.pendingUnlockTab;
@@ -838,7 +1269,12 @@ async function notifyPendingUnlockTab() {
     const popupWinId = pending.popupWindowId || unlockPopupWindowId;
     unlockPopupWindowId = null;
 
-    if (pending.expiresAt && Date.now() <= pending.expiresAt && pending.tabId) {
+    if (
+      pending.expiresAt &&
+      Date.now() <= pending.expiresAt &&
+      pending.tabId &&
+      !skipTabIds?.has(pending.tabId)
+    ) {
       let sameOrigin = true;
       if (typeof chrome.tabs?.get === "function") {
         const tab = await getTabById(pending.tabId);
@@ -1358,7 +1794,7 @@ async function handleZkUnlock(serverUrl, request) {
   }
 
   if (loginData.requires_2fa) {
-    await clearSessionSecrets("locked", { preservePendingFlows: true });
+    await clearSessionSecrets("locked", { preservePendingFlows: true, clearPin: true });
     return {
       success: true,
       requires_2fa: true,
@@ -1448,7 +1884,7 @@ async function handleGetRecoveryState(serverUrl) {
     fetchWithTimeout(`${serverUrl}/api/auth/2fa/status`, { headers }).catch(() => null)
   ]);
   if (stRes.status === 401) {
-    await clearSessionSecrets("locked");
+    await clearSessionSecrets("session_expired", { clearPin: true });
     throw new Error("Vault session expired. Please unlock again.");
   }
   const stData = await readJsonSafe(stRes);
@@ -1480,7 +1916,7 @@ async function handleRecoveryStateError(res, errMsg) {
     } catch (inner) {
       if (inner.message.includes("Step-up security")) throw inner;
     }
-    await clearSessionSecrets("locked");
+    await clearSessionSecrets("session_expired", { clearPin: true });
     throw new Error("Vault session expired. Please unlock again.");
   }
   throw new Error(errMsg || "Recovery operation failed");
@@ -1888,89 +2324,85 @@ async function handleCompleteRecoveryRestore(serverUrl, request) {
     throw new Error("Replacement Recovery Key verification does not match");
   }
 
-  try {
-    const ctx = inMemoryRecoveryContext;
-    const iterations = Au1Crypto.DEFAULT_KDF_ITERATIONS;
-    const newAuthSaltB64 = Au1Crypto.bytesToBase64(Au1Crypto.randomBytes(32));
-    const newAuthProofB64 = await Au1Crypto.deriveAuthProofBase64(newPassword, newAuthSaltB64, iterations);
-    const newVaultSalt = Au1Crypto.randomBytes(32);
-    const newVaultKdf = {
-      algorithm: "PBKDF2-HMAC-SHA256",
-      salt_base64: Au1Crypto.bytesToBase64(newVaultSalt),
-      iterations
-    };
-    const derivedNew = await Au1Crypto.deriveVaultKeyWithRaw(newPassword, newVaultSalt, iterations);
-    const restoredVault = {
-      ...ctx.vault,
-      version: 1,
-      updated_at: Math.floor(Date.now() / 1000)
-    };
-    const newEnvelope = await Au1Crypto.encryptVaultEnvelope(restoredVault, derivedNew.key, newVaultKdf);
-    const newWrapper = await Au1Crypto.wrapVaultKeyWithRecovery({
-      scalarBytes: ctx.replacementKey.scalarBytes,
-      accountId: ctx.accountId,
-      generation: ctx.recoveryGeneration + 1,
-      rawVaultKeyB64: derivedNew.rawB64
-    });
+  const ctx = inMemoryRecoveryContext;
+  const iterations = Au1Crypto.DEFAULT_KDF_ITERATIONS;
+  const newAuthSaltB64 = Au1Crypto.bytesToBase64(Au1Crypto.randomBytes(32));
+  const newAuthProofB64 = await Au1Crypto.deriveAuthProofBase64(newPassword, newAuthSaltB64, iterations);
+  const newVaultSalt = Au1Crypto.randomBytes(32);
+  const newVaultKdf = {
+    algorithm: "PBKDF2-HMAC-SHA256",
+    salt_base64: Au1Crypto.bytesToBase64(newVaultSalt),
+    iterations
+  };
+  const derivedNew = await Au1Crypto.deriveVaultKeyWithRaw(newPassword, newVaultSalt, iterations);
+  const restoredVault = {
+    ...ctx.vault,
+    version: 1,
+    updated_at: Math.floor(Date.now() / 1000)
+  };
+  const newEnvelope = await Au1Crypto.encryptVaultEnvelope(restoredVault, derivedNew.key, newVaultKdf);
+  const newWrapper = await Au1Crypto.wrapVaultKeyWithRecovery({
+    scalarBytes: ctx.replacementKey.scalarBytes,
+    accountId: ctx.accountId,
+    generation: ctx.recoveryGeneration + 1,
+    rawVaultKeyB64: derivedNew.rawB64
+  });
 
-    const compRes = await fetchWithTimeout(`${serverUrl}/api/recovery/complete`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${ctx.recoveryToken}`,
-        "X-Vault-Token": ctx.recoveryToken
-      },
-      body: JSON.stringify({
-        account_id: ctx.accountId,
-        expected_version: ctx.accountVersion,
-        expected_etag: ctx.accountEtag,
-        new_auth_salt_base64: newAuthSaltB64,
-        new_auth_proof_base64: newAuthProofB64,
-        new_kdf_iterations: iterations,
-        new_envelope: newEnvelope,
-        recovery_public_key_base64url: ctx.replacementKey.publicKeyB64u,
-        recovery_wrapper: newWrapper
-      })
-    });
-    const compData = await readJsonSafe(compRes);
-    if (!compRes.ok || !compData.success) {
-      throw new Error(compData.error || "Failed to complete account recovery");
-    }
+  const compRes = await fetchWithTimeout(`${serverUrl}/api/recovery/complete`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${ctx.recoveryToken}`,
+      "X-Vault-Token": ctx.recoveryToken
+    },
+    body: JSON.stringify({
+      account_id: ctx.accountId,
+      expected_version: ctx.accountVersion,
+      expected_etag: ctx.accountEtag,
+      new_auth_salt_base64: newAuthSaltB64,
+      new_auth_proof_base64: newAuthProofB64,
+      new_kdf_iterations: iterations,
+      new_envelope: newEnvelope,
+      recovery_public_key_base64url: ctx.replacementKey.publicKeyB64u,
+      recovery_wrapper: newWrapper
+    })
+  });
+  const compData = await readJsonSafe(compRes);
+  if (!compRes.ok || !compData.success) {
+    throw new Error(compData.error || "Failed to complete account recovery");
+  }
 
-    const recUsername = ctx.username;
-    const recAccountId = ctx.accountId;
-    wipeInMemoryRecoveryContext();
+  const recUsername = ctx.username;
+  const recAccountId = ctx.accountId;
+  wipeInMemoryRecoveryContext();
 
-    // Auto-unlock cleanly via fresh ZK prelogin/login
-    const preRes = await fetchWithTimeout(`${serverUrl}/api/auth/zk/prelogin`, {
+  // Auto-unlock cleanly via fresh ZK prelogin/login
+  const preRes = await fetchWithTimeout(`${serverUrl}/api/auth/zk/prelogin`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username: recUsername })
+  });
+  const preData = await readJsonSafe(preRes);
+  if (preRes.ok && preData.mode === "zk" && preData.auth_salt_base64) {
+    const loginProof = await Au1Crypto.deriveAuthProofBase64(newPassword, preData.auth_salt_base64, Number(preData.kdf_iterations) || iterations);
+    const loginRes = await fetchWithTimeout(`${serverUrl}/api/auth/zk/login`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: recUsername })
+      body: JSON.stringify({ username: recUsername, auth_proof_base64: loginProof })
     });
-    const preData = await readJsonSafe(preRes);
-    if (preRes.ok && preData.mode === "zk" && preData.auth_salt_base64) {
-      const loginProof = await Au1Crypto.deriveAuthProofBase64(newPassword, preData.auth_salt_base64, Number(preData.kdf_iterations) || iterations);
-      const loginRes = await fetchWithTimeout(`${serverUrl}/api/auth/zk/login`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username: recUsername, auth_proof_base64: loginProof })
+    const loginData = await readJsonSafe(loginRes);
+    const tok = loginData.token || loginData.session_token;
+    if (loginRes.ok && tok) {
+      return await fetchBlobAndDecrypt({
+        serverUrl,
+        token: tok,
+        password: newPassword,
+        username: recUsername,
+        accountId: recAccountId
       });
-      const loginData = await readJsonSafe(loginRes);
-      const tok = loginData.token || loginData.session_token;
-      if (loginRes.ok && tok) {
-        return await fetchBlobAndDecrypt({
-          serverUrl,
-          token: tok,
-          password: newPassword,
-          username: recUsername,
-          accountId: recAccountId
-        });
-      }
     }
-    return { success: true, unlocked: false, username: recUsername, serverUrl };
-  } catch (err) {
-    throw err;
   }
+  return { success: true, unlocked: false, username: recUsername, serverUrl };
 }
 
 /**
@@ -1979,7 +2411,7 @@ async function handleCompleteRecoveryRestore(serverUrl, request) {
  */
 async function commitVaultMutation(serverUrl, mutateFn) {
   const session = await ensureUnlockedSession();
-  const baseVault = cloneJson(session.vault);
+  const baseVault = session.vault;
   let candidateVault = mutateFn(baseVault);
   let workingEnvelope = session.envelope;
   let workingEtag = session.etag;
@@ -2003,7 +2435,7 @@ async function commitVaultMutation(serverUrl, mutateFn) {
     });
 
     if (putRes.status === 401) {
-      await clearSessionSecrets("locked");
+      await clearSessionSecrets("session_expired", { clearPin: true });
       throw new Error("Vault session expired. Please unlock again.");
     }
 
@@ -2016,7 +2448,7 @@ async function commitVaultMutation(serverUrl, mutateFn) {
         headers: await getAuthHeaders()
       });
       if (getRes.status === 401) {
-        await clearSessionSecrets("locked");
+        await clearSessionSecrets("session_expired", { clearPin: true });
         throw new Error("Vault session expired. Please unlock again.");
       }
       const remoteData = await readJsonSafe(getRes);
@@ -2025,7 +2457,7 @@ async function commitVaultMutation(serverUrl, mutateFn) {
       }
 
       if (hasKdfChanged(workingEnvelope, remoteData.envelope)) {
-        await performLock({ reason: "key_rotated", notifyServer: false });
+        await performLock({ reason: "key_rotated", notifyServer: false, clearPin: true });
         throw new Error("Vault encryption key changed remotely. Please unlock again.");
       }
 
@@ -2033,7 +2465,7 @@ async function commitVaultMutation(serverUrl, mutateFn) {
       try {
         decryptedRemote = await Au1Crypto.decryptVaultEnvelope(remoteData.envelope, session.key);
       } catch (err) {
-        await performLock({ reason: "key_rotated", notifyServer: false });
+        await performLock({ reason: "key_rotated", notifyServer: false, clearPin: true });
         throw new Error("Vault encryption key changed remotely. Please unlock again.");
       }
 
@@ -2061,7 +2493,7 @@ async function fetchWithFallback(serverUrl, primaryPath, fallbackPath, options =
   const headers = await getAuthHeaders(options.headers || {});
   const res = await fetchWithTimeout(`${serverUrl}${primaryPath}`, { ...options, headers });
   if (res.status === 401) {
-    await clearSessionSecrets("locked");
+    await clearSessionSecrets("session_expired", { clearPin: true });
     throw new Error("Vault session expired. Please unlock again.");
   }
   const data = await readJsonSafe(res);
@@ -2076,7 +2508,7 @@ async function fetchWithFallback(serverUrl, primaryPath, fallbackPath, options =
 
   const fbRes = await fetchWithTimeout(`${serverUrl}${fallbackPath}`, { ...options, headers });
   if (fbRes.status === 401) {
-    await clearSessionSecrets("locked");
+    await clearSessionSecrets("session_expired", { clearPin: true });
     throw new Error("Vault session expired. Please unlock again.");
   }
   const fbData = await readJsonSafe(fbRes);
@@ -2092,7 +2524,7 @@ async function refreshVaultAfterSyncPull(serverUrl, pullData) {
     headers: await getAuthHeaders()
   });
   if (blobRes.status === 401) {
-    await clearSessionSecrets("locked");
+    await clearSessionSecrets("session_expired", { clearPin: true });
     throw new Error("Vault session expired. Please unlock again.");
   }
   const blobData = await readJsonSafe(blobRes);
@@ -2101,7 +2533,7 @@ async function refreshVaultAfterSyncPull(serverUrl, pullData) {
   }
 
   if (hasKdfChanged(session.envelope, blobData.envelope)) {
-    await performLock({ reason: "key_rotated", notifyServer: false });
+    await performLock({ reason: "key_rotated", notifyServer: false, clearPin: true });
     throw new Error("Cloud vault encryption key changed. Please unlock again.");
   }
 
@@ -2109,7 +2541,7 @@ async function refreshVaultAfterSyncPull(serverUrl, pullData) {
   try {
     decrypted = await Au1Crypto.decryptVaultEnvelope(blobData.envelope, session.key);
   } catch (err) {
-    await performLock({ reason: "key_rotated", notifyServer: false });
+    await performLock({ reason: "key_rotated", notifyServer: false, clearPin: true });
     throw new Error("Cloud vault encryption key changed. Please unlock again.");
   }
 
@@ -2129,11 +2561,16 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         sendResponse({ success: false, error: "This action is available only to extension pages" });
         return;
       }
+      if (sender?.id && chrome.runtime?.id && sender.id !== chrome.runtime.id) {
+        sendResponse({ success: false, error: "External extension sender rejected" });
+        return;
+      }
 
-      const serverUrl = await getServerUrl();
+      let cachedServerUrl = null;
+      const resolveServerUrl = async () => (cachedServerUrl ??= await getServerUrl());
 
       if (request.action === "getServerUrl") {
-        sendResponse({ success: true, serverUrl });
+        sendResponse({ success: true, serverUrl: await resolveServerUrl() });
         return;
       }
 
@@ -2146,7 +2583,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         if (chrome.storage?.local) {
           await chrome.storage.local.set({ serverUrl: check.serverUrl });
         }
-        await clearSessionSecrets("locked");
+        await clearSessionSecrets("server_switched", { clearPin: true });
         sendResponse({ success: true, serverUrl: check.serverUrl });
         return;
       }
@@ -2158,14 +2595,32 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       }
 
       if (request.action === "setAutoLockMins") {
-        const val = Number(request.autoLockMins);
-        if (!Number.isInteger(val) || !ALLOWED_AUTO_LOCK_MINS.has(val)) {
+        const rawVal = request.autoLockMins;
+        const val = Number(rawVal);
+        if (
+          rawVal === null ||
+          rawVal === "" ||
+          typeof rawVal === "boolean" ||
+          !Number.isInteger(val) ||
+          !ALLOWED_AUTO_LOCK_MINS.has(val)
+        ) {
           sendResponse({ success: false, error: "Invalid auto-lock timeout" });
           return;
         }
+        const currentSettings = await getExtSettings();
+        const nextSettings = {
+          ...currentSettings,
+          autoLockEnabled: val > 0,
+          autoLockMins: val > 0 ? val : currentSettings.autoLockMins
+        };
         if (chrome.storage?.local) {
-          await chrome.storage.local.set({ autoLockMins: val });
+          await chrome.storage.local.set({
+            autoLockMins: val,
+            extSettings: nextSettings
+          });
         }
+        lastAutoLockRefreshAt = 0;
+        lastAutoLockRefreshMins = null;
         const sessionData = await sessionGet(["vaultKeyB64", "lockState"]);
         if ((inMemoryKey && inMemoryVault) || (sessionData.vaultKeyB64 && sessionData.lockState === "unlocked")) {
           await refreshAutoLock(val);
@@ -2174,13 +2629,94 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         return;
       }
 
+      if (request.action === "getExtSettings") {
+        const [settings, pinSnap] = await Promise.all([
+          getExtSettings(),
+          getPinStatusSnapshot()
+        ]);
+        sendResponse({
+          success: true,
+          settings,
+          pinConfigured: pinSnap.pinConfigured,
+          pinUnlockAvailable: pinSnap.pinUnlockAvailable
+        });
+        return;
+      }
+
+      if (request.action === "updateExtSettings") {
+        let patch;
+        if (request.settings !== undefined) {
+          patch = request.settings;
+        } else if (request.patch !== undefined) {
+          patch = request.patch;
+        } else {
+          patch = {};
+          for (const key of Object.keys(DEFAULT_EXT_SETTINGS)) {
+            if (Object.prototype.hasOwnProperty.call(request, key)) {
+              patch[key] = request[key];
+            }
+          }
+        }
+        sendResponse(await setExtSettings(patch));
+        return;
+      }
+
+      if (request.action === "setPinLock") {
+        sendResponse(await handleSetPinLock(request));
+        return;
+      }
+
+      if (request.action === "clearPinLock") {
+        sendResponse(await handleClearPinLock());
+        return;
+      }
+
+      if (request.action === "getNeverSaveOrigins") {
+        const map = await readNeverSaveOriginsMap();
+        sendResponse({ success: true, origins: sortedNeverSaveOrigins(map) });
+        return;
+      }
+
+      if (request.action === "removeNeverSaveOrigin") {
+        const origin = typeof request.origin === "string" ? request.origin.trim() : "";
+        if (!origin) {
+          sendResponse({ success: false, error: "Origin is required" });
+          return;
+        }
+        const map = await readNeverSaveOriginsMap();
+        delete map[origin];
+        if (chrome.storage?.local) {
+          if (Object.keys(map).length === 0) {
+            await chrome.storage.local.remove("neverSaveOrigins");
+          } else {
+            await chrome.storage.local.set({ neverSaveOrigins: map });
+          }
+        }
+        sendResponse({ success: true, origins: sortedNeverSaveOrigins(map) });
+        return;
+      }
+
+      if (request.action === "clearNeverSaveOrigins") {
+        if (chrome.storage?.local) {
+          await chrome.storage.local.remove("neverSaveOrigins");
+        }
+        sendResponse({ success: true, origins: [] });
+        return;
+      }
+
       if (request.action === "getStatus") {
+        const serverUrl = await resolveServerUrl();
         let localSession = null;
         try {
           localSession = await ensureUnlockedSession({ refreshTimer: false });
         } catch (e) {
           localSession = null;
         }
+
+        const [extSettings, pinMeta] = await Promise.all([
+          getExtSettings(),
+          getPinStatusSnapshot(Boolean(localSession))
+        ]);
 
         if (localSession) {
           setLockBadge(false);
@@ -2200,18 +2736,29 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
               unlocked: true,
               username: localSession.username || undefined,
               account_id: localSession.accountId || serverMeta.account_id || undefined,
-              lastLockReason: null
+              lastLockReason: null,
+              extSettings,
+              pinConfigured: pinMeta.pinConfigured,
+              pinUnlockAvailable: false
             },
+            extSettings,
+            pinConfigured: pinMeta.pinConfigured,
+            pinUnlockAvailable: false,
             serverUrl
           });
           return;
         }
 
-        const sessionMeta = await sessionGet(["lastLockReason"]);
-        const res = await fetchWithTimeout(`${serverUrl}/api/vault/status`, {
-          headers: await getAuthHeaders()
-        });
-        const serverData = await readJsonSafe(res);
+        let serverData = {};
+        try {
+          const res = await fetchWithTimeout(`${serverUrl}/api/vault/status`, {
+            headers: await getAuthHeaders()
+          });
+          serverData = await readJsonSafe(res);
+        } catch (err) {
+          if (!pinMeta.pinUnlockAvailable) throw err;
+          serverData = { offline: true };
+        }
         // Never treat server-reported unlocked/session_token as an unlocked local ZK session
         sendResponse({
           success: true,
@@ -2220,87 +2767,109 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             mode: serverData.mode,
             zk_supported: serverData.zk_supported,
             user_count: serverData.user_count,
+            offline: serverData.offline,
             unlocked: false,
-            lastLockReason: sessionMeta.lastLockReason || null
+            lastLockReason: pinMeta.lastLockReason,
+            extSettings,
+            pinConfigured: pinMeta.pinConfigured,
+            pinUnlockAvailable: pinMeta.pinUnlockAvailable
           },
+          extSettings,
+          pinConfigured: pinMeta.pinConfigured,
+          pinUnlockAvailable: pinMeta.pinUnlockAvailable,
           serverUrl
         });
         return;
       }
 
-      const sendUnlockResult = async (result) => {
+      const sendUnlockResult = async (result, { broadcastTabs = false } = {}) => {
         let closeActionPopup = false;
         if (result?.success && result?.unlocked) {
           const pending = (await sessionGet(["pendingUnlockTab"]))?.pendingUnlockTab;
           closeActionPopup = pending?.launchedVia === "action_popup";
         }
+        let broadcastedTabs = null;
+        if (broadcastTabs && result?.success && result?.unlocked) {
+          broadcastedTabs = await broadcastVaultUnlockedToTabs();
+        }
         sendResponse(closeActionPopup ? { ...result, closeActionPopup: true } : result);
         if (result?.success && result?.unlocked) {
-          await notifyPendingUnlockTab();
+          await notifyPendingUnlockTab(broadcastedTabs);
         }
       };
 
+      if (request.action === "unlockWithPin") {
+        await sendUnlockResult(await withUnlockLock(() => handleUnlockWithPin(request)), { broadcastTabs: true });
+        return;
+      }
+
       if (request.action === "register") {
+        const serverUrl = await resolveServerUrl();
         await sendUnlockResult(await withUnlockLock(() => handleZkRegister(serverUrl, request)));
         return;
       }
 
       if (request.action === "unlock") {
+        const serverUrl = await resolveServerUrl();
         await sendUnlockResult(await withUnlockLock(() => handleZkUnlock(serverUrl, request)));
         return;
       }
 
       if (request.action === "verify2faAndDecrypt") {
+        const serverUrl = await resolveServerUrl();
         await sendUnlockResult(await withUnlockLock(() => handleVerify2faAndDecrypt(serverUrl, request)));
         return;
       }
 
       if (request.action === "useBackupCodeAndDecrypt") {
+        const serverUrl = await resolveServerUrl();
         await sendUnlockResult(await withUnlockLock(() => handleUseBackupCodeAndDecrypt(serverUrl, request)));
         return;
       }
 
       if (request.action === "getRecoveryState") {
-        sendResponse(await handleGetRecoveryState(serverUrl));
+        sendResponse(await handleGetRecoveryState(await resolveServerUrl()));
         return;
       }
 
       if (request.action === "enrollRecovery") {
-        sendResponse(await handleEnrollRecovery(serverUrl, request));
+        sendResponse(await handleEnrollRecovery(await resolveServerUrl(), request));
         return;
       }
 
       if (request.action === "rotateRecovery") {
-        sendResponse(await handleRotateRecovery(serverUrl, request));
+        sendResponse(await handleRotateRecovery(await resolveServerUrl(), request));
         return;
       }
 
       if (request.action === "revokeRecovery") {
-        sendResponse(await handleRevokeRecovery(serverUrl));
+        sendResponse(await handleRevokeRecovery(await resolveServerUrl()));
         return;
       }
 
       if (request.action === "stageBackupCodes") {
-        sendResponse(await handleStageBackupCodes(serverUrl));
+        sendResponse(await handleStageBackupCodes(await resolveServerUrl()));
         return;
       }
 
       if (request.action === "activateBackupCodes") {
-        sendResponse(await handleActivateBackupCodes(serverUrl, request));
+        sendResponse(await handleActivateBackupCodes(await resolveServerUrl(), request));
         return;
       }
 
       if (request.action === "cancelBackupCodes") {
-        sendResponse(await handleCancelBackupCodes(serverUrl, request));
+        sendResponse(await handleCancelBackupCodes(await resolveServerUrl(), request));
         return;
       }
 
       if (request.action === "startRecoveryRestore") {
+        const serverUrl = await resolveServerUrl();
         sendResponse(await withUnlockLock(() => handleStartRecoveryRestore(serverUrl, request)));
         return;
       }
 
       if (request.action === "completeRecoveryRestore") {
+        const serverUrl = await resolveServerUrl();
         await sendUnlockResult(await withUnlockLock(() => handleCompleteRecoveryRestore(serverUrl, request)));
         return;
       }
@@ -2319,7 +2888,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       }
 
       if (request.action === "lock") {
-        await performLock({ reason: "locked", notifyServer: true });
+        const clearPin = request.clearPin === true || request.keepPin === false;
+        await performLock({ reason: "locked", notifyServer: true, clearPin });
         sendResponse({ success: true, data: { locked: true } });
         return;
       }
@@ -2340,6 +2910,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         const itemToSave = request.item.id
           ? request.item
           : { ...request.item, id: generateItemId() };
+        const serverUrl = await resolveServerUrl();
         const saved = await commitVaultMutation(serverUrl, (vault) => {
           return applyItemSave(vault, itemToSave).vault;
         });
@@ -2354,6 +2925,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         if (!request.id) {
           throw new Error("Item id is required");
         }
+        const serverUrl = await resolveServerUrl();
         const deleted = await commitVaultMutation(serverUrl, (vault) => {
           return applyItemDelete(vault, request.id, Boolean(request.permanent)).vault;
         });
@@ -2533,7 +3105,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           folder: "Personal",
           updated_at: Math.floor(Date.now() / 1000)
         };
-        const saved = await commitVaultMutation(serverUrl, (vault) => applyItemSave(vault, itemToSave).vault);
+        const saved = await commitVaultMutation(await resolveServerUrl(), (vault) => applyItemSave(vault, itemToSave).vault);
         delete map[key];
         await writePendingLoginSaves(map);
         sendResponse({
@@ -2559,7 +3131,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       }
 
       if (request.action === "getSyncStatus") {
-        const { data } = await fetchWithFallback(serverUrl, "/api/sync/status", "/api/gdrive/status", {
+        const { data } = await fetchWithFallback(await resolveServerUrl(), "/api/sync/status", "/api/gdrive/status", {
           method: "GET"
         });
         sendResponse({ success: true, data });
@@ -2568,7 +3140,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
       if (request.action === "syncPush") {
         await ensureUnlockedSession();
-        const { data } = await fetchWithFallback(serverUrl, "/api/sync/push", "/api/gdrive/sync-push", {
+        const { data } = await fetchWithFallback(await resolveServerUrl(), "/api/sync/push", "/api/gdrive/sync-push", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           requireSuccessField: true
@@ -2579,6 +3151,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
       if (request.action === "syncPull") {
         await ensureUnlockedSession();
+        const serverUrl = await resolveServerUrl();
         const { data } = await fetchWithFallback(serverUrl, "/api/sync/pull", "/api/gdrive/sync-pull", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -2629,14 +3202,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           return;
         }
 
-        const latestSession = await ensureUnlockedSession();
-        const latestItem = (Array.isArray(latestSession.vault?.items) ? latestSession.vault.items : [])
-          .find(candidate => candidate && candidate.id === itemId && !candidate.trashed && !candidate.archived);
-        if (!latestItem) {
-          sendResponse({ success: false, error: "Vault item is unavailable for autofill" });
+        if (!inMemoryKey || !inMemoryVault) {
+          sendResponse({ success: false, error: "Vault is locked" });
           return;
         }
-        if (!itemMatchesHost(latestItem, activeHost)) {
+        if (!itemMatchesHost(item, activeHost)) {
           sendResponse({ success: false, error: "This item is not approved for the active website" });
           return;
         }
@@ -2644,9 +3214,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         chrome.tabs.sendMessage(activeTab.id, {
           action: "fillCredentials",
           host: activeHost,
-          username: latestItem.username || latestItem.user || "",
-          password: latestItem.password || "",
-          totp: latestItem.totp || ""
+          username: item.username || item.user || "",
+          password: item.password || "",
+          totp: item.totp || ""
         }, (tabResponse) => {
           if (chrome.runtime.lastError) {
             sendResponse({ success: false, error: chrome.runtime.lastError.message || "Content script unavailable on active tab" });
