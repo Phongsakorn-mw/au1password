@@ -887,6 +887,8 @@
     }
   }
 
+  const autofilledInputs = new WeakMap();
+
   async function fillAccount(item, originInput) {
     const username = item.username || item.user || "";
     const password = item.password || "";
@@ -938,6 +940,14 @@
       targetPassInput.value = password;
       targetPassInput.dispatchEvent(new Event("input", { bubbles: true }));
       targetPassInput.dispatchEvent(new Event("change", { bubbles: true }));
+      const fillRec = {
+        host: (window.location.hostname || "").toLowerCase(),
+        username: String(username || "").trim().toLowerCase(),
+        password: String(password),
+        userEdited: false
+      };
+      autofilledInputs.set(targetPassInput, fillRec);
+      if (targetUserInput) autofilledInputs.set(targetUserInput, fillRec);
       filledAny = true;
     }
 
@@ -1645,6 +1655,11 @@
     const passInput = passInputs.find(p => p.value && isElementVisiblyRendered(p)) || passInputs.find(p => p.value);
     if (!passInput || !passInput.value) return;
 
+    const autoRec = autofilledInputs.get(passInput);
+    if (autoRec && !autoRec.userEdited && autoRec.host === (window.location.hostname || "").toLowerCase()) {
+      return;
+    }
+
     const userInput = detectUsernameInput(form);
     const username = userInput ? userInput.value.trim() : "";
     const password = passInput.value;
@@ -1661,6 +1676,9 @@
   document.addEventListener("input", (e) => {
     if (!e || !e.isTrusted) return;
     const t = e.target;
+    if (t && autofilledInputs.has(t)) {
+      autofilledInputs.get(t).userEdited = true;
+    }
     if (markPasswordInput(t)) {
       const container = findCredentialContainer(t);
       const userInput = detectUsernameInput(container);

@@ -1476,7 +1476,11 @@ function matchLoginsForHost(items, targetHost) {
 }
 
 function buildLoginSuggestion(items, creds, host) {
-  const inputUser = (creds.username || "").toLowerCase();
+  const inputUser = String(creds.username || "").trim().toLowerCase();
+  const inputPass = String(creds.password || "");
+  const getItemUser = (m) => String(m.username || m.user || "").trim().toLowerCase();
+  const getItemPass = (m) => (typeof m.password === "string" ? m.password : (typeof m.pass === "string" ? m.pass : ""));
+
   const matches = (Array.isArray(items) ? items : []).filter(it => {
     if (!it || it.trashed || it.archived) return false;
     return itemMatchesHost(it, host);
@@ -1492,16 +1496,26 @@ function buildLoginSuggestion(items, creds, host) {
     };
   }
 
-  const sameUser = matches.find(m => (m.username || m.user || "").toLowerCase() === inputUser);
-  if (sameUser) {
-    if (sameUser.password === creds.password) return null;
+  // Never prompt if ANY saved item for this host already holds the exact same credentials.
+  const exactAlreadySaved = matches.some((m) => {
+    const itemPass = getItemPass(m);
+    if (itemPass !== inputPass) return false;
+    if (!inputUser) return true;
+    return getItemUser(m) === inputUser;
+  });
+  if (exactAlreadySaved) return null;
+
+  const sameUserMatches = matches.filter((m) => getItemUser(m) === inputUser);
+  if (sameUserMatches.length > 0) {
+    sameUserMatches.sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0));
+    const target = sameUserMatches[0];
     return {
       actionType: "update",
-      id: sameUser.id,
+      id: target.id,
       host,
       username: creds.username,
       password: creds.password,
-      title: sameUser.title
+      title: target.title
     };
   }
 
