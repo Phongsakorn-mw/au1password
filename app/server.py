@@ -4221,6 +4221,121 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             return
 
         # Google OAuth Loopback Callback
+        if url.path == "/api/sync/github/callback":
+            code = params.get("code", [None])[0]
+            error = params.get("error", [None])[0]
+            state = params.get("state", [None])[0]
+            if error:
+                self.send_response(400)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self._apply_security_headers(origin)
+                self.end_headers()
+                safe_err = html_escape(str(error), quote=True)
+                self.wfile.write(f"<h2>GitHub OAuth Error: {safe_err}</h2>".encode("utf-8"))
+                return
+
+            now = time.time()
+            with state_lock:
+                expired_oauth = [k for k, v in oauth_states.items() if v.get("expires_at", 0) < now]
+                for k in expired_oauth:
+                    oauth_states.pop(k, None)
+                st_rec = oauth_states.pop(state, None) if state else None
+            if not st_rec or st_rec.get("provider") != "github" or st_rec.get("expires_at", 0) < now:
+                self.send_response(400)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self._apply_security_headers(origin)
+                self.end_headers()
+                self.wfile.write(b"<h2>Invalid or expired GitHub OAuth state</h2>")
+                return
+
+            if not code:
+                self.send_response(400)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self._apply_security_headers(origin)
+                self.end_headers()
+                self.wfile.write(b"<h2>Missing GitHub authorization code</h2>")
+                return
+
+            cfg = load_config()
+            gh_client_id = (os.environ.get("GITHUB_CLIENT_ID") or cfg.get("sync", {}).get("github", {}).get("client_id") or "").strip()
+            gh_client_secret = (os.environ.get("GITHUB_CLIENT_SECRET") or cfg.get("sync", {}).get("github", {}).get("client_secret") or "").strip()
+            if not gh_client_id or not gh_client_secret:
+                self.send_response(500)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self._apply_security_headers(origin)
+                self.end_headers()
+                self.wfile.write(b"<h2>GitHub OAuth App credentials are not configured on this server.</h2>")
+                return
+
+            try:
+                token_payload = urllib.parse.urlencode({
+                    "client_id": gh_client_id,
+                    "client_secret": gh_client_secret,
+                    "code": code,
+                    "redirect_uri": st_rec.get("redirect_uri", "")
+                }).encode("utf-8")
+                t_req = urllib.request.Request("https://github.com/login/oauth/access_token", data=token_payload, method="POST")
+                t_req.add_header("Accept", "application/json")
+                t_req.add_header("User-Agent", "Au1Password-Vault/1.0")
+                with urllib.request.urlopen(t_req, timeout=15) as t_resp:
+                    t_data = json.loads(t_resp.read().decode("utf-8"))
+                access_token = str(t_data.get("access_token") or "").strip()
+                if not access_token:
+                    raise ValueError(t_data.get("error_description") or t_data.get("error") or "No access_token returned by GitHub")
+
+                created = github_create_private_repo(access_token, st_rec.get("repo_name") or "au1password-vault")
+                with _config_lock:
+                    cfg_latest = load_config()
+                    if "sync" not in cfg_latest:
+                        cfg_latest["sync"] = {}
+                    if "github" not in cfg_latest["sync"]:
+                        cfg_latest["sync"]["github"] = {}
+                    gh_cfg = cfg_latest["sync"]["github"]
+                    gh_cfg["enabled"] = True
+                    gh_cfg["target_type"] = "repo"
+                    gh_cfg["token"] = access_token
+                    gh_cfg["repo"] = created["full_name"]
+                    gh_cfg["branch"] = created["default_branch"]
+                    cfg_latest["sync"]["active_provider"] = "github"
+                    save_config(cfg_latest)
+
+                safe_repo = html_escape(created["full_name"], quote=True)
+                payload_json = json.dumps({
+                    "type": "au1_github_oauth_success",
+                    "repo": created["full_name"],
+                    "branch": created["default_branch"],
+                    "created": created["created"],
+                    "login": created.get("login", "")
+                }).replace("<", "\\u003c")
+                html = f"""<!doctype html><html><body style="font-family:sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;">
+                <div style="text-align:center;padding:24px;border:1px solid #334155;border-radius:12px;background:#1e293b;">
+                  <h2>GitHub Connected!</h2>
+                  <p>Private repo ready: <b>{safe_repo}</b></p>
+                  <p style="font-size:12px;color:#94a3b8;">You can close this window.</p>
+                </div>
+                <script>
+                  try {{
+                    if (window.opener) {{
+                      window.opener.postMessage({payload_json}, window.location.origin);
+                    }}
+                  }} catch (e) {{}}
+                  setTimeout(function() {{ window.close(); }}, 800);
+                </script>
+                </body></html>"""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self._apply_security_headers(origin)
+                self.end_headers()
+                self.wfile.write(html.encode("utf-8"))
+            except Exception as e:
+                self.send_response(500)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self._apply_security_headers(origin)
+                self.end_headers()
+                safe_msg = html_escape(str(e), quote=True)
+                self.wfile.write(f"<h2>GitHub OAuth Failed</h2><p>{safe_msg}</p>".encode("utf-8"))
+            return
+
         if url.path == "/oauth/callback":
             code = params.get("code", [None])[0]
             error = params.get("error", [None])[0]
@@ -5142,6 +5257,55 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 }, 200, origin)
             except Exception as e:
                 self._send_json({"error": f"Pull from cloud failed: {str(e)}"}, 500, origin)
+
+        elif url.path == "/api/sync/github/auth-url":
+            if not self._validate_session_token():
+                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+                return
+            req_data = self._read_json()
+            repo_name = str(req_data.get("repo_name", "")).strip() or "au1password-vault"
+            cfg = load_config()
+            gh_client_id = (os.environ.get("GITHUB_CLIENT_ID") or cfg.get("sync", {}).get("github", {}).get("client_id") or "").strip()
+            gh_client_secret = (os.environ.get("GITHUB_CLIENT_SECRET") or cfg.get("sync", {}).get("github", {}).get("client_secret") or "").strip()
+
+            proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+            host_hdr = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or f"127.0.0.1:{PORT}").split(",")[0].strip()
+            if proto not in ("http", "https"):
+                proto = "http" if host_hdr.startswith(("127.0.0.1", "localhost")) else "https"
+            callback_url = f"{proto}://{host_hdr}/api/sync/github/callback"
+
+            if not gh_client_id or not gh_client_secret:
+                self._send_json({
+                    "success": False,
+                    "needs_oauth_app": True,
+                    "callback_url": callback_url,
+                    "error": f"GitHub OAuth App is not configured yet. Set GITHUB_CLIENT_ID & GITHUB_CLIENT_SECRET on Render (Callback URL: {callback_url})."
+                }, 400, origin)
+                return
+
+            oauth_state = secrets.token_urlsafe(24)
+            now = time.time()
+            with state_lock:
+                expired_oauth = [k for k, v in oauth_states.items() if v.get("expires_at", 0) < now]
+                for k in expired_oauth:
+                    oauth_states.pop(k, None)
+                oauth_states[oauth_state] = {
+                    "provider": "github",
+                    "redirect_uri": callback_url,
+                    "repo_name": repo_name,
+                    "expires_at": now + 600
+                }
+            qs = urllib.parse.urlencode({
+                "client_id": gh_client_id,
+                "redirect_uri": callback_url,
+                "scope": "repo gist",
+                "state": oauth_state
+            })
+            self._send_json({
+                "success": True,
+                "auth_url": f"https://github.com/login/oauth/authorize?{qs}",
+                "callback_url": callback_url
+            }, 200, origin)
 
         elif url.path == "/api/sync/github/create-repo":
             if not self._validate_session_token():

@@ -2375,6 +2375,11 @@
 
       <!-- PANEL 2: GitHub -->
       <div id="panelSyncGithub" class="sync-provider-panel" style="display: none; flex-direction: column; gap: 10px;">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-radius: 8px; background: rgba(59, 130, 246, 0.08); border: 1px solid rgba(59, 130, 246, 0.28);">
+          <div style="font-size: 11.5px; color: var(--text-muted);" data-i18n="sync_gh_oauth_desc">1-click GitHub login: authorize &amp; auto-create a private vault repo.</div>
+          <button type="button" class="btn-primary" id="btnConnectGithubOAuth" style="white-space: nowrap; font-size: 11.5px; padding: 7px 12px;" onclick="startGithubOAuth()" data-i18n="sync_gh_oauth_btn">Connect with GitHub</button>
+        </div>
+        <div id="ghOauthHintBox" style="display: none; font-size: 11px; color: #fbbf24; background: rgba(251, 191, 36, 0.08); border: 1px solid rgba(251, 191, 36, 0.3); border-radius: 6px; padding: 8px 10px; line-height: 1.45;"></div>
         <div style="display: flex; gap: 10px;">
           <div class="form-group" style="flex: 1;">
             <label class="form-label" data-i18n="sync_dest_type">Destination Type</label>
@@ -5328,6 +5333,8 @@
       sync_save_gh: "Save GitHub Config",
       sync_gh_auto_create_repo: "+ Auto-Create Private Repo",
       sync_gh_create_pat_link: "Authorize & Generate PAT ↗",
+      sync_gh_oauth_desc: "1-click GitHub login: authorize & auto-create a private vault repo.",
+      sync_gh_oauth_btn: "Connect with GitHub",
       sync_gl_url_label: "GitLab Server URL",
       sync_gl_branch_label: "Branch",
       sync_gl_proj_label: "Project ID or URL-encoded Path",
@@ -5686,6 +5693,8 @@
       sync_save_gh: "บันทึกค่า GitHub",
       sync_gh_auto_create_repo: "+ สร้าง Private Repo อัตโนมัติ",
       sync_gh_create_pat_link: "ขอสิทธิ์สร้าง Token (PAT) ↗",
+      sync_gh_oauth_desc: "เชื่อมต่อ GitHub แบบ 1 คลิก: ขอสิทธิ์และสร้าง Private Repo ให้อัตโนมัติ",
+      sync_gh_oauth_btn: "เชื่อมต่อกับ GitHub",
       sync_gl_url_label: "URL เซิร์ฟเวอร์ GitLab",
       sync_gl_branch_label: "Branch",
       sync_gl_proj_label: "Project ID หรือ Path ของโปรเจกต์",
@@ -8987,6 +8996,56 @@
     } catch (e) {
       alert(t("sync_config_err", { err: e.message }));
       return false;
+    }
+  }
+
+  window.addEventListener('message', (event) => {
+    if (event.origin !== window.location.origin) return;
+    const msg = event.data;
+    if (msg && msg.type === 'au1_github_oauth_success') {
+      const repoEl = document.getElementById('ghRepoInput');
+      const branchEl = document.getElementById('ghBranchInput');
+      if (repoEl && msg.repo) repoEl.value = msg.repo;
+      if (branchEl && msg.branch) branchEl.value = msg.branch;
+      showToast(
+        currentLang === 'th'
+          ? `เชื่อมต่อ GitHub สำเร็จ (${msg.repo})`
+          : `Connected to GitHub (${msg.repo})`,
+        'success'
+      );
+      if (typeof loadSyncModalStatus === 'function') loadSyncModalStatus();
+    }
+  });
+
+  async function startGithubOAuth() {
+    const btn = document.getElementById('btnConnectGithubOAuth');
+    const hintBox = document.getElementById('ghOauthHintBox');
+    const repoName = document.getElementById('ghRepoInput')?.value.trim() || 'au1password-vault';
+    if (hintBox) hintBox.style.display = 'none';
+    if (btn) btn.disabled = true;
+    try {
+      const res = await authFetch('/api/sync/github/auth-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ repo_name: repoName })
+      });
+      const data = await res.json();
+      if (data.success && data.auth_url) {
+        const popup = window.open(data.auth_url, 'au1_github_oauth', 'width=600,height=720');
+        if (!popup) {
+          window.location.href = data.auth_url;
+        }
+      } else {
+        if (hintBox) {
+          hintBox.textContent = data.error || 'GitHub OAuth is not configured on this server.';
+          hintBox.style.display = 'block';
+        }
+        showToast(data.error || 'GitHub OAuth is not configured', 'error');
+      }
+    } catch (err) {
+      showToast('Network error: ' + err.message, 'error');
+    } finally {
+      if (btn) btn.disabled = false;
     }
   }
 
