@@ -3303,6 +3303,23 @@ function loadVaultData() {
           renderAllItems(document.getElementById("searchInput").value);
           updateHealthMetrics();
           loadSyncStatus(true);
+
+          // Stale-while-revalidate: quietly pull newer server blob (e.g. after Web App import/edit)
+          chrome.runtime.sendMessage({ action: "refreshVaultFromServer" }, (refRes) => {
+            if (chrome.runtime.lastError || !refRes) return;
+            if (itemRequestVersion !== vaultStateVersion || popupVaultLocked) return;
+            if (refRes.locked) {
+              showUnlockError(refRes.error || extT("err_session_expired"));
+              setExtensionLockedState(true);
+              return;
+            }
+            if (refRes.success && refRes.changed && Array.isArray(refRes.items)) {
+              allItems = refRes.items;
+              rebuildItemsIndex();
+              renderAllItems(document.getElementById("searchInput").value);
+              updateHealthMetrics();
+            }
+          });
         } else {
           showUnlockError(itemRes?.error || extT("err_session_expired"));
           setExtensionLockedState(true);

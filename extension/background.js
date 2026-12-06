@@ -46,6 +46,7 @@ const POPUP_ONLY_ACTIONS = new Set([
   "cancelRecoveryRestore",
   "generateRecoveryKeyPair",
   "getItems",
+  "refreshVaultFromServer",
   "deleteItem",
   "setServerUrl",
   "setAutoLockMins",
@@ -2964,6 +2965,60 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         sendResponse({
           success: true,
           items: Array.isArray(session.vault?.items) ? session.vault.items : []
+        });
+        return;
+      }
+
+      if (request.action === "refreshVaultFromServer") {
+        const session = await ensureUnlockedSession({ refreshTimer: false });
+        const serverUrl = await resolveServerUrl();
+        let blobRes;
+        try {
+          blobRes = await fetchWithTimeout(`${serverUrl}/api/vault/blob`, {
+            headers: await getAuthHeaders()
+          });
+        } catch (_) {
+          sendResponse({ success: false, offline: true });
+          return;
+        }
+        if (blobRes.status === 401) {
+          await clearSessionSecrets("session_expired", { clearPin: true });
+          sendResponse({ success: false, locked: true, error: "Vault session expired. Please unlock again." });
+          return;
+        }
+        const blobData = await readJsonSafe(blobRes);
+        if (!blobRes.ok || !blobData.envelope) {
+          sendResponse({ success: false, error: blobData.error || "Failed to refresh vault" });
+          return;
+        }
+        if (blobData.etag && session.etag && blobData.etag === session.etag) {
+          sendResponse({
+            success: true,
+            changed: false,
+            etag: session.etag,
+            items: Array.isArray(session.vault?.items) ? session.vault.items : []
+          });
+          return;
+        }
+        if (hasKdfChanged(session.envelope, blobData.envelope)) {
+          await performLock({ reason: "key_rotated", notifyServer: false, clearPin: true });
+          sendResponse({ success: false, locked: true, error: "Cloud vault encryption key changed. Please unlock again." });
+          return;
+        }
+        let decrypted;
+        try {
+          decrypted = await Au1Crypto.decryptVaultEnvelope(blobData.envelope, session.key);
+        } catch (_) {
+          await performLock({ reason: "key_rotated", notifyServer: false, clearPin: true });
+          sendResponse({ success: false, locked: true, error: "Cloud vault encryption key changed. Please unlock again." });
+          return;
+        }
+        await persistUpdatedVault(decrypted.vault, blobData.envelope, blobData.etag || null);
+        sendResponse({
+          success: true,
+          changed: true,
+          etag: blobData.etag || null,
+          items: Array.isArray(decrypted.vault?.items) ? decrypted.vault.items : []
         });
         return;
       }
