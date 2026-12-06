@@ -9024,9 +9024,9 @@
     if (hintBox) hintBox.style.display = 'none';
     if (btn) btn.disabled = true;
     try {
-      const res = await authFetch('/api/sync/github/auth-url', {
+      const res = await fetch('/api/sync/github/auth-url', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders(),
         body: JSON.stringify({ repo_name: repoName })
       });
       const data = await res.json();
@@ -9059,9 +9059,9 @@
       btn.textContent = currentLang === 'th' ? 'กำลังสร้าง…' : 'Creating…';
     }
     try {
-      const res = await authFetch('/api/sync/github/create-repo', {
+      const res = await fetch('/api/sync/github/create-repo', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders(),
         body: JSON.stringify({ token, repo_name: repoName, set_active: true })
       });
       const data = await res.json();
