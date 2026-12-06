@@ -12,6 +12,7 @@
  *   Scenario 5: Live UX audit at Chrome's 380x600 popup viewport in EN & TH
  */
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
@@ -994,6 +995,71 @@ async function main() {
       await pageCdp.waitFor('document.querySelector(".au1-autofill-dropdown")?.innerText.includes("dd_alice@test.local")');
       await pageCdp.clickSelector(".au1-autofill-dropdown div[style*='cursor: pointer']");
       await pageCdp.waitFor('document.getElementById("loginUser").value === "dd_alice@test.local" && document.getElementById("loginPass").value === "DdSecret!2026"');
+    });
+
+    // ------------------------------------------------------------------------
+    // Scenario 6: WebAuthn Passkey Interception (Priority #1) & ECDSA Verify
+    // ------------------------------------------------------------------------
+    await test("Scenario 6: WebAuthn Passkey interception (create + get) & OpenSSL ECDSA P-256 signature verification", async () => {
+      const fromB64Url = (s) => {
+        const norm = s.replace(/-/g, "+").replace(/_/g, "/");
+        const pad = norm.length % 4 ? "=".repeat(4 - (norm.length % 4)) : "";
+        return Buffer.from(norm + pad, "base64");
+      };
+      await pageCdp.send("Page.bringToFront");
+      await pageCdp.navigate(`http://localhost:${siteSrv.port}/login`);
+      await pageCdp.waitFor('window.__au1PasskeyInjected === true');
+
+      // 1. Call navigator.credentials.create({ publicKey }) like GitLab 2FA
+      await pageCdp.eval(`(() => {
+        window.__pkCreate = null;
+        window.__pkCreateErr = null;
+        const challenge = new Uint8Array(32);
+        crypto.getRandomValues(challenge);
+        navigator.credentials.create({
+          publicKey: {
+            rp: { id: "localhost", name: "GitLab Local" },
+            user: { id: new TextEncoder().encode("u-42"), name: "sysadmin07", displayName: "Sys Admin" },
+            challenge,
+            pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+            attestation: "none"
+          }
+        }).then((c) => { window.__pkCreate = c.toJSON(); })
+          .catch((e) => { window.__pkCreateErr = String(e); });
+      })()`);
+
+      await pageCdp.waitFor('!!document.querySelector("#au1PasskeySaveBtn")');
+      await pageCdp.clickSelector("#au1PasskeySaveBtn");
+      await pageCdp.waitFor('window.__pkCreate !== null || window.__pkCreateErr !== null');
+      assert.equal(await pageCdp.eval("window.__pkCreateErr"), null);
+      const created = await pageCdp.eval("window.__pkCreate");
+      assert.ok(created?.id && created?.response?.attestationObject && created?.response?.publicKey, "Expected valid WebAuthn create response");
+
+      // 2. Call navigator.credentials.get({ publicKey }) for Sign-In
+      await pageCdp.eval(`(() => {
+        window.__pkGet = null;
+        window.__pkGetErr = null;
+        const challenge = new Uint8Array(32);
+        crypto.getRandomValues(challenge);
+        navigator.credentials.get({
+          publicKey: { rpId: "localhost", challenge, allowCredentials: [] }
+        }).then((c) => { window.__pkGet = c.toJSON(); })
+          .catch((e) => { window.__pkGetErr = String(e); });
+      })()`);
+
+      await pageCdp.waitFor('!!document.querySelector(".au1-passkey-item-btn")');
+      await pageCdp.clickSelector(".au1-passkey-item-btn");
+      await pageCdp.waitFor('window.__pkGet !== null || window.__pkGetErr !== null');
+      assert.equal(await pageCdp.eval("window.__pkGetErr"), null);
+      const asserted = await pageCdp.eval("window.__pkGet");
+      assert.equal(asserted.id, created.id, "Assertion credential ID must match created passkey");
+
+      // 3. Independent OpenSSL ECDSA P-256 ASN.1 DER signature verification
+      const pubKey = crypto.createPublicKey({ key: fromB64Url(created.response.publicKey), format: "der", type: "spki" });
+      const authDataBuf = fromB64Url(asserted.response.authenticatorData);
+      const clientDataHash = crypto.createHash("sha256").update(fromB64Url(asserted.response.clientDataJSON)).digest();
+      const verified = crypto.verify("sha256", Buffer.concat([authDataBuf, clientDataHash]), pubKey, fromB64Url(asserted.response.signature));
+      assert.equal(verified, true, "WebAuthn ECDSA P-256 DER signature must verify independently");
     });
 
     // ------------------------------------------------------------------------

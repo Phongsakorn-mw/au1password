@@ -55,7 +55,8 @@
     showAutofillIcon: true,
     showAutofillDropdown: true,
     showSaveBanner: true,
-    showInlineToast: true
+    showInlineToast: true,
+    enablePasskeys: true
   };
 
   let activeDropdown = null;
@@ -95,7 +96,17 @@
       save_expired: "Save prompt expired. Please log in again.",
       save_failed_prefix: "Save failed: {err}",
       save_failed_default: "Failed to save password",
-      pw_saved: "Password Saved to Au1Password!"
+      pw_saved: "Password Saved to Au1Password!",
+      pk_save_title: "Save Passkey in Au1Password?",
+      pk_signin_title: "Sign in with Au1Password Passkey",
+      pk_locked_hint: "Vault is locked — unlock Au1Password to use passkeys",
+      pk_save_btn: "Save Passkey",
+      pk_saving_btn: "Saving…",
+      pk_signing_in: "Signing in…",
+      pk_fallback_btn: "Use browser / USB key",
+      pk_cancel_btn: "Cancel",
+      pk_saved_toast: "Passkey saved to Au1Password!",
+      pk_signed_in_toast: "Signed in with Au1Password Passkey!"
     },
     th: {
       autofilled_2fa: "กรอกรหัส 2FA แล้ว: {code}",
@@ -127,7 +138,17 @@
       save_expired: "คำขอบันทึกหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง",
       save_failed_prefix: "บันทึกไม่สำเร็จ: {err}",
       save_failed_default: "ไม่สามารถบันทึกรหัสผ่านได้",
-      pw_saved: "บันทึกรหัสผ่านใน Au1Password แล้ว!"
+      pw_saved: "บันทึกรหัสผ่านใน Au1Password แล้ว!",
+      pk_save_title: "บันทึกพาสคีย์ใน Au1Password?",
+      pk_signin_title: "เข้าสู่ระบบด้วยพาสคีย์ Au1Password",
+      pk_locked_hint: "คลังถูกล็อกอยู่ — ปลดล็อก Au1Password เพื่อใช้พาสคีย์",
+      pk_save_btn: "บันทึกพาสคีย์",
+      pk_saving_btn: "กำลังบันทึก…",
+      pk_signing_in: "กำลังยืนยันตัวตน…",
+      pk_fallback_btn: "ใช้เบราว์เซอร์ / USB key แทน",
+      pk_cancel_btn: "ยกเลิก",
+      pk_saved_toast: "บันทึกพาสคีย์ใน Au1Password แล้ว!",
+      pk_signed_in_toast: "เข้าสู่ระบบด้วยพาสคีย์ Au1Password แล้ว!"
     }
   };
 
@@ -1068,6 +1089,9 @@
       refreshOpenDropdown();
       const lockedRow = document.getElementById("au1SaveLockedRow");
       if (lockedRow) lockedRow.style.display = "none";
+      if (typeof refreshOpenPasskeyModal === "function") {
+        refreshOpenPasskeyModal();
+      }
       sendResponse({ success: true });
       return;
     }
@@ -1725,6 +1749,355 @@
       }
     }
     lastCredentialState.password = "";
+  });
+
+  // -------------------------------------------------------------------------
+  // FIDO2 / WebAuthn Passkey Bridge & In-Page Modal (Priority #1 Provider)
+  // -------------------------------------------------------------------------
+  const WEBAUTHN_REQ_TYPE = "AU1_WEBAUTHN_REQUEST";
+  const WEBAUTHN_RES_TYPE = "AU1_WEBAUTHN_RESPONSE";
+  let activePasskeyModal = null;
+
+  function closePasskeyModal() {
+    if (activePasskeyModal) {
+      try { activePasskeyModal.overlay?.remove(); } catch (_) {}
+      activePasskeyModal = null;
+    }
+  }
+
+  function postWebAuthnResponse(requestId, responsePayload) {
+    try {
+      window.postMessage({
+        type: WEBAUTHN_RES_TYPE,
+        requestId,
+        ...responsePayload
+      }, window.location.origin);
+    } catch (_) {}
+  }
+
+  function renderPasskeyModalShell({ title, subtitle, bodyEl, primaryBtn, onFallback, onCancel }) {
+    closePasskeyModal();
+    if (!document.body) return null;
+
+    const overlay = document.createElement("div");
+    overlay.id = "au1-passkey-modal-overlay";
+    overlay.style.cssText = `
+      position: fixed; inset: 0; z-index: 2147483647;
+      background: rgba(2, 6, 23, 0.65); backdrop-filter: blur(4px);
+      display: flex; align-items: center; justify-content: center;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    `;
+
+    const card = document.createElement("div");
+    card.className = "au1-passkey-modal";
+    card.style.cssText = `
+      width: 360px; max-width: calc(100vw - 24px);
+      background: #0f172a; color: #f8fafc;
+      border: 1px solid rgba(59, 130, 246, 0.45);
+      border-radius: 14px; padding: 18px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.72);
+      box-sizing: border-box;
+    `;
+
+    const header = document.createElement("div");
+    header.style.cssText = "display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:10px;";
+    const titleRow = document.createElement("div");
+    titleRow.style.cssText = "display:flex; align-items:center; gap:8px; font-weight:700; font-size:14px; color:#fff;";
+    titleRow.innerHTML = `${SHIELD_SVG}<span>${escapeHtml(title)}</span>`;
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.textContent = "✕";
+    closeBtn.style.cssText = "background:none; border:none; color:#94a3b8; cursor:pointer; font-size:14px; padding:2px 6px;";
+    closeBtn.addEventListener("click", (e) => {
+      if (!e.isTrusted) return;
+      onCancel();
+    });
+    header.appendChild(titleRow);
+    header.appendChild(closeBtn);
+    card.appendChild(header);
+
+    if (subtitle) {
+      const sub = document.createElement("div");
+      sub.style.cssText = "font-size:12px; color:#94a3b8; margin-bottom:12px; word-break:break-word;";
+      sub.textContent = subtitle;
+      card.appendChild(sub);
+    }
+
+    if (bodyEl) card.appendChild(bodyEl);
+
+    const errBox = document.createElement("div");
+    errBox.id = "au1PasskeyModalErr";
+    errBox.style.cssText = "display:none; font-size:11.5px; color:#fda4af; background:rgba(244,63,94,0.12); border:1px solid rgba(244,63,94,0.35); border-radius:6px; padding:6px 8px; margin-top:8px;";
+    card.appendChild(errBox);
+
+    const footer = document.createElement("div");
+    footer.style.cssText = "display:flex; flex-direction:column; gap:8px; margin-top:14px;";
+    if (primaryBtn) footer.appendChild(primaryBtn);
+
+    const secondaryRow = document.createElement("div");
+    secondaryRow.style.cssText = "display:flex; gap:8px;";
+
+    const fallbackBtn = document.createElement("button");
+    fallbackBtn.type = "button";
+    fallbackBtn.id = "au1PasskeyFallbackBtn";
+    fallbackBtn.textContent = afT("pk_fallback_btn");
+    fallbackBtn.style.cssText = "flex:1; background:rgba(255,255,255,0.06); color:#cbd5e1; border:1px solid rgba(255,255,255,0.14); border-radius:8px; padding:8px 10px; font-size:12px; cursor:pointer;";
+    fallbackBtn.addEventListener("click", (e) => {
+      if (!e.isTrusted) return;
+      onFallback();
+    });
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.id = "au1PasskeyCancelBtn";
+    cancelBtn.textContent = afT("pk_cancel_btn");
+    cancelBtn.style.cssText = "background:rgba(255,255,255,0.04); color:#94a3b8; border:1px solid rgba(255,255,255,0.12); border-radius:8px; padding:8px 12px; font-size:12px; cursor:pointer;";
+    cancelBtn.addEventListener("click", (e) => {
+      if (!e.isTrusted) return;
+      onCancel();
+    });
+
+    secondaryRow.appendChild(fallbackBtn);
+    secondaryRow.appendChild(cancelBtn);
+    footer.appendChild(secondaryRow);
+    card.appendChild(footer);
+
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+    return { overlay, errBox };
+  }
+
+  function handlePasskeyCreateBridge(requestId, payload) {
+    const rpId = String(payload?.rp?.id || window.location.hostname || "");
+    const userLabel = payload?.user?.name || payload?.user?.displayName || rpId;
+
+    const finish = (resp) => {
+      closePasskeyModal();
+      postWebAuthnResponse(requestId, resp);
+    };
+
+    const openModal = (isLocked) => {
+      const bodyEl = document.createElement("div");
+      bodyEl.style.cssText = "background:rgba(255,255,255,0.04); border:1px solid rgba(255,255,255,0.1); border-radius:8px; padding:10px 12px; font-size:12.5px;";
+      const userLine = document.createElement("div");
+      userLine.style.cssText = "font-weight:600; color:#fff; margin-bottom:2px;";
+      userLine.textContent = userLabel;
+      const rpLine = document.createElement("div");
+      rpLine.style.cssText = "font-size:11.5px; color:#60a5fa;";
+      rpLine.textContent = rpId;
+      bodyEl.appendChild(userLine);
+      bodyEl.appendChild(rpLine);
+
+      let primaryBtn = document.createElement("button");
+      primaryBtn.type = "button";
+      primaryBtn.style.cssText = "width:100%; background:#2563eb; color:#fff; border:none; border-radius:8px; padding:9px 12px; font-size:13px; font-weight:600; cursor:pointer;";
+
+      if (isLocked) {
+        const hint = document.createElement("div");
+        hint.style.cssText = "font-size:11.5px; color:#fbbf24; margin-top:8px;";
+        hint.textContent = afT("pk_locked_hint");
+        bodyEl.appendChild(hint);
+
+        primaryBtn.id = "au1PasskeyUnlockBtn";
+        primaryBtn.textContent = afT("locked_cta_btn");
+        primaryBtn.addEventListener("click", (e) => {
+          if (!e.isTrusted) return;
+          chrome.runtime.sendMessage({ action: "openUnlockPopup", host: window.location.hostname }, () => {});
+        });
+      } else {
+        primaryBtn.id = "au1PasskeySaveBtn";
+        primaryBtn.textContent = afT("pk_save_btn");
+        primaryBtn.addEventListener("click", (e) => {
+          if (!e.isTrusted) return;
+          primaryBtn.disabled = true;
+          primaryBtn.textContent = afT("pk_saving_btn");
+          chrome.runtime.sendMessage({ action: "webauthnCreate", options: payload }, (res) => {
+            const rtErr = chrome.runtime.lastError;
+            if (rtErr || !res) {
+              finish({ fallback: true });
+              return;
+            }
+            if (res.locked) {
+              openModal(true);
+              return;
+            }
+            if (res.fallback) {
+              finish({ fallback: true });
+              return;
+            }
+            if (!res.success || !res.credential) {
+              if (res.errorName === "InvalidStateError") {
+                finish({ error: res.error || "Passkey already registered", errorName: "InvalidStateError" });
+                return;
+              }
+              primaryBtn.disabled = false;
+              primaryBtn.textContent = afT("pk_save_btn");
+              if (activePasskeyModal?.errBox) {
+                activePasskeyModal.errBox.textContent = res.error || "Failed to save passkey";
+                activePasskeyModal.errBox.style.display = "block";
+              }
+              return;
+            }
+            showInlineToast(afT("pk_saved_toast"));
+            finish({ credential: res.credential });
+          });
+        });
+      }
+
+      const shell = renderPasskeyModalShell({
+        title: afT("pk_save_title"),
+        subtitle: rpId,
+        bodyEl,
+        primaryBtn,
+        onFallback: () => finish({ fallback: true }),
+        onCancel: () => finish({ cancelled: true })
+      });
+      if (shell) {
+        activePasskeyModal = {
+          overlay: shell.overlay,
+          errBox: shell.errBox,
+          refresh: () => openModal(false)
+        };
+      }
+    };
+
+    chrome.runtime.sendMessage({ action: "webauthnListForRp", rpId }, (res) => {
+      if (chrome.runtime.lastError || !res) {
+        postWebAuthnResponse(requestId, { fallback: true });
+        return;
+      }
+      openModal(Boolean(res.locked));
+    });
+  }
+
+  function handlePasskeyGetBridge(requestId, payload) {
+    const rpId = String(payload?.rpId || window.location.hostname || "");
+    const finish = (resp) => {
+      closePasskeyModal();
+      postWebAuthnResponse(requestId, resp);
+    };
+
+    const queryAndShow = () => {
+      chrome.runtime.sendMessage({
+        action: "webauthnListForRp",
+        rpId,
+        allowCredentials: payload?.allowCredentials || []
+      }, (res) => {
+        if (chrome.runtime.lastError || !res) {
+          finish({ fallback: true });
+          return;
+        }
+        if (res.locked) {
+          const bodyEl = document.createElement("div");
+          bodyEl.style.cssText = "font-size:12px; color:#fbbf24; background:rgba(251,191,36,0.08); border:1px solid rgba(251,191,36,0.28); border-radius:8px; padding:10px;";
+          bodyEl.textContent = afT("pk_locked_hint");
+          const unlockBtn = document.createElement("button");
+          unlockBtn.type = "button";
+          unlockBtn.id = "au1PasskeyUnlockBtn";
+          unlockBtn.textContent = afT("locked_cta_btn");
+          unlockBtn.style.cssText = "width:100%; background:#2563eb; color:#fff; border:none; border-radius:8px; padding:9px 12px; font-size:13px; font-weight:600; cursor:pointer;";
+          unlockBtn.addEventListener("click", (e) => {
+            if (!e.isTrusted) return;
+            chrome.runtime.sendMessage({ action: "openUnlockPopup", host: window.location.hostname }, () => {});
+          });
+          const shell = renderPasskeyModalShell({
+            title: afT("pk_signin_title"),
+            subtitle: rpId,
+            bodyEl,
+            primaryBtn: unlockBtn,
+            onFallback: () => finish({ fallback: true }),
+            onCancel: () => finish({ cancelled: true })
+          });
+          if (shell) {
+            activePasskeyModal = { overlay: shell.overlay, errBox: shell.errBox, refresh: queryAndShow };
+          }
+          return;
+        }
+
+        const list = Array.isArray(res.passkeys) ? res.passkeys : [];
+        if (list.length === 0) {
+          finish({ fallback: true });
+          return;
+        }
+
+        const listWrap = document.createElement("div");
+        listWrap.style.cssText = "display:flex; flex-direction:column; gap:6px; max-height:220px; overflow-y:auto;";
+        list.forEach((pk) => {
+          const rowBtn = document.createElement("button");
+          rowBtn.type = "button";
+          rowBtn.className = "au1-passkey-item-btn";
+          rowBtn.style.cssText = "width:100%; text-align:left; background:rgba(59,130,246,0.12); border:1px solid rgba(59,130,246,0.35); border-radius:8px; padding:9px 12px; cursor:pointer; color:#fff;";
+          const u = document.createElement("div");
+          u.style.cssText = "font-size:13px; font-weight:600;";
+          u.textContent = pk.userName || pk.userDisplayName || pk.rpId;
+          const r = document.createElement("div");
+          r.style.cssText = "font-size:11px; color:#93c5fd;";
+          r.textContent = pk.rpName || pk.rpId;
+          rowBtn.appendChild(u);
+          rowBtn.appendChild(r);
+          rowBtn.addEventListener("click", (e) => {
+            if (!e.isTrusted) return;
+            rowBtn.disabled = true;
+            u.textContent = afT("pk_signing_in");
+            chrome.runtime.sendMessage({
+              action: "webauthnGet",
+              credentialId: pk.credentialId,
+              options: payload
+            }, (getRes) => {
+              if (chrome.runtime.lastError || !getRes || !getRes.success || !getRes.credential) {
+                if (activePasskeyModal?.errBox) {
+                  activePasskeyModal.errBox.textContent = getRes?.error || "Passkey sign-in failed";
+                  activePasskeyModal.errBox.style.display = "block";
+                }
+                rowBtn.disabled = false;
+                u.textContent = pk.userName || pk.userDisplayName || pk.rpId;
+                return;
+              }
+              showInlineToast(afT("pk_signed_in_toast"));
+              finish({ credential: getRes.credential });
+            });
+          });
+          listWrap.appendChild(rowBtn);
+        });
+
+        const shell = renderPasskeyModalShell({
+          title: afT("pk_signin_title"),
+          subtitle: rpId,
+          bodyEl: listWrap,
+          primaryBtn: null,
+          onFallback: () => finish({ fallback: true }),
+          onCancel: () => finish({ cancelled: true })
+        });
+        if (shell) {
+          activePasskeyModal = { overlay: shell.overlay, errBox: shell.errBox, refresh: queryAndShow };
+        }
+      });
+    };
+
+    queryAndShow();
+  }
+
+  function refreshOpenPasskeyModal() {
+    if (activePasskeyModal && typeof activePasskeyModal.refresh === "function") {
+      activePasskeyModal.refresh();
+    }
+  }
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== window) return;
+    const msg = event.data;
+    if (!msg || msg.type !== WEBAUTHN_REQ_TYPE || typeof msg.requestId !== "string") return;
+    if (!extSettings.enablePasskeys || !window.chrome?.runtime?.id) {
+      postWebAuthnResponse(msg.requestId, { fallback: true });
+      return;
+    }
+    if (msg.method === "create") {
+      handlePasskeyCreateBridge(msg.requestId, msg.payload);
+    } else if (msg.method === "get") {
+      handlePasskeyGetBridge(msg.requestId, msg.payload);
+    } else {
+      postWebAuthnResponse(msg.requestId, { fallback: true });
+    }
   });
 
   syncAutofillPreferences();

@@ -22,6 +22,7 @@ const DEFAULT_EXT_SETTINGS = {
   showAutofillDropdown: true,
   showSaveBanner: true,
   showInlineToast: true,
+  enablePasskeys: true,
   autoLockEnabled: true,
   autoLockMins: 15,
   lockMode: "master" // "master" | "pin"
@@ -187,6 +188,7 @@ function normalizeExtSettings(raw) {
     showAutofillDropdown: typeof src.showAutofillDropdown === "boolean" ? src.showAutofillDropdown : DEFAULT_EXT_SETTINGS.showAutofillDropdown,
     showSaveBanner: typeof src.showSaveBanner === "boolean" ? src.showSaveBanner : DEFAULT_EXT_SETTINGS.showSaveBanner,
     showInlineToast: typeof src.showInlineToast === "boolean" ? src.showInlineToast : DEFAULT_EXT_SETTINGS.showInlineToast,
+    enablePasskeys: typeof src.enablePasskeys === "boolean" ? src.enablePasskeys : DEFAULT_EXT_SETTINGS.enablePasskeys,
     autoLockEnabled: typeof src.autoLockEnabled === "boolean" ? src.autoLockEnabled : DEFAULT_EXT_SETTINGS.autoLockEnabled,
     autoLockMins: Number.isInteger(mins) && mins >= 1 && mins <= MAX_AUTO_LOCK_MINS ? mins : DEFAULT_EXT_SETTINGS.autoLockMins,
     lockMode: src.lockMode === "pin" || src.lockMode === "master" ? src.lockMode : DEFAULT_EXT_SETTINGS.lockMode
@@ -253,6 +255,7 @@ async function setExtSettings(patch) {
     "showAutofillDropdown",
     "showSaveBanner",
     "showInlineToast",
+    "enablePasskeys",
     "autoLockEnabled"
   ];
   for (const key of booleanKeys) {
@@ -3262,6 +3265,408 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           }
           sendResponse({ success: true, data: tabResponse });
         });
+        return;
+      }
+
+// ---------------------------------------------------------------------------
+// FIDO2 / WebAuthn Passkey Provider (ES256 / P-256, Zero-Knowledge E2EE)
+// ---------------------------------------------------------------------------
+
+// Au1Password software authenticator AAGUID (16 bytes)
+const AU1_WEBAUTHN_AAGUID = new Uint8Array([
+  0xa1, 0x10, 0x50, 0x61, 0x73, 0x73, 0x4b, 0x65,
+  0x79, 0x56, 0x61, 0x75, 0x6c, 0x74, 0x00, 0x01
+]);
+
+function webauthnToB64Url(bytes) {
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let bin = "";
+  for (let i = 0; i < arr.length; i++) bin += String.fromCharCode(arr[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function webauthnFromB64Url(str) {
+  if (!str || typeof str !== "string") return new Uint8Array(0);
+  const norm = str.replace(/-/g, "+").replace(/_/g, "/");
+  const pad = norm.length % 4 ? "=".repeat(4 - (norm.length % 4)) : "";
+  const bin = atob(norm + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function concatUint8(...parts) {
+  let total = 0;
+  for (const p of parts) total += p.length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+function cborHeader(majorType, len) {
+  const mt = majorType << 5;
+  if (len < 24) return new Uint8Array([mt | len]);
+  if (len < 0x100) return new Uint8Array([mt | 24, len]);
+  if (len < 0x10000) return new Uint8Array([mt | 25, (len >> 8) & 0xff, len & 0xff]);
+  return new Uint8Array([
+    mt | 26,
+    (len >>> 24) & 0xff,
+    (len >>> 16) & 0xff,
+    (len >>> 8) & 0xff,
+    len & 0xff
+  ]);
+}
+
+function cborEncodeInt(n) {
+  if (n >= 0) return cborHeader(0, n);
+  return cborHeader(1, -1 - n);
+}
+
+function cborEncodeBytes(bytes) {
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  return concatUint8(cborHeader(2, arr.length), arr);
+}
+
+function cborEncodeText(str) {
+  const utf8 = new TextEncoder().encode(String(str));
+  return concatUint8(cborHeader(3, utf8.length), utf8);
+}
+
+function cborEncodeMapEntries(entries) {
+  const chunks = [cborHeader(5, entries.length)];
+  for (const [kBytes, vBytes] of entries) {
+    chunks.push(kBytes, vBytes);
+  }
+  return concatUint8(...chunks);
+}
+
+function encodeCoseEs256PublicKey(xBytes, yBytes) {
+  // COSE_Key map: { 1: 2 (EC2), 3: -7 (ES256), -1: 1 (P-256), -2: x, -3: y }
+  return cborEncodeMapEntries([
+    [cborEncodeInt(1), cborEncodeInt(2)],
+    [cborEncodeInt(3), cborEncodeInt(-7)],
+    [cborEncodeInt(-1), cborEncodeInt(1)],
+    [cborEncodeInt(-2), cborEncodeBytes(xBytes)],
+    [cborEncodeInt(-3), cborEncodeBytes(yBytes)]
+  ]);
+}
+
+function encodeNoneAttestationObject(authData) {
+  // { "fmt": "none", "attStmt": {}, "authData": bstr }
+  return cborEncodeMapEntries([
+    [cborEncodeText("fmt"), cborEncodeText("none")],
+    [cborEncodeText("attStmt"), cborHeader(5, 0)],
+    [cborEncodeText("authData"), cborEncodeBytes(authData)]
+  ]);
+}
+
+function rawEcdsaP256ToDer(rawSig) {
+  const sig = rawSig instanceof Uint8Array ? rawSig : new Uint8Array(rawSig);
+  if (sig.length !== 64) {
+    throw new Error("Unexpected P-256 signature length");
+  }
+  const encodeDerInt = (part) => {
+    let start = 0;
+    while (start < part.length - 1 && part[start] === 0) start++;
+    let trimmed = part.subarray(start);
+    if (trimmed[0] & 0x80) {
+      trimmed = concatUint8(new Uint8Array([0]), trimmed);
+    }
+    return concatUint8(new Uint8Array([0x02, trimmed.length]), trimmed);
+  };
+  const rDer = encodeDerInt(sig.subarray(0, 32));
+  const sDer = encodeDerInt(sig.subarray(32, 64));
+  const body = concatUint8(rDer, sDer);
+  return concatUint8(new Uint8Array([0x30, body.length]), body);
+}
+
+function isValidWebAuthnRpId(rpId, pageHost) {
+  const rp = String(rpId || "").trim().toLowerCase().replace(/\.$/, "");
+  const host = String(pageHost || "").trim().toLowerCase().replace(/\.$/, "");
+  if (!rp || !host) return false;
+  if (rp === host) return true;
+  // Disallow IP addresses as registrable suffix
+  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(host) || host.includes(":")) return false;
+  return host.endsWith("." + rp) && rp.includes(".");
+}
+
+function findPasskeysForRp(items, rpId, allowCredentialIds = null) {
+  const rpLower = String(rpId || "").trim().toLowerCase();
+  const allowSet = Array.isArray(allowCredentialIds) && allowCredentialIds.length > 0
+    ? new Set(allowCredentialIds.map((c) => (typeof c === "string" ? c : c?.id)).filter(Boolean))
+    : null;
+  return (Array.isArray(items) ? items : []).filter((it) => {
+    if (!it || it.trashed || it.archived || it.type !== "passkey" || !it.passkey) return false;
+    const pk = it.passkey;
+    if (!pk.credentialId || !pk.privateKeyJwk) return false;
+    const itemRp = String(pk.rpId || "").trim().toLowerCase();
+    if (itemRp !== rpLower) return false;
+    if (allowSet && !allowSet.has(pk.credentialId)) return false;
+    return true;
+  });
+}
+
+async function handleWebAuthnCreate(request, sender) {
+  const tabCtx = resolveVerifiedTabContext(sender, request?.options?.rp?.id);
+  if (!tabCtx.ok) {
+    return { success: false, error: tabCtx.error || "Untrusted origin" };
+  }
+  const opts = request?.options || {};
+  const rpId = String(opts.rp?.id || tabCtx.host || "").trim().toLowerCase();
+  if (!isValidWebAuthnRpId(rpId, tabCtx.host)) {
+    return { success: false, error: "Invalid RP ID for origin" };
+  }
+  const challengeB64u = String(opts.challenge || "");
+  if (!challengeB64u) {
+    return { success: false, error: "Missing WebAuthn challenge" };
+  }
+
+  // Verify ES256 (-7) is accepted when pubKeyCredParams is provided
+  if (Array.isArray(opts.pubKeyCredParams) && opts.pubKeyCredParams.length > 0) {
+    const supportsEs256 = opts.pubKeyCredParams.some((p) => p && p.type === "public-key" && Number(p.alg) === -7);
+    if (!supportsEs256) {
+      return { success: false, fallback: true, error: "Unsupported algorithm" };
+    }
+  }
+
+  let session;
+  try {
+    session = await ensureUnlockedSession();
+  } catch (err) {
+    return { success: false, locked: true, error: err?.message || "Vault is locked" };
+  }
+
+  // Enforce excludeCredentials per WebAuthn spec
+  if (Array.isArray(opts.excludeCredentials) && opts.excludeCredentials.length > 0) {
+    const excludeIds = opts.excludeCredentials.map((c) => c?.id).filter(Boolean);
+    const existing = findPasskeysForRp(session.vault?.items, rpId, excludeIds);
+    if (existing.length > 0) {
+      return {
+        success: false,
+        errorName: "InvalidStateError",
+        error: "A passkey for this account is already registered in Au1Password."
+      };
+    }
+  }
+
+  const keyPair = await crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["sign", "verify"]
+  );
+  const privateKeyJwk = await crypto.subtle.exportKey("jwk", keyPair.privateKey);
+  const publicKeyJwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
+  const publicKeySpki = new Uint8Array(await crypto.subtle.exportKey("spki", keyPair.publicKey));
+
+  const xBytes = webauthnFromB64Url(publicKeyJwk.x);
+  const yBytes = webauthnFromB64Url(publicKeyJwk.y);
+  const cosePubKey = encodeCoseEs256PublicKey(xBytes, yBytes);
+
+  const credentialIdBytes = new Uint8Array(32);
+  crypto.getRandomValues(credentialIdBytes);
+  const credentialIdB64u = webauthnToB64Url(credentialIdBytes);
+
+  const rpIdHash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(rpId)));
+  // Flags: UP(0x01) | UV(0x04) | BE(0x08) | BS(0x10) | AT(0x40) = 0x5D
+  const flags = new Uint8Array([0x5d]);
+  const signCount = new Uint8Array([0, 0, 0, 0]);
+  const credIdLen = new Uint8Array([(credentialIdBytes.length >> 8) & 0xff, credentialIdBytes.length & 0xff]);
+  const authData = concatUint8(rpIdHash, flags, signCount, AU1_WEBAUTHN_AAGUID, credIdLen, credentialIdBytes, cosePubKey);
+  const attestationObject = encodeNoneAttestationObject(authData);
+
+  const clientDataObj = {
+    type: "webauthn.create",
+    challenge: challengeB64u,
+    origin: tabCtx.origin,
+    crossOrigin: false
+  };
+  const clientDataBytes = new TextEncoder().encode(JSON.stringify(clientDataObj));
+
+  const userName = String(opts.user?.name || "").slice(0, 256);
+  const userDisplayName = String(opts.user?.displayName || userName || rpId).slice(0, 256);
+  const userHandleB64u = String(opts.user?.id || "");
+  const rpName = String(opts.rp?.name || rpId).slice(0, 256);
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  const itemToSave = {
+    id: generateItemId(),
+    title: rpName && rpName !== rpId ? `${rpName} (${rpId})` : rpId,
+    url: tabCtx.origin,
+    username: userName || userDisplayName,
+    password: "",
+    type: "passkey",
+    category: "Passkeys",
+    folder: "Personal",
+    notes: `Passkey for ${rpId}`,
+    passkey: {
+      credentialId: credentialIdB64u,
+      rpId,
+      rpName,
+      userHandle: userHandleB64u,
+      userName,
+      userDisplayName,
+      alg: -7,
+      privateKeyJwk,
+      publicKeySpkiB64u: webauthnToB64Url(publicKeySpki),
+      signCount: 0,
+      createdAt: nowSec
+    },
+    updated_at: nowSec
+  };
+
+  await commitVaultMutation(await resolveServerUrl(), (vault) => applyItemSave(vault, itemToSave).vault);
+
+  return {
+    success: true,
+    credential: {
+      id: credentialIdB64u,
+      rawIdB64u: credentialIdB64u,
+      clientDataJSONB64u: webauthnToB64Url(clientDataBytes),
+      attestationObjectB64u: webauthnToB64Url(attestationObject),
+      authDataB64u: webauthnToB64Url(authData),
+      publicKeySpkiB64u: webauthnToB64Url(publicKeySpki),
+      transports: ["internal", "hybrid"]
+    }
+  };
+}
+
+async function handleWebAuthnListForRp(request, sender) {
+  const tabCtx = resolveVerifiedTabContext(sender, request?.rpId);
+  if (!tabCtx.ok) {
+    return { success: false, error: tabCtx.error || "Untrusted origin", passkeys: [] };
+  }
+  const rpId = String(request?.rpId || tabCtx.host || "").trim().toLowerCase();
+  if (!isValidWebAuthnRpId(rpId, tabCtx.host)) {
+    return { success: false, error: "Invalid RP ID for origin", passkeys: [] };
+  }
+  let session;
+  try {
+    session = await ensureUnlockedSession({ refreshTimer: false });
+  } catch (err) {
+    return { success: false, locked: true, error: err?.message || "Vault is locked", passkeys: [] };
+  }
+  const matches = findPasskeysForRp(session.vault?.items, rpId, request?.allowCredentials);
+  return {
+    success: true,
+    locked: false,
+    rpId,
+    passkeys: matches.map((it) => ({
+      id: it.id,
+      credentialId: it.passkey.credentialId,
+      rpId: it.passkey.rpId,
+      rpName: it.passkey.rpName || it.title || it.passkey.rpId,
+      userName: it.passkey.userName || it.username || "",
+      userDisplayName: it.passkey.userDisplayName || it.passkey.userName || it.username || ""
+    }))
+  };
+}
+
+async function handleWebAuthnGet(request, sender) {
+  const tabCtx = resolveVerifiedTabContext(sender, request?.options?.rpId);
+  if (!tabCtx.ok) {
+    return { success: false, error: tabCtx.error || "Untrusted origin" };
+  }
+  const opts = request?.options || {};
+  const rpId = String(opts.rpId || tabCtx.host || "").trim().toLowerCase();
+  if (!isValidWebAuthnRpId(rpId, tabCtx.host)) {
+    return { success: false, error: "Invalid RP ID for origin" };
+  }
+  const challengeB64u = String(opts.challenge || "");
+  if (!challengeB64u) {
+    return { success: false, error: "Missing WebAuthn challenge" };
+  }
+
+  let session;
+  try {
+    session = await ensureUnlockedSession();
+  } catch (err) {
+    return { success: false, locked: true, error: err?.message || "Vault is locked" };
+  }
+
+  const matches = findPasskeysForRp(session.vault?.items, rpId, opts.allowCredentials);
+  const chosenId = String(request?.credentialId || "");
+  const item = chosenId
+    ? matches.find((m) => m.passkey.credentialId === chosenId)
+    : matches[0];
+  if (!item || !item.passkey?.privateKeyJwk) {
+    return { success: false, error: "Passkey not found" };
+  }
+
+  const pk = item.passkey;
+  const nextSignCount = (Number(pk.signCount) || 0) + 1;
+
+  const rpIdHash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(rpId)));
+  // Flags: UP(0x01) | UV(0x04) | BE(0x08) | BS(0x10) = 0x1D
+  const flags = new Uint8Array([0x1d]);
+  const signCountBytes = new Uint8Array([
+    (nextSignCount >>> 24) & 0xff,
+    (nextSignCount >>> 16) & 0xff,
+    (nextSignCount >>> 8) & 0xff,
+    nextSignCount & 0xff
+  ]);
+  const authenticatorData = concatUint8(rpIdHash, flags, signCountBytes);
+
+  const clientDataObj = {
+    type: "webauthn.get",
+    challenge: challengeB64u,
+    origin: tabCtx.origin,
+    crossOrigin: false
+  };
+  const clientDataBytes = new TextEncoder().encode(JSON.stringify(clientDataObj));
+  const clientDataHash = new Uint8Array(await crypto.subtle.digest("SHA-256", clientDataBytes));
+  const signedPayload = concatUint8(authenticatorData, clientDataHash);
+
+  const privateKey = await crypto.subtle.importKey(
+    "jwk",
+    pk.privateKeyJwk,
+    { name: "ECDSA", namedCurve: "P-256" },
+    false,
+    ["sign"]
+  );
+  const rawSig = new Uint8Array(await crypto.subtle.sign(
+    { name: "ECDSA", hash: "SHA-256" },
+    privateKey,
+    signedPayload
+  ));
+  const derSig = rawEcdsaP256ToDer(rawSig);
+
+  // Best-effort increment signCount in vault without blocking assertion return on offline servers
+  const updatedItem = {
+    ...item,
+    passkey: { ...pk, signCount: nextSignCount },
+    updated_at: Math.floor(Date.now() / 1000)
+  };
+  commitVaultMutation(await resolveServerUrl(), (vault) => applyItemSave(vault, updatedItem).vault).catch(() => {});
+
+  return {
+    success: true,
+    credential: {
+      id: pk.credentialId,
+      rawIdB64u: pk.credentialId,
+      clientDataJSONB64u: webauthnToB64Url(clientDataBytes),
+      authenticatorDataB64u: webauthnToB64Url(authenticatorData),
+      signatureB64u: webauthnToB64Url(derSig),
+      userHandleB64u: pk.userHandle || ""
+    }
+  };
+}
+
+      if (request.action === "webauthnCreate") {
+        sendResponse(await handleWebAuthnCreate(request, sender));
+        return;
+      }
+
+      if (request.action === "webauthnListForRp") {
+        sendResponse(await handleWebAuthnListForRp(request, sender));
+        return;
+      }
+
+      if (request.action === "webauthnGet") {
+        sendResponse(await handleWebAuthnGet(request, sender));
         return;
       }
 

@@ -33,6 +33,7 @@ const DEFAULT_EXT_SETTINGS = {
   showAutofillDropdown: true,
   showSaveBanner: true,
   showInlineToast: true,
+  enablePasskeys: true,
   autoLockEnabled: true,
   autoLockMins: 15,
   lockMode: "master"
@@ -362,6 +363,7 @@ const EXT_I18N = {
     setting_show_autofill_dropdown: "Show inline autofill dropdown",
     setting_show_save_banner: "Show post-login save/update banner",
     setting_show_inline_toast: "Show inline toast notifications",
+    setting_enable_passkeys: "Intercept Passkeys (WebAuthn)",
     settings_updated_toast: "Settings updated",
     settings_update_failed: "Failed to update settings",
     pin_not_configured_toast: "Set a Quick PIN first before enabling PIN lock",
@@ -633,6 +635,7 @@ const EXT_I18N = {
     setting_show_autofill_dropdown: "แสดงรายการดรอปดาวน์กรอกอัตโนมัติ",
     setting_show_save_banner: "แสดงแถบแจ้งเตือนบันทึก/อัปเดตรหัสหลังเข้าสู่ระบบ",
     setting_show_inline_toast: "แสดงการแจ้งเตือนบนหน้าเว็บ",
+    setting_enable_passkeys: "จับและจัดการ Passkeys (WebAuthn) เป็นค่าเริ่มต้น",
     settings_updated_toast: "อัปเดตการตั้งค่าแล้ว",
     settings_update_failed: "อัปเดตการตั้งค่าไม่สำเร็จ",
     pin_not_configured_toast: "กรุณาตั้งรหัส Quick PIN ก่อนเปิดใช้งานโหมดล็อกด้วย PIN",
@@ -795,6 +798,7 @@ function applyPopupI18n() {
   setTxt("settingShowAutofillDropdownLabel", "setting_show_autofill_dropdown");
   setTxt("settingShowSaveBannerLabel", "setting_show_save_banner");
   setTxt("settingShowInlineToastLabel", "setting_show_inline_toast");
+  setTxt("settingEnablePasskeysLabel", "setting_enable_passkeys");
   setTxt("neverSaveOriginsTitle", "never_save_title");
   setTxt("btnClearNeverSaveOrigins", "never_save_clear_all");
   setTxt("settingsQuickActionsTitle", "settings_quick_actions");
@@ -2385,7 +2389,8 @@ function syncExtSettingsUI() {
     settingShowAutofillIcon: "showAutofillIcon",
     settingShowAutofillDropdown: "showAutofillDropdown",
     settingShowSaveBanner: "showSaveBanner",
-    settingShowInlineToast: "showInlineToast"
+    settingShowInlineToast: "showInlineToast",
+    settingEnablePasskeys: "enablePasskeys"
   };
   for (const [elId, key] of Object.entries(toggleMap)) {
     const el = document.getElementById(elId);
@@ -3934,7 +3939,8 @@ document.addEventListener("DOMContentLoaded", () => {
     ["settingShowAutofillIcon", "showAutofillIcon"],
     ["settingShowAutofillDropdown", "showAutofillDropdown"],
     ["settingShowSaveBanner", "showSaveBanner"],
-    ["settingShowInlineToast", "showInlineToast"]
+    ["settingShowInlineToast", "showInlineToast"],
+    ["settingEnablePasskeys", "enablePasskeys"]
   ].forEach(([elId, settingKey]) => {
     const chk = document.getElementById(elId);
     if (!chk) return;
