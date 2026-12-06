@@ -1789,6 +1789,15 @@
         <!-- Injected via JavaScript -->
       </ul>
 
+      <!-- Organizations Section (Zero-Knowledge Team Sharing) -->
+      <div class="sidebar-section-title">
+        <span data-i18n="organizations_title">Organizations</span>
+        <button class="btn-add-folder" onclick="openCreateOrgModal()" title="Create Organization">+</button>
+      </div>
+      <ul class="sidebar-nav-list" id="sidebarOrgsList">
+        <li style="padding: 6px 14px; font-size: 11px; color: var(--text-dim);" data-i18n="orgs_empty_hint">No organizations yet</li>
+      </ul>
+
       <!-- Security & Tools Section -->
       <div class="sidebar-section-title" data-i18n="security_health">Security & Audit</div>
       <ul class="sidebar-nav-list">
@@ -2290,6 +2299,98 @@
         <span>Clean Empty Folders</span>
       </button>
       <button class="btn-primary" onclick="closeModal('manageFoldersModal')">Done</button>
+    </div>
+  </div>
+</div>
+
+<!-- Modal 4b: Create Organization -->
+<div class="modal-overlay" id="createOrgModal">
+  <div class="modal-box" style="max-width: 440px;">
+    <div class="modal-header">
+      <div class="modal-title" data-i18n="org_create_title">Create Organization</div>
+      <button class="btn-icon" onclick="closeModal('createOrgModal')">&times;</button>
+    </div>
+    <div class="modal-body" style="gap: 12px;">
+      <div class="form-group">
+        <label class="form-label" data-i18n="org_name_label">Organization Name</label>
+        <input type="text" class="form-input" id="createOrgNameInput" placeholder="e.g. Organization A" maxlength="80">
+      </div>
+      <div style="font-size: 11.5px; color: var(--text-muted); line-height: 1.5; background: rgba(59,130,246,0.08); border: 1px solid rgba(59,130,246,0.25); border-radius: 8px; padding: 10px 12px;" data-i18n="org_create_hint">
+        Creates a Zero-Knowledge shared workspace. If your GitHub is connected, a dedicated Private Repo is auto-created for encrypted shared items and files. Members do NOT need GitHub accounts.
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn-secondary" onclick="closeModal('createOrgModal')" data-i18n="cancel">Cancel</button>
+      <button class="btn-primary" id="btnConfirmCreateOrg" onclick="submitCreateOrganization()" data-i18n="org_create_btn">Create Organization</button>
+    </div>
+  </div>
+</div>
+
+<!-- Modal 4c: Organization Workspace (Shared Items, Shared Files, Members) -->
+<div class="modal-overlay" id="orgWorkspaceModal">
+  <div class="modal-box" style="max-width: 680px;">
+    <div class="modal-header">
+      <div class="modal-title" style="display:flex; align-items:center; gap:8px;">
+        <span id="orgWsTitle">Organization</span>
+        <span class="audit-pill" id="orgWsRoleBadge" style="background:rgba(59,130,246,0.2); color:#60a5fa; font-size:10.5px;">owner</span>
+      </div>
+      <button class="btn-icon" onclick="closeModal('orgWorkspaceModal')">&times;</button>
+    </div>
+    <div class="modal-body" style="gap: 12px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+        <div id="orgWsStorageBadge" style="font-size: 11.5px; color: #6ee7b7; background: rgba(16,185,129,0.1); border: 1px solid rgba(16,185,129,0.3); border-radius: 6px; padding: 4px 10px;">Zero-Knowledge Storage</div>
+        <div style="display:flex; gap:6px;">
+          <button class="btn-audit-tab active" id="orgTabItemsBtn" onclick="switchOrgWsTab('items')" data-i18n="org_tab_items">Shared Items</button>
+          <button class="btn-audit-tab" id="orgTabFilesBtn" onclick="switchOrgWsTab('files')" data-i18n="org_tab_files">Shared Files</button>
+          <button class="btn-audit-tab" id="orgTabMembersBtn" onclick="switchOrgWsTab('members')" data-i18n="org_tab_members">Members</button>
+        </div>
+      </div>
+
+      <!-- TAB 1: Shared Items -->
+      <div id="orgPanelItems" style="display:flex; flex-direction:column; gap:10px;">
+        <div id="orgAddItemBox" style="background: var(--bg-elevated); border: 1px solid var(--surface-border); border-radius: var(--radius-sm); padding: 10px; display:flex; flex-direction:column; gap:8px;">
+          <div style="font-size: 11.5px; font-weight: 700; color: var(--text-main);" data-i18n="org_add_item_title">Share Credential / Note with Organization</div>
+          <div style="display:grid; grid-template-columns: 1fr 1fr; gap:8px;">
+            <input type="text" class="form-input" id="orgItemTitle" placeholder="Title (e.g. Prod Server)">
+            <input type="text" class="form-input" id="orgItemUrl" placeholder="URL (optional)">
+            <input type="text" class="form-input" id="orgItemUser" placeholder="Username / Email">
+            <input type="password" class="form-input" id="orgItemPass" placeholder="Password / Secret">
+          </div>
+          <div style="display:flex; justify-content:flex-end;">
+            <button class="btn-primary" id="btnOrgSaveItem" style="font-size:11.5px; padding:6px 12px;" onclick="orgAddSharedItem()" data-i18n="org_add_item_btn">+ Share Item</button>
+          </div>
+        </div>
+        <div id="orgItemsList" style="display:flex; flex-direction:column; gap:6px; max-height:280px; overflow-y:auto;"></div>
+      </div>
+
+      <!-- TAB 2: Shared Files -->
+      <div id="orgPanelFiles" style="display:none; flex-direction:column; gap:10px;">
+        <div id="orgUploadFileBox" style="background: var(--bg-elevated); border: 1px dashed rgba(59,130,246,0.45); border-radius: var(--radius-sm); padding: 12px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+          <div style="font-size: 11.5px; color: var(--text-muted);" data-i18n="org_upload_hint">Encrypt &amp; share files directly with all members in this organization (no link needed, max 10MB).</div>
+          <div style="display:flex; align-items:center; gap:8px;">
+            <input type="file" id="orgFileInput" style="display:none;" onchange="orgUploadSelectedFile(this)">
+            <button class="btn-primary" id="btnOrgUploadFile" style="font-size:11.5px; padding:7px 12px;" onclick="document.getElementById('orgFileInput').click()" data-i18n="org_upload_btn">+ Upload Encrypted File</button>
+          </div>
+        </div>
+        <div id="orgFilesList" style="display:flex; flex-direction:column; gap:6px; max-height:300px; overflow-y:auto;"></div>
+      </div>
+
+      <!-- TAB 3: Members -->
+      <div id="orgPanelMembers" style="display:none; flex-direction:column; gap:10px;">
+        <div id="orgAddMemberBox" style="background: var(--bg-elevated); border: 1px solid var(--surface-border); border-radius: var(--radius-sm); padding: 10px; display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+          <input type="text" class="form-input" id="orgInviteUserInput" style="flex:1.5; min-width:140px;" placeholder="Au1Password username (no GitHub needed)">
+          <select class="form-select" id="orgInviteRoleSelect" style="flex:0.8; min-width:110px;">
+            <option value="member">Member (Read/Write)</option>
+            <option value="readonly">Read-Only</option>
+            <option value="admin">Admin</option>
+          </select>
+          <button class="btn-primary" id="btnOrgAddMember" style="font-size:11.5px; padding:7px 12px; white-space:nowrap;" onclick="orgAddMember()" data-i18n="org_add_member_btn">+ Add Member</button>
+        </div>
+        <div id="orgMembersList" style="display:flex; flex-direction:column; gap:6px; max-height:300px; overflow-y:auto;"></div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn-secondary" onclick="closeModal('orgWorkspaceModal')" data-i18n="close">Close</button>
     </div>
   </div>
 </div>
@@ -5188,6 +5289,20 @@
       sync_gh_create_pat_link: "Authorize & Generate PAT ↗",
       sync_gh_oauth_desc: "1-click GitHub login: authorize & auto-create a private vault repo.",
       sync_gh_oauth_btn: "Connect with GitHub",
+      organizations_title: "Organizations",
+      orgs_empty_hint: "No organizations yet",
+      org_create_title: "Create Organization",
+      org_name_label: "Organization Name",
+      org_create_hint: "Creates a Zero-Knowledge shared workspace. If your GitHub is connected, a dedicated Private Repo is auto-created for encrypted shared items and files. Members do NOT need GitHub accounts.",
+      org_create_btn: "Create Organization",
+      org_tab_items: "Shared Items",
+      org_tab_files: "Shared Files",
+      org_tab_members: "Members",
+      org_add_item_title: "Share Credential / Note with Organization",
+      org_add_item_btn: "+ Share Item",
+      org_upload_hint: "Encrypt & share files directly with all members in this organization (no link needed, max 10MB).",
+      org_upload_btn: "+ Upload Encrypted File",
+      org_add_member_btn: "+ Add Member",
       sync_gl_url_label: "GitLab Server URL",
       sync_gl_branch_label: "Branch",
       sync_gl_proj_label: "Project ID or URL-encoded Path",
@@ -5548,6 +5663,20 @@
       sync_gh_create_pat_link: "ขอสิทธิ์สร้าง Token (PAT) ↗",
       sync_gh_oauth_desc: "เชื่อมต่อ GitHub แบบ 1 คลิก: ขอสิทธิ์และสร้าง Private Repo ให้อัตโนมัติ",
       sync_gh_oauth_btn: "เชื่อมต่อกับ GitHub",
+      organizations_title: "องค์กร / ทีม (Shared)",
+      orgs_empty_hint: "ยังไม่มีองค์กร",
+      org_create_title: "สร้างองค์กร (Organization)",
+      org_name_label: "ชื่อองค์กร",
+      org_create_hint: "สร้างพื้นที่แชร์แบบ Zero-Knowledge หากคุณเชื่อม GitHub ไว้ ระบบจะสร้าง Private Repo สำหรับองค์กรให้อัตโนมัติ สมาชิกในทีมไม่ต้องมีบัญชี GitHub",
+      org_create_btn: "สร้างองค์กร",
+      org_tab_items: "รายการที่แชร์",
+      org_tab_files: "ไฟล์ที่แชร์",
+      org_tab_members: "สมาชิก",
+      org_add_item_title: "แชร์รหัสผ่าน / โน้ตในองค์กร",
+      org_add_item_btn: "+ แชร์รายการ",
+      org_upload_hint: "เข้ารหัสและแชร์ไฟล์ให้สมาชิกทุกคนในองค์กรทันที (ไม่ต้องส่งลิงก์ สูงสุด 10MB)",
+      org_upload_btn: "+ อัปโหลดไฟล์เข้ารหัส",
+      org_add_member_btn: "+ เพิ่มสมาชิก",
       sync_gl_url_label: "URL เซิร์ฟเวอร์ GitLab",
       sync_gl_branch_label: "Branch",
       sync_gl_proj_label: "Project ID หรือ Path ของโปรเจกต์",
@@ -8596,6 +8725,7 @@
         const first = vaultItems.find(i => !i.trashed && !i.archived) || vaultItems[0];
         selectItem(first.id);
       }
+      ensureUserSharingKeypair().then(() => loadOrganizationsList()).catch(() => {});
       return true;
     } catch (e) {
       console.error("Load vault items error:", e);
@@ -8913,6 +9043,605 @@
       loadSyncProvidersStatus();
     }
   });
+
+  // =========================================================================
+  // ZERO-KNOWLEDGE ORGANIZATION SHARING (ECDH P-256 + AES-256-GCM + GitHub Relay)
+  // =========================================================================
+  let userOrganizations = [];
+  let activeOrg = null;
+  let activeOrgKey = null;
+  let activeOrgKeyRaw = null;
+  let activeOrgSharedItems = [];
+  let activeOrgVaultEtag = "";
+
+  function orgBytesToB64(bytes) {
+    const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    let bin = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < arr.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, arr.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+
+  function orgB64ToBytes(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  async function ensureUserSharingKeypair() {
+    if (!activeSessionToken || !activeVaultKey) return null;
+    let kp = vaultExtraProps?._sharingKeypair;
+    let createdNew = false;
+    if (!kp || !kp.publicJwk || !kp.privateJwk) {
+      const pair = await crypto.subtle.generateKey(
+        { name: "ECDH", namedCurve: "P-256" },
+        true,
+        ["deriveKey", "deriveBits"]
+      );
+      const publicJwk = await crypto.subtle.exportKey("jwk", pair.publicKey);
+      const privateJwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
+      kp = { publicJwk, privateJwk };
+      vaultExtraProps._sharingKeypair = kp;
+      createdNew = true;
+    }
+    try {
+      await fetch("/api/users/public-key", {
+        method: "POST",
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ public_key_jwk: kp.publicJwk })
+      });
+    } catch (_) {}
+    if (createdNew && typeof _performSaveVaultItems === "function") {
+      await _performSaveVaultItems().catch(() => {});
+    }
+    return kp;
+  }
+
+  async function wrapOrgKeyForPublicJwk(orgKeyRawBytes, recipientPublicJwk) {
+    const ephPair = await crypto.subtle.generateKey(
+      { name: "ECDH", namedCurve: "P-256" },
+      true,
+      ["deriveBits"]
+    );
+    const ephPubJwk = await crypto.subtle.exportKey("jwk", ephPair.publicKey);
+    const recipientPubKey = await crypto.subtle.importKey(
+      "jwk",
+      recipientPublicJwk,
+      { name: "ECDH", namedCurve: "P-256" },
+      false,
+      []
+    );
+    const sharedBits = await crypto.subtle.deriveBits(
+      { name: "ECDH", public: recipientPubKey },
+      ephPair.privateKey,
+      256
+    );
+    const hkdfKey = await crypto.subtle.importKey("raw", sharedBits, "HKDF", false, ["deriveKey"]);
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const wrapKey = await crypto.subtle.deriveKey(
+      { name: "HKDF", hash: "SHA-256", salt, info: new TextEncoder().encode("au1-org-key-wrap-v1") },
+      hkdfKey,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt"]
+    );
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, wrapKey, orgKeyRawBytes));
+    return {
+      v: 1,
+      alg: "ECDH-P256-HKDF-AES256GCM",
+      epk: { kty: "EC", crv: "P-256", x: ephPubJwk.x, y: ephPubJwk.y, ext: true },
+      salt: orgBytesToB64(salt),
+      iv: orgBytesToB64(iv),
+      ct: orgBytesToB64(ct)
+    };
+  }
+
+  async function unwrapOrgKeyWithPrivateJwk(wrappedObj, myPrivateJwk) {
+    const myPrivKey = await crypto.subtle.importKey(
+      "jwk",
+      myPrivateJwk,
+      { name: "ECDH", namedCurve: "P-256" },
+      false,
+      ["deriveBits"]
+    );
+    const epkKey = await crypto.subtle.importKey(
+      "jwk",
+      wrappedObj.epk,
+      { name: "ECDH", namedCurve: "P-256" },
+      false,
+      []
+    );
+    const sharedBits = await crypto.subtle.deriveBits(
+      { name: "ECDH", public: epkKey },
+      myPrivKey,
+      256
+    );
+    const hkdfKey = await crypto.subtle.importKey("raw", sharedBits, "HKDF", false, ["deriveKey"]);
+    const salt = orgB64ToBytes(wrappedObj.salt);
+    const unwrapKey = await crypto.subtle.deriveKey(
+      { name: "HKDF", hash: "SHA-256", salt, info: new TextEncoder().encode("au1-org-key-wrap-v1") },
+      hkdfKey,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["decrypt"]
+    );
+    const iv = orgB64ToBytes(wrappedObj.iv);
+    const ct = orgB64ToBytes(wrappedObj.ct);
+    const raw = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, unwrapKey, ct));
+    const aesKey = await crypto.subtle.importKey("raw", raw, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+    return { raw, aesKey };
+  }
+
+  async function orgEncryptBytes(plainBytes, aesKey) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, plainBytes));
+    return { v: 1, iv: orgBytesToB64(iv), ct: orgBytesToB64(ct) };
+  }
+
+  async function orgDecryptBytes(encObj, aesKey) {
+    const iv = orgB64ToBytes(encObj.iv);
+    const ct = orgB64ToBytes(encObj.ct);
+    return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, aesKey, ct));
+  }
+
+  async function loadOrganizationsList() {
+    if (!activeSessionToken) return;
+    try {
+      const res = await fetch("/api/orgs", { headers: getAuthHeaders() });
+      if (!res.ok) return;
+      const data = await res.json();
+      userOrganizations = Array.isArray(data.organizations) ? data.organizations : [];
+      renderSidebarOrganizations();
+    } catch (_) {}
+  }
+
+  function renderSidebarOrganizations() {
+    const ul = document.getElementById("sidebarOrgsList");
+    if (!ul) return;
+    ul.innerHTML = "";
+    if (userOrganizations.length === 0) {
+      const li = document.createElement("li");
+      li.style.cssText = "padding: 6px 14px; font-size: 11px; color: var(--text-dim);";
+      li.textContent = t("orgs_empty_hint");
+      ul.appendChild(li);
+      return;
+    }
+    userOrganizations.forEach((org) => {
+      const li = document.createElement("li");
+      li.className = "nav-item";
+      li.addEventListener("click", () => openOrgWorkspace(org.org_id));
+      const left = document.createElement("div");
+      left.className = "nav-item-left";
+      left.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#60a5fa" stroke-width="1.8"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`;
+      const nameSpan = document.createElement("span");
+      nameSpan.textContent = org.name;
+      left.appendChild(nameSpan);
+      const badge = document.createElement("span");
+      badge.className = "nav-badge";
+      badge.textContent = String(org.member_count || 1);
+      li.appendChild(left);
+      li.appendChild(badge);
+      ul.appendChild(li);
+    });
+  }
+
+  function openCreateOrgModal() {
+    const inp = document.getElementById("createOrgNameInput");
+    if (inp) inp.value = "";
+    openModal("createOrgModal");
+    if (inp) setTimeout(() => inp.focus(), 60);
+  }
+
+  async function submitCreateOrganization() {
+    const name = (document.getElementById("createOrgNameInput")?.value || "").trim();
+    if (!name) {
+      showToast(currentLang === "th" ? "กรุณาระบุชื่อองค์กร" : "Please enter an organization name", "error");
+      return;
+    }
+    const btn = document.getElementById("btnConfirmCreateOrg");
+    if (btn) btn.disabled = true;
+    try {
+      const kp = await ensureUserSharingKeypair();
+      if (!kp) throw new Error("Sharing keypair unavailable");
+      const orgKeyRaw = crypto.getRandomValues(new Uint8Array(32));
+      const wrapped = await wrapOrgKeyForPublicJwk(orgKeyRaw, kp.publicJwk);
+      const res = await fetch("/api/orgs", {
+        method: "POST",
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ name, wrapped_org_key: wrapped, use_github_repo: true })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || "Failed to create organization");
+      closeModal("createOrgModal");
+      await loadOrganizationsList();
+      showToast(
+        currentLang === "th"
+          ? `สร้างองค์กร ${data.org.name} สำเร็จ`
+          : `Created organization ${data.org.name}`,
+        "success"
+      );
+      openOrgWorkspace(data.org.org_id);
+    } catch (e) {
+      showToast(e.message || "Failed to create organization", "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function switchOrgWsTab(tab) {
+    ["items", "files", "members"].forEach((tName) => {
+      const btn = document.getElementById(`orgTab${tName.charAt(0).toUpperCase() + tName.slice(1)}Btn`);
+      const panel = document.getElementById(`orgPanel${tName.charAt(0).toUpperCase() + tName.slice(1)}`);
+      if (btn) btn.classList.toggle("active", tName === tab);
+      if (panel) panel.style.display = tName === tab ? "flex" : "none";
+    });
+  }
+
+  async function openOrgWorkspace(orgId) {
+    const org = userOrganizations.find((o) => o.org_id === orgId);
+    if (!org) return;
+    try {
+      const kp = await ensureUserSharingKeypair();
+      if (!kp) throw new Error("Sharing keypair unavailable");
+      const unwrapped = await unwrapOrgKeyWithPrivateJwk(org.wrapped_org_key, kp.privateJwk);
+      activeOrg = org;
+      activeOrgKey = unwrapped.aesKey;
+      activeOrgKeyRaw = unwrapped.raw;
+      activeOrgSharedItems = [];
+      activeOrgVaultEtag = "";
+
+      document.getElementById("orgWsTitle").textContent = org.name;
+      document.getElementById("orgWsRoleBadge").textContent = org.role;
+      document.getElementById("orgWsStorageBadge").textContent = org.github_repo
+        ? `GitHub Private Repo: ${org.github_repo}`
+        : (currentLang === "th" ? "Zero-Knowledge Encrypted DB" : "Zero-Knowledge Encrypted DB");
+
+      const canWrite = org.role !== "readonly";
+      const canManageMembers = org.role === "owner" || org.role === "admin";
+      document.getElementById("orgAddItemBox").style.display = canWrite ? "flex" : "none";
+      document.getElementById("orgUploadFileBox").style.display = canWrite ? "flex" : "none";
+      document.getElementById("orgAddMemberBox").style.display = canManageMembers ? "flex" : "none";
+
+      switchOrgWsTab("items");
+      openModal("orgWorkspaceModal");
+      await Promise.all([loadOrgSharedVault(), loadOrgSharedFiles(), loadOrgMembers()]);
+    } catch (e) {
+      showToast((currentLang === "th" ? "ถอดรหัสคีย์องค์กรไม่สำเร็จ: " : "Failed to unlock organization key: ") + e.message, "error");
+    }
+  }
+
+  async function loadOrgSharedVault() {
+    if (!activeOrg || !activeOrgKey) return;
+    const res = await fetch(`/api/orgs/${encodeURIComponent(activeOrg.org_id)}/vault`, { headers: getAuthHeaders() });
+    const data = await res.json();
+    if (!res.ok || !data.success) return;
+    activeOrgVaultEtag = data.etag || "";
+    if (data.ciphertext) {
+      try {
+        const plain = await orgDecryptBytes(JSON.parse(data.ciphertext), activeOrgKey);
+        const parsed = JSON.parse(new TextDecoder().decode(plain));
+        activeOrgSharedItems = Array.isArray(parsed.items) ? parsed.items : [];
+      } catch (_) {
+        activeOrgSharedItems = [];
+      }
+    } else {
+      activeOrgSharedItems = [];
+    }
+    renderOrgSharedItems();
+  }
+
+  function renderOrgSharedItems() {
+    const list = document.getElementById("orgItemsList");
+    if (!list) return;
+    list.innerHTML = "";
+    if (activeOrgSharedItems.length === 0) {
+      const empty = document.createElement("div");
+      empty.style.cssText = "font-size:12px; color:var(--text-dim); padding:14px; text-align:center;";
+      empty.textContent = currentLang === "th" ? "ยังไม่มีรายการที่แชร์ในองค์กรนี้" : "No shared items in this organization yet.";
+      list.appendChild(empty);
+      return;
+    }
+    activeOrgSharedItems.forEach((it) => {
+      const row = document.createElement("div");
+      row.style.cssText = "display:flex; justify-content:space-between; align-items:center; gap:8px; padding:10px 12px; border-radius:8px; background:var(--bg-elevated); border:1px solid var(--surface-border);";
+      const info = document.createElement("div");
+      info.style.cssText = "min-width:0; flex:1;";
+      const tEl = document.createElement("div");
+      tEl.style.cssText = "font-size:13px; font-weight:600; color:#fff;";
+      tEl.textContent = it.title || "Untitled";
+      const sub = document.createElement("div");
+      sub.style.cssText = "font-size:11px; color:var(--text-muted);";
+      sub.textContent = [it.username, it.url].filter(Boolean).join(" • ");
+      info.appendChild(tEl);
+      info.appendChild(sub);
+
+      const actions = document.createElement("div");
+      actions.style.cssText = "display:flex; gap:6px;";
+      if (it.username) {
+        const cpU = document.createElement("button");
+        cpU.className = "btn-secondary";
+        cpU.style.cssText = "font-size:11px; padding:4px 8px;";
+        cpU.textContent = currentLang === "th" ? "คัดลอกผู้ใช้" : "Copy User";
+        cpU.addEventListener("click", () => {
+          navigator.clipboard.writeText(it.username);
+          showToast(currentLang === "th" ? "คัดลอกชื่อผู้ใช้แล้ว" : "Username copied", "success");
+        });
+        actions.appendChild(cpU);
+      }
+      if (it.password) {
+        const cpP = document.createElement("button");
+        cpP.className = "btn-primary";
+        cpP.style.cssText = "font-size:11px; padding:4px 8px;";
+        cpP.textContent = currentLang === "th" ? "คัดลอกรหัสผ่าน" : "Copy Pass";
+        cpP.addEventListener("click", () => {
+          navigator.clipboard.writeText(it.password);
+          showToast(currentLang === "th" ? "คัดลอกรหัสผ่านแล้ว" : "Password copied", "success");
+        });
+        actions.appendChild(cpP);
+      }
+      row.appendChild(info);
+      row.appendChild(actions);
+      list.appendChild(row);
+    });
+  }
+
+  async function orgAddSharedItem() {
+    if (!activeOrg || !activeOrgKey) return;
+    const title = (document.getElementById("orgItemTitle")?.value || "").trim();
+    const url = (document.getElementById("orgItemUrl")?.value || "").trim();
+    const username = (document.getElementById("orgItemUser")?.value || "").trim();
+    const password = document.getElementById("orgItemPass")?.value || "";
+    if (!title) {
+      showToast(currentLang === "th" ? "กรุณาระบุชื่อรายการ" : "Title is required", "error");
+      return;
+    }
+    const nextItems = [
+      { id: "oi_" + Date.now(), title, url, username, password, shared_by: currentUsername, updated_at: Math.floor(Date.now() / 1000) },
+      ...activeOrgSharedItems
+    ];
+    const enc = await orgEncryptBytes(new TextEncoder().encode(JSON.stringify({ version: 1, items: nextItems })), activeOrgKey);
+    const res = await fetch(`/api/orgs/${encodeURIComponent(activeOrg.org_id)}/vault`, {
+      method: "PUT",
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ ciphertext: JSON.stringify(enc), if_match: activeOrgVaultEtag || undefined })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      showToast(data.error || "Failed to share item", "error");
+      return;
+    }
+    activeOrgSharedItems = nextItems;
+    activeOrgVaultEtag = data.etag || "";
+    document.getElementById("orgItemTitle").value = "";
+    document.getElementById("orgItemUrl").value = "";
+    document.getElementById("orgItemUser").value = "";
+    document.getElementById("orgItemPass").value = "";
+    renderOrgSharedItems();
+    showToast(currentLang === "th" ? "แชร์รายการเข้าองค์กรแล้ว" : "Item shared with organization", "success");
+  }
+
+  async function loadOrgSharedFiles() {
+    if (!activeOrg || !activeOrgKey) return;
+    const res = await fetch(`/api/orgs/${encodeURIComponent(activeOrg.org_id)}/files`, { headers: getAuthHeaders() });
+    const data = await res.json();
+    const list = document.getElementById("orgFilesList");
+    if (!list) return;
+    list.innerHTML = "";
+    const files = Array.isArray(data.files) ? data.files : [];
+    if (files.length === 0) {
+      const empty = document.createElement("div");
+      empty.style.cssText = "font-size:12px; color:var(--text-dim); padding:14px; text-align:center;";
+      empty.textContent = currentLang === "th" ? "ยังไม่มีไฟล์ที่แชร์ในองค์กรนี้" : "No shared files in this organization yet.";
+      list.appendChild(empty);
+      return;
+    }
+    for (const f of files) {
+      let meta = { name: f.file_id, mime: "application/octet-stream" };
+      try {
+        const plain = await orgDecryptBytes(f.encrypted_meta, activeOrgKey);
+        meta = JSON.parse(new TextDecoder().decode(plain));
+      } catch (_) {}
+      const row = document.createElement("div");
+      row.style.cssText = "display:flex; justify-content:space-between; align-items:center; gap:8px; padding:10px 12px; border-radius:8px; background:var(--bg-elevated); border:1px solid var(--surface-border);";
+      const info = document.createElement("div");
+      info.style.cssText = "min-width:0; flex:1;";
+      const nameEl = document.createElement("div");
+      nameEl.style.cssText = "font-size:13px; font-weight:600; color:#fff; word-break:break-word;";
+      nameEl.textContent = meta.name || f.file_id;
+      const sub = document.createElement("div");
+      sub.style.cssText = "font-size:11px; color:var(--text-muted);";
+      const kb = Math.max(1, Math.round((f.size_bytes || 0) / 1024));
+      sub.textContent = `${kb} KB • ${f.uploaded_by} • ${f.storage_backend === "github" ? "GitHub" : "Encrypted DB"}`;
+      info.appendChild(nameEl);
+      info.appendChild(sub);
+
+      const actions = document.createElement("div");
+      actions.style.cssText = "display:flex; gap:6px;";
+      const dlBtn = document.createElement("button");
+      dlBtn.className = "btn-primary";
+      dlBtn.style.cssText = "font-size:11px; padding:4px 10px;";
+      dlBtn.textContent = currentLang === "th" ? "ดาวน์โหลด" : "Download";
+      dlBtn.addEventListener("click", () => orgDownloadFile(f.file_id, meta.name, meta.mime));
+      actions.appendChild(dlBtn);
+
+      if (activeOrg.role === "owner" || activeOrg.role === "admin" || (f.uploaded_by || "").toLowerCase() === (currentUsername || "").toLowerCase()) {
+        const delBtn = document.createElement("button");
+        delBtn.className = "btn-secondary";
+        delBtn.style.cssText = "font-size:11px; padding:4px 8px; color:var(--rose);";
+        delBtn.textContent = currentLang === "th" ? "ลบ" : "Delete";
+        delBtn.addEventListener("click", () => orgDeleteFile(f.file_id));
+        actions.appendChild(delBtn);
+      }
+      row.appendChild(info);
+      row.appendChild(actions);
+      list.appendChild(row);
+    }
+  }
+
+  async function orgUploadSelectedFile(inputEl) {
+    const file = inputEl?.files?.[0];
+    if (!file || !activeOrg || !activeOrgKey) return;
+    if (file.size > 10 * 1024 * 1024) {
+      showToast(currentLang === "th" ? "ไฟล์ใหญ่เกิน 10MB" : "File exceeds 10MB limit", "error");
+      inputEl.value = "";
+      return;
+    }
+    const btn = document.getElementById("btnOrgUploadFile");
+    if (btn) btn.disabled = true;
+    try {
+      const buf = new Uint8Array(await file.arrayBuffer());
+      const encMeta = await orgEncryptBytes(
+        new TextEncoder().encode(JSON.stringify({ name: file.name, mime: file.type || "application/octet-stream" })),
+        activeOrgKey
+      );
+      const encContent = await orgEncryptBytes(buf, activeOrgKey);
+      const res = await fetch(`/api/orgs/${encodeURIComponent(activeOrg.org_id)}/files`, {
+        method: "POST",
+        headers: getAuthHeaders(),
+        body: JSON.stringify({
+          encrypted_meta: encMeta,
+          ciphertext: JSON.stringify(encContent),
+          size_bytes: file.size
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || "Upload failed");
+      showToast(currentLang === "th" ? `อัปโหลดไฟล์ ${file.name} แล้ว` : `Uploaded ${file.name}`, "success");
+      await loadOrgSharedFiles();
+    } catch (e) {
+      showToast(e.message || "Upload failed", "error");
+    } finally {
+      inputEl.value = "";
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function orgDownloadFile(fileId, fileName, mime) {
+    if (!activeOrg || !activeOrgKey) return;
+    try {
+      const res = await fetch(`/api/orgs/${encodeURIComponent(activeOrg.org_id)}/files/${encodeURIComponent(fileId)}`, {
+        headers: getAuthHeaders()
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || "Download failed");
+      const plainBytes = await orgDecryptBytes(JSON.parse(data.ciphertext), activeOrgKey);
+      const blob = new Blob([plainBytes], { type: mime || "application/octet-stream" });
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = fileName || `${fileId}.bin`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 2000);
+    } catch (e) {
+      showToast(e.message || "Failed to decrypt file", "error");
+    }
+  }
+
+  async function orgDeleteFile(fileId) {
+    if (!activeOrg) return;
+    const res = await fetch(`/api/orgs/${encodeURIComponent(activeOrg.org_id)}/files/${encodeURIComponent(fileId)}/delete`, {
+      method: "POST",
+      headers: getAuthHeaders(),
+      body: "{}"
+    });
+    if (res.ok) {
+      showToast(currentLang === "th" ? "ลบไฟล์แล้ว" : "File deleted", "success");
+      await loadOrgSharedFiles();
+    }
+  }
+
+  async function loadOrgMembers() {
+    if (!activeOrg) return;
+    const res = await fetch(`/api/orgs/${encodeURIComponent(activeOrg.org_id)}/members`, { headers: getAuthHeaders() });
+    const data = await res.json();
+    const list = document.getElementById("orgMembersList");
+    if (!list) return;
+    list.innerHTML = "";
+    const members = Array.isArray(data.members) ? data.members : [];
+    const canManage = activeOrg.role === "owner" || activeOrg.role === "admin";
+    members.forEach((m) => {
+      const row = document.createElement("div");
+      row.style.cssText = "display:flex; justify-content:space-between; align-items:center; gap:8px; padding:8px 12px; border-radius:8px; background:var(--bg-elevated); border:1px solid var(--surface-border);";
+      const left = document.createElement("div");
+      const u = document.createElement("span");
+      u.style.cssText = "font-size:13px; font-weight:600; color:#fff; margin-right:8px;";
+      u.textContent = m.username;
+      const roleBadge = document.createElement("span");
+      roleBadge.className = "audit-pill";
+      roleBadge.style.cssText = "background:rgba(59,130,246,0.18); color:#93c5fd; font-size:10.5px;";
+      roleBadge.textContent = m.role;
+      left.appendChild(u);
+      left.appendChild(roleBadge);
+      row.appendChild(left);
+      if (canManage && m.role !== "owner") {
+        const rmBtn = document.createElement("button");
+        rmBtn.className = "btn-secondary";
+        rmBtn.style.cssText = "font-size:11px; padding:4px 8px; color:var(--rose);";
+        rmBtn.textContent = currentLang === "th" ? "นำออก" : "Remove";
+        rmBtn.addEventListener("click", () => orgRemoveMember(m.username));
+        row.appendChild(rmBtn);
+      }
+      list.appendChild(row);
+    });
+  }
+
+  async function orgAddMember() {
+    if (!activeOrg || !activeOrgKeyRaw) return;
+    const targetUser = (document.getElementById("orgInviteUserInput")?.value || "").trim();
+    const role = document.getElementById("orgInviteRoleSelect")?.value || "member";
+    if (!targetUser) {
+      showToast(currentLang === "th" ? "กรุณาระบุชื่อผู้ใช้" : "Username is required", "error");
+      return;
+    }
+    const btn = document.getElementById("btnOrgAddMember");
+    if (btn) btn.disabled = true;
+    try {
+      const pkRes = await fetch(`/api/users/public-key?username=${encodeURIComponent(targetUser)}`, { headers: getAuthHeaders() });
+      const pkData = await pkRes.json();
+      if (!pkRes.ok || !pkData.public_key_jwk) {
+        throw new Error(pkData.error || "User public key not found");
+      }
+      const wrappedForMember = await wrapOrgKeyForPublicJwk(activeOrgKeyRaw, pkData.public_key_jwk);
+      const addRes = await fetch(`/api/orgs/${encodeURIComponent(activeOrg.org_id)}/members`, {
+        method: "POST",
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ username: pkData.username, role, wrapped_org_key: wrappedForMember })
+      });
+      const addData = await addRes.json();
+      if (!addRes.ok || !addData.success) throw new Error(addData.error || "Failed to add member");
+      document.getElementById("orgInviteUserInput").value = "";
+      showToast(
+        currentLang === "th"
+          ? `เพิ่ม ${addData.username} เข้าองค์กรแล้ว (ไม่ต้องใช้ GitHub)`
+          : `Added ${addData.username} to organization (no GitHub needed)`,
+        "success"
+      );
+      await Promise.all([loadOrgMembers(), loadOrganizationsList()]);
+    } catch (e) {
+      showToast(e.message || "Failed to add member", "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function orgRemoveMember(targetUser) {
+    if (!activeOrg) return;
+    const res = await fetch(`/api/orgs/${encodeURIComponent(activeOrg.org_id)}/members/remove`, {
+      method: "POST",
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ username: targetUser })
+    });
+    if (res.ok) {
+      showToast(currentLang === "th" ? `นำ ${targetUser} ออกจากองค์กรแล้ว` : `Removed ${targetUser}`, "success");
+      await Promise.all([loadOrgMembers(), loadOrganizationsList()]);
+    }
+  }
 
   async function startGithubOAuth() {
     const btn = document.getElementById('btnConnectGithubOAuth');

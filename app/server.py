@@ -486,6 +486,7 @@ def init_db(force=False):
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_wrapper_json TEXT",
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS backup_generation INTEGER NOT NULL DEFAULT 0",
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS backup_active_set_id TEXT",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS sharing_public_key_jwk TEXT",
                 ):
                     try:
                         conn.execute(ddl)
@@ -500,6 +501,12 @@ def init_db(force=False):
                     "CREATE TABLE IF NOT EXISTS backup_keys (code_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, set_id TEXT NOT NULL, public_key_base64url TEXT NOT NULL, status TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL, used_at DOUBLE PRECISION)",
                     "CREATE INDEX IF NOT EXISTS backup_keys_set_idx ON backup_keys (account_id, set_id, status)",
                     "CREATE TABLE IF NOT EXISTS recovery_rate_limits (account_id TEXT NOT NULL, ip_hash TEXT NOT NULL, window_started_at DOUBLE PRECISION NOT NULL, failure_count INTEGER NOT NULL, PRIMARY KEY (account_id, ip_hash))",
+                    "CREATE TABLE IF NOT EXISTS organizations (org_id VARCHAR(64) PRIMARY KEY, name VARCHAR(255) NOT NULL, owner_username VARCHAR(255) NOT NULL, github_repo TEXT, github_branch VARCHAR(128) DEFAULT 'main', github_token TEXT, vault_etag VARCHAR(64), created_at DOUBLE PRECISION NOT NULL, updated_at DOUBLE PRECISION NOT NULL)",
+                    "CREATE TABLE IF NOT EXISTS org_members (org_id VARCHAR(64) NOT NULL, username VARCHAR(255) NOT NULL, role VARCHAR(32) NOT NULL DEFAULT 'member', wrapped_org_key_json TEXT NOT NULL, added_by VARCHAR(255), created_at DOUBLE PRECISION NOT NULL, PRIMARY KEY (org_id, username))",
+                    "CREATE INDEX IF NOT EXISTS org_members_user_idx ON org_members (LOWER(username))",
+                    "CREATE TABLE IF NOT EXISTS org_files (file_id VARCHAR(64) PRIMARY KEY, org_id VARCHAR(64) NOT NULL, encrypted_meta_json TEXT NOT NULL, storage_backend VARCHAR(32) NOT NULL, storage_ref TEXT NOT NULL, size_bytes INTEGER NOT NULL, uploaded_by VARCHAR(255) NOT NULL, created_at DOUBLE PRECISION NOT NULL)",
+                    "CREATE INDEX IF NOT EXISTS org_files_org_idx ON org_files (org_id, created_at)",
+                    "CREATE TABLE IF NOT EXISTS org_blobs (blob_key VARCHAR(160) PRIMARY KEY, org_id VARCHAR(64) NOT NULL, ciphertext TEXT NOT NULL, etag VARCHAR(64), updated_at DOUBLE PRECISION NOT NULL)",
                 ):
                     conn.execute(ddl)
                 try:
@@ -557,6 +564,7 @@ def init_db(force=False):
                     "ALTER TABLE users ADD COLUMN recovery_wrapper_json TEXT",
                     "ALTER TABLE users ADD COLUMN backup_generation INTEGER NOT NULL DEFAULT 0",
                     "ALTER TABLE users ADD COLUMN backup_active_set_id TEXT",
+                    "ALTER TABLE users ADD COLUMN sharing_public_key_jwk TEXT",
                 ):
                     try:
                         conn.execute(ddl)
@@ -571,6 +579,12 @@ def init_db(force=False):
                     "CREATE TABLE IF NOT EXISTS backup_keys (code_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, set_id TEXT NOT NULL, public_key_base64url TEXT NOT NULL, status TEXT NOT NULL, created_at REAL NOT NULL, used_at REAL)",
                     "CREATE INDEX IF NOT EXISTS backup_keys_set_idx ON backup_keys (account_id, set_id, status)",
                     "CREATE TABLE IF NOT EXISTS recovery_rate_limits (account_id TEXT NOT NULL, ip_hash TEXT NOT NULL, window_started_at REAL NOT NULL, failure_count INTEGER NOT NULL, PRIMARY KEY (account_id, ip_hash))",
+                    "CREATE TABLE IF NOT EXISTS organizations (org_id TEXT PRIMARY KEY, name TEXT NOT NULL, owner_username TEXT NOT NULL, github_repo TEXT, github_branch TEXT DEFAULT 'main', github_token TEXT, vault_etag TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL)",
+                    "CREATE TABLE IF NOT EXISTS org_members (org_id TEXT NOT NULL, username TEXT NOT NULL COLLATE NOCASE, role TEXT NOT NULL DEFAULT 'member', wrapped_org_key_json TEXT NOT NULL, added_by TEXT, created_at REAL NOT NULL, PRIMARY KEY (org_id, username))",
+                    "CREATE INDEX IF NOT EXISTS org_members_user_idx ON org_members (username)",
+                    "CREATE TABLE IF NOT EXISTS org_files (file_id TEXT PRIMARY KEY, org_id TEXT NOT NULL, encrypted_meta_json TEXT NOT NULL, storage_backend TEXT NOT NULL, storage_ref TEXT NOT NULL, size_bytes INTEGER NOT NULL, uploaded_by TEXT NOT NULL, created_at REAL NOT NULL)",
+                    "CREATE INDEX IF NOT EXISTS org_files_org_idx ON org_files (org_id, created_at)",
+                    "CREATE TABLE IF NOT EXISTS org_blobs (blob_key TEXT PRIMARY KEY, org_id TEXT NOT NULL, ciphertext TEXT NOT NULL, etag TEXT, updated_at REAL NOT NULL)",
                 ):
                     conn.execute(ddl)
                 try:
@@ -1546,6 +1560,94 @@ def github_upload_vault(cfg_gh: dict, vault_path: Path) -> dict:
         res = json.loads(resp.read().decode("utf-8"))
         commit_sha = res.get("commit", {}).get("sha", "")[:7]
         return {"commit": commit_sha, "action": "updated" if sha else "created", "provider": "github"}
+
+def github_put_raw_file(token: str, repo: str, branch: str, file_path: str, raw_bytes: bytes, commit_msg: str) -> dict:
+    """Relay zero-knowledge encrypted bytes to a GitHub Private Repository file."""
+    if not token or not repo or "/" not in repo:
+        raise ValueError("Organization GitHub repo is not configured")
+    branch = (branch or "main").strip() or "main"
+    clean_path = file_path.lstrip("/")
+    api_url = f"https://api.github.com/repos/{repo}/contents/{urllib.parse.quote(clean_path)}"
+    sha = None
+    try:
+        check_req = urllib.request.Request(f"{api_url}?ref={urllib.parse.quote(branch)}")
+        check_req.add_header("Authorization", f"Bearer {token}")
+        check_req.add_header("Accept", "application/vnd.github.v3+json")
+        check_req.add_header("User-Agent", "Au1Password-Vault/1.0")
+        with urllib.request.urlopen(check_req, timeout=12) as resp:
+            sha = json.loads(resp.read().decode("utf-8")).get("sha")
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+    payload = {
+        "message": commit_msg,
+        "content": base64.b64encode(raw_bytes).decode("ascii"),
+        "branch": branch,
+    }
+    if sha:
+        payload["sha"] = sha
+    put_req = urllib.request.Request(api_url, data=json.dumps(payload).encode("utf-8"), method="PUT")
+    put_req.add_header("Authorization", f"Bearer {token}")
+    put_req.add_header("Accept", "application/vnd.github.v3+json")
+    put_req.add_header("Content-Type", "application/json")
+    put_req.add_header("User-Agent", "Au1Password-Vault/1.0")
+    with urllib.request.urlopen(put_req, timeout=30) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        return {"sha": data.get("content", {}).get("sha"), "path": clean_path}
+
+
+def github_get_raw_file(token: str, repo: str, branch: str, file_path: str) -> tuple:
+    """Fetch zero-knowledge encrypted bytes from a GitHub Private Repository file."""
+    if not token or not repo or "/" not in repo:
+        raise ValueError("Organization GitHub repo is not configured")
+    branch = (branch or "main").strip() or "main"
+    clean_path = file_path.lstrip("/")
+    api_url = f"https://api.github.com/repos/{repo}/contents/{urllib.parse.quote(clean_path)}?ref={urllib.parse.quote(branch)}"
+    req = urllib.request.Request(api_url)
+    req.add_header("Authorization", f"Bearer {token}")
+    req.add_header("Accept", "application/vnd.github.v3+json")
+    req.add_header("User-Agent", "Au1Password-Vault/1.0")
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        content_b64 = data.get("content", "")
+        if not content_b64 and data.get("download_url"):
+            dl_req = urllib.request.Request(data["download_url"])
+            dl_req.add_header("Authorization", f"Bearer {token}")
+            dl_req.add_header("User-Agent", "Au1Password-Vault/1.0")
+            with urllib.request.urlopen(dl_req, timeout=30) as dl_resp:
+                return dl_resp.read(), data.get("sha")
+        return base64.b64decode(content_b64), data.get("sha")
+
+
+def github_delete_raw_file(token: str, repo: str, branch: str, file_path: str, commit_msg: str) -> None:
+    """Delete an encrypted file from a GitHub Private Repository."""
+    if not token or not repo or "/" not in repo:
+        return
+    branch = (branch or "main").strip() or "main"
+    clean_path = file_path.lstrip("/")
+    api_url = f"https://api.github.com/repos/{repo}/contents/{urllib.parse.quote(clean_path)}"
+    try:
+        check_req = urllib.request.Request(f"{api_url}?ref={urllib.parse.quote(branch)}")
+        check_req.add_header("Authorization", f"Bearer {token}")
+        check_req.add_header("Accept", "application/vnd.github.v3+json")
+        check_req.add_header("User-Agent", "Au1Password-Vault/1.0")
+        with urllib.request.urlopen(check_req, timeout=12) as resp:
+            sha = json.loads(resp.read().decode("utf-8")).get("sha")
+    except Exception:
+        return
+    if not sha:
+        return
+    payload = {"message": commit_msg, "sha": sha, "branch": branch}
+    del_req = urllib.request.Request(api_url, data=json.dumps(payload).encode("utf-8"), method="DELETE")
+    del_req.add_header("Authorization", f"Bearer {token}")
+    del_req.add_header("Accept", "application/vnd.github.v3+json")
+    del_req.add_header("Content-Type", "application/json")
+    del_req.add_header("User-Agent", "Au1Password-Vault/1.0")
+    try:
+        urllib.request.urlopen(del_req, timeout=15).close()
+    except Exception:
+        pass
+
 
 def github_download_vault(cfg_gh: dict, vault_path: Path) -> dict:
     """Pull Zero-Knowledge encrypted vault from GitHub."""
@@ -4024,6 +4126,536 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET()
 
+    # ------------------------------------------------------------------
+    # Zero-Knowledge Organization Sharing (Owner GitHub Relay + ECDH Keys)
+    # ------------------------------------------------------------------
+    def _org_require_user(self, origin):
+        sess = self._get_active_session()
+        username = (sess.get("username") or "").strip()
+        if not sess.get("unlocked") or not username:
+            self._send_json({"error": "Unauthorized: valid multi-user session required"}, 401, origin)
+            return None, None
+        return sess, username
+
+    def _org_get_membership(self, conn, org_id: str, username: str):
+        row = conn.execute(
+            """
+            SELECT o.org_id, o.name, o.owner_username, o.github_repo, o.github_branch, o.github_token, o.vault_etag,
+                   m.role, m.wrapped_org_key_json
+            FROM organizations o
+            JOIN org_members m ON m.org_id = o.org_id
+            WHERE o.org_id = ? AND LOWER(m.username) = LOWER(?)
+            """,
+            (org_id, username),
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "org_id": row[0],
+            "name": row[1],
+            "owner_username": row[2],
+            "github_repo": row[3] or "",
+            "github_branch": row[4] or "main",
+            "github_token": row[5] or "",
+            "vault_etag": row[6] or "",
+            "role": row[7],
+            "wrapped_org_key_json": row[8],
+        }
+
+    def _org_save_blob(self, conn, org_info: dict, blob_key: str, file_path: str, ciphertext_str: str, etag: str, commit_msg: str) -> str:
+        """Relay encrypted ciphertext to Owner's GitHub Private Repo when configured, else encrypted org_blobs fallback."""
+        if org_info.get("github_repo") and org_info.get("github_token"):
+            github_put_raw_file(
+                org_info["github_token"],
+                org_info["github_repo"],
+                org_info.get("github_branch") or "main",
+                file_path,
+                ciphertext_str.encode("utf-8"),
+                commit_msg,
+            )
+            return "github"
+        now = time.time()
+        if conn.is_pg:
+            conn.execute(
+                """
+                INSERT INTO org_blobs (blob_key, org_id, ciphertext, etag, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (blob_key) DO UPDATE SET
+                    ciphertext = EXCLUDED.ciphertext,
+                    etag = EXCLUDED.etag,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                (blob_key, org_info["org_id"], ciphertext_str, etag, now),
+            )
+        else:
+            conn.execute(
+                "INSERT OR REPLACE INTO org_blobs (blob_key, org_id, ciphertext, etag, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (blob_key, org_info["org_id"], ciphertext_str, etag, now),
+            )
+        return "db_fallback"
+
+    def _org_load_blob(self, conn, org_info: dict, blob_key: str, file_path: str):
+        if org_info.get("github_repo") and org_info.get("github_token"):
+            try:
+                raw_bytes, sha = github_get_raw_file(
+                    org_info["github_token"],
+                    org_info["github_repo"],
+                    org_info.get("github_branch") or "main",
+                    file_path,
+                )
+                return raw_bytes.decode("utf-8"), sha or org_info.get("vault_etag") or ""
+            except urllib.error.HTTPError as he:
+                if he.code == 404:
+                    return None, ""
+                raise
+        row = conn.execute("SELECT ciphertext, etag FROM org_blobs WHERE blob_key = ?", (blob_key,)).fetchone()
+        if not row:
+            return None, ""
+        return row[0], row[1] or ""
+
+    def _handle_orgs_get(self, url, params, origin):
+        _, username = self._org_require_user(origin)
+        if not username:
+            return
+        init_db()
+
+        if url.path == "/api/users/public-key":
+            target_user = (params.get("username", [username])[0] or "").strip()
+            if not target_user:
+                self._send_json({"error": "username is required"}, 400, origin)
+                return
+            with get_db() as conn:
+                row = conn.execute(
+                    "SELECT username, sharing_public_key_jwk FROM users WHERE LOWER(username) = LOWER(?)",
+                    (target_user,),
+                ).fetchone()
+            if not row:
+                self._send_json({"error": "User not found"}, 404, origin)
+                return
+            if not row[1]:
+                self._send_json({"error": "User has not initialized their sharing key yet (ask them to sign in once)."}, 404, origin)
+                return
+            self._send_json({"success": True, "username": row[0], "public_key_jwk": json.loads(row[1])}, 200, origin)
+            return
+
+        if url.path == "/api/orgs":
+            with get_db() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT o.org_id, o.name, o.owner_username, o.github_repo, o.github_branch, o.vault_etag,
+                           m.role, m.wrapped_org_key_json,
+                           (SELECT COUNT(*) FROM org_members m2 WHERE m2.org_id = o.org_id),
+                           (SELECT COUNT(*) FROM org_files f2 WHERE f2.org_id = o.org_id)
+                    FROM organizations o
+                    JOIN org_members m ON m.org_id = o.org_id
+                    WHERE LOWER(m.username) = LOWER(?)
+                    ORDER BY o.created_at DESC
+                    """,
+                    (username,),
+                ).fetchall()
+            orgs = []
+            for r in rows:
+                orgs.append({
+                    "org_id": r[0],
+                    "name": r[1],
+                    "owner_username": r[2],
+                    "github_repo": r[3] or "",
+                    "github_branch": r[4] or "main",
+                    "storage_backend": "github" if r[3] else "db_fallback",
+                    "vault_etag": r[5] or "",
+                    "role": r[6],
+                    "wrapped_org_key": json.loads(r[7]),
+                    "member_count": int(r[8] or 0),
+                    "file_count": int(r[9] or 0),
+                })
+            self._send_json({"success": True, "organizations": orgs}, 200, origin)
+            return
+
+        parts = [p for p in url.path.split("/") if p]
+        # /api/orgs/<org_id>/members | /vault | /files | /files/<file_id>
+        if len(parts) < 4 or parts[0] != "api" or parts[1] != "orgs":
+            self._send_json({"error": "Not found"}, 404, origin)
+            return
+        org_id = parts[2]
+        sub = parts[3]
+
+        with get_db() as conn:
+            org_info = self._org_get_membership(conn, org_id, username)
+            if not org_info:
+                self._send_json({"error": "Forbidden: not a member of this organization"}, 403, origin)
+                return
+
+            if sub == "members" and len(parts) == 4:
+                m_rows = conn.execute(
+                    "SELECT username, role, added_by, created_at FROM org_members WHERE org_id = ? ORDER BY created_at ASC",
+                    (org_id,),
+                ).fetchall()
+                members = [{"username": r[0], "role": r[1], "added_by": r[2] or "", "created_at": r[3]} for r in m_rows]
+                self._send_json({"success": True, "org_id": org_id, "members": members}, 200, origin)
+                return
+
+            if sub == "vault" and len(parts) == 4:
+                try:
+                    ct, etag = self._org_load_blob(conn, org_info, f"org:{org_id}:vault", "shared-vault.enc")
+                except Exception as e:
+                    self._send_json({"error": f"Failed to load organization vault: {e}"}, 502, origin)
+                    return
+                self._send_json({
+                    "success": True,
+                    "org_id": org_id,
+                    "ciphertext": ct,
+                    "etag": etag or org_info.get("vault_etag") or "",
+                    "storage_backend": "github" if (org_info["github_repo"] and org_info["github_token"]) else "db_fallback",
+                }, 200, origin)
+                return
+
+            if sub == "files" and len(parts) == 4:
+                f_rows = conn.execute(
+                    "SELECT file_id, encrypted_meta_json, storage_backend, size_bytes, uploaded_by, created_at FROM org_files WHERE org_id = ? ORDER BY created_at DESC",
+                    (org_id,),
+                ).fetchall()
+                files = [{
+                    "file_id": r[0],
+                    "encrypted_meta": json.loads(r[1]),
+                    "storage_backend": r[2],
+                    "size_bytes": int(r[3]),
+                    "uploaded_by": r[4],
+                    "created_at": r[5],
+                } for r in f_rows]
+                self._send_json({"success": True, "org_id": org_id, "files": files}, 200, origin)
+                return
+
+            if sub == "files" and len(parts) == 5:
+                file_id = parts[4]
+                f_row = conn.execute(
+                    "SELECT encrypted_meta_json, storage_backend, storage_ref, size_bytes, uploaded_by, created_at FROM org_files WHERE org_id = ? AND file_id = ?",
+                    (org_id, file_id),
+                ).fetchone()
+                if not f_row:
+                    self._send_json({"error": "File not found"}, 404, origin)
+                    return
+                try:
+                    if f_row[1] == "github":
+                        raw_bytes, _ = github_get_raw_file(
+                            org_info["github_token"],
+                            org_info["github_repo"],
+                            org_info.get("github_branch") or "main",
+                            f_row[2],
+                        )
+                        ct_str = raw_bytes.decode("utf-8")
+                    else:
+                        b_row = conn.execute("SELECT ciphertext FROM org_blobs WHERE blob_key = ?", (f_row[2],)).fetchone()
+                        if not b_row:
+                            self._send_json({"error": "Encrypted file blob missing"}, 404, origin)
+                            return
+                        ct_str = b_row[0]
+                except Exception as e:
+                    self._send_json({"error": f"Failed to fetch encrypted file: {e}"}, 502, origin)
+                    return
+                self._send_json({
+                    "success": True,
+                    "file_id": file_id,
+                    "encrypted_meta": json.loads(f_row[0]),
+                    "ciphertext": ct_str,
+                    "size_bytes": int(f_row[3]),
+                    "uploaded_by": f_row[4],
+                    "created_at": f_row[5],
+                }, 200, origin)
+                return
+
+        self._send_json({"error": "Not found"}, 404, origin)
+
+    def _handle_orgs_put(self, url, body, origin):
+        _, username = self._org_require_user(origin)
+        if not username:
+            return
+        parts = [p for p in url.path.split("/") if p]
+        if len(parts) != 4 or parts[0] != "api" or parts[1] != "orgs" or parts[3] != "vault":
+            self._send_json({"error": "Not found"}, 404, origin)
+            return
+        org_id = parts[2]
+        ciphertext = body.get("ciphertext")
+        if not isinstance(ciphertext, str) or not ciphertext or len(ciphertext) > 10 * 1024 * 1024:
+            self._send_json({"error": "Valid encrypted ciphertext payload is required"}, 400, origin)
+            return
+
+        init_db()
+        new_etag = hashlib.sha256(ciphertext.encode("utf-8")).hexdigest()[:24]
+        now = time.time()
+        with get_db() as conn:
+            org_info = self._org_get_membership(conn, org_id, username)
+            if not org_info:
+                self._send_json({"error": "Forbidden: not a member of this organization"}, 403, origin)
+                return
+            if org_info["role"] == "readonly":
+                self._send_json({"error": "Forbidden: read-only members cannot modify shared vault"}, 403, origin)
+                return
+            expected_etag = body.get("if_match")
+            if expected_etag and org_info.get("vault_etag") and expected_etag != org_info["vault_etag"]:
+                self._send_json({"error": "Conflict: organization vault was updated by another member", "etag": org_info["vault_etag"]}, 409, origin)
+                return
+            try:
+                backend = self._org_save_blob(
+                    conn,
+                    org_info,
+                    f"org:{org_id}:vault",
+                    "shared-vault.enc",
+                    ciphertext,
+                    new_etag,
+                    f"Au1Password org shared vault update by {username}",
+                )
+            except Exception as e:
+                self._send_json({"error": f"Failed to store organization vault: {e}"}, 502, origin)
+                return
+            conn.execute("UPDATE organizations SET vault_etag = ?, updated_at = ? WHERE org_id = ?", (new_etag, now, org_id))
+        self._send_json({"success": True, "org_id": org_id, "etag": new_etag, "storage_backend": backend}, 200, origin)
+
+    def _handle_orgs_post(self, url, origin):
+        _, username = self._org_require_user(origin)
+        if not username:
+            return
+        try:
+            body = self._read_json()
+        except self._PayloadTooLargeError as ple:
+            self._send_json({"error": str(ple)}, 413, origin)
+            return
+        except self._BadRequestError as bre:
+            self._send_json({"error": str(bre)}, 400, origin)
+            return
+
+        init_db()
+        if url.path == "/api/users/public-key":
+            jwk = body.get("public_key_jwk")
+            if (
+                not isinstance(jwk, dict)
+                or jwk.get("kty") != "EC"
+                or jwk.get("crv") != "P-256"
+                or not jwk.get("x")
+                or not jwk.get("y")
+                or "d" in jwk
+            ):
+                self._send_json({"error": "Invalid ECDH P-256 public key JWK (private key 'd' must never be sent)"}, 400, origin)
+                return
+            clean_jwk = {"kty": "EC", "crv": "P-256", "x": str(jwk["x"]), "y": str(jwk["y"]), "ext": True}
+            with get_db() as conn:
+                conn.execute(
+                    "UPDATE users SET sharing_public_key_jwk = ? WHERE LOWER(username) = LOWER(?)",
+                    (json.dumps(clean_jwk), username),
+                )
+            self._send_json({"success": True, "username": username}, 200, origin)
+            return
+
+        if url.path == "/api/orgs":
+            name = str(body.get("name") or "").strip()
+            wrapped_key = body.get("wrapped_org_key")
+            use_github = bool(body.get("use_github_repo", True))
+            if not name or len(name) > 80:
+                self._send_json({"error": "Organization name (1–80 chars) is required"}, 400, origin)
+                return
+            if not isinstance(wrapped_key, dict) or not wrapped_key.get("ct") or not wrapped_key.get("epk"):
+                self._send_json({"error": "Valid wrapped_org_key is required"}, 400, origin)
+                return
+
+            org_id = "org_" + secrets.token_hex(8)
+            now = time.time()
+            gh_repo = ""
+            gh_branch = "main"
+            gh_token = ""
+            if use_github:
+                cfg = load_config()
+                owner_gh_token = str(cfg.get("sync", {}).get("github", {}).get("token", "")).strip()
+                if owner_gh_token:
+                    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", name.lower()).strip("-")[:32] or org_id
+                    repo_name = f"au1password-org-{slug}-{org_id[-4:]}"
+                    try:
+                        created = github_create_private_repo(owner_gh_token, repo_name)
+                        gh_repo = created["full_name"]
+                        gh_branch = created.get("default_branch") or "main"
+                        gh_token = owner_gh_token
+                    except Exception as e:
+                        print(f"[Org] GitHub repo auto-create skipped, falling back to encrypted DB: {e}")
+
+            with get_db() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO organizations (org_id, name, owner_username, github_repo, github_branch, github_token, vault_etag, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (org_id, name, username, gh_repo, gh_branch, gh_token, "", now, now),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO org_members (org_id, username, role, wrapped_org_key_json, added_by, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (org_id, username, "owner", json.dumps(wrapped_key), username, now),
+                )
+            self._send_json({
+                "success": True,
+                "org": {
+                    "org_id": org_id,
+                    "name": name,
+                    "owner_username": username,
+                    "github_repo": gh_repo,
+                    "github_branch": gh_branch,
+                    "storage_backend": "github" if gh_repo else "db_fallback",
+                    "role": "owner",
+                    "wrapped_org_key": wrapped_key,
+                    "member_count": 1,
+                    "file_count": 0,
+                },
+            }, 201, origin)
+            return
+
+        parts = [p for p in url.path.split("/") if p]
+        if len(parts) < 4 or parts[0] != "api" or parts[1] != "orgs":
+            self._send_json({"error": "Not found"}, 404, origin)
+            return
+        org_id = parts[2]
+        sub = parts[3]
+
+        with get_db() as conn:
+            org_info = self._org_get_membership(conn, org_id, username)
+            if not org_info:
+                self._send_json({"error": "Forbidden: not a member of this organization"}, 403, origin)
+                return
+
+            if sub == "members" and len(parts) == 4:
+                if org_info["role"] not in ("owner", "admin"):
+                    self._send_json({"error": "Forbidden: only owners or admins can add members"}, 403, origin)
+                    return
+                member_user = str(body.get("username") or "").strip()
+                role = str(body.get("role") or "member").strip().lower()
+                wrapped_key = body.get("wrapped_org_key")
+                if not member_user or role not in ("admin", "member", "readonly"):
+                    self._send_json({"error": "Valid username and role (admin/member/readonly) required"}, 400, origin)
+                    return
+                if not isinstance(wrapped_key, dict) or not wrapped_key.get("ct") or not wrapped_key.get("epk"):
+                    self._send_json({"error": "Valid wrapped_org_key is required"}, 400, origin)
+                    return
+                u_row = conn.execute("SELECT username FROM users WHERE LOWER(username) = LOWER(?)", (member_user,)).fetchone()
+                if not u_row:
+                    self._send_json({"error": "Target user does not exist"}, 404, origin)
+                    return
+                canonical_user = u_row[0]
+                now = time.time()
+                if conn.is_pg:
+                    conn.execute(
+                        """
+                        INSERT INTO org_members (org_id, username, role, wrapped_org_key_json, added_by, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (org_id, username) DO UPDATE SET
+                            role = EXCLUDED.role,
+                            wrapped_org_key_json = EXCLUDED.wrapped_org_key_json,
+                            added_by = EXCLUDED.added_by
+                        """,
+                        (org_id, canonical_user, role, json.dumps(wrapped_key), username, now),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO org_members (org_id, username, role, wrapped_org_key_json, added_by, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                        (org_id, canonical_user, role, json.dumps(wrapped_key), username, now),
+                    )
+                self._send_json({"success": True, "username": canonical_user, "role": role}, 200, origin)
+                return
+
+            if sub == "members" and len(parts) == 5 and parts[4] == "remove":
+                if org_info["role"] not in ("owner", "admin"):
+                    self._send_json({"error": "Forbidden: only owners or admins can remove members"}, 403, origin)
+                    return
+                target_user = str(body.get("username") or "").strip()
+                if not target_user:
+                    self._send_json({"error": "username is required"}, 400, origin)
+                    return
+                if target_user.lower() == org_info["owner_username"].lower():
+                    self._send_json({"error": "Cannot remove organization owner"}, 400, origin)
+                    return
+                conn.execute(
+                    "DELETE FROM org_members WHERE org_id = ? AND LOWER(username) = LOWER(?)",
+                    (org_id, target_user),
+                )
+                self._send_json({"success": True, "removed": target_user}, 200, origin)
+                return
+
+            if sub == "files" and len(parts) == 4:
+                if org_info["role"] == "readonly":
+                    self._send_json({"error": "Forbidden: read-only members cannot upload files"}, 403, origin)
+                    return
+                enc_meta = body.get("encrypted_meta")
+                ciphertext = body.get("ciphertext")
+                size_bytes = int(body.get("size_bytes") or 0)
+                if not isinstance(enc_meta, dict) or not enc_meta.get("ct") or not isinstance(ciphertext, str) or not ciphertext:
+                    self._send_json({"error": "Valid encrypted_meta and ciphertext are required"}, 400, origin)
+                    return
+                if len(ciphertext) > 15 * 1024 * 1024:
+                    self._send_json({"error": "Encrypted file exceeds 15MB limit"}, 413, origin)
+                    return
+                file_id = "orgf_" + secrets.token_hex(8)
+                file_path = f"files/{file_id}.enc"
+                blob_key = f"org:{org_id}:file:{file_id}"
+                now = time.time()
+                try:
+                    backend = self._org_save_blob(
+                        conn,
+                        org_info,
+                        blob_key,
+                        file_path,
+                        ciphertext,
+                        file_id,
+                        f"Au1Password org file upload {file_id} by {username}",
+                    )
+                except Exception as e:
+                    self._send_json({"error": f"Failed to relay encrypted file: {e}"}, 502, origin)
+                    return
+                storage_ref = file_path if backend == "github" else blob_key
+                conn.execute(
+                    """
+                    INSERT INTO org_files (file_id, org_id, encrypted_meta_json, storage_backend, storage_ref, size_bytes, uploaded_by, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (file_id, org_id, json.dumps(enc_meta), backend, storage_ref, size_bytes, username, now),
+                )
+                self._send_json({
+                    "success": True,
+                    "file": {
+                        "file_id": file_id,
+                        "encrypted_meta": enc_meta,
+                        "storage_backend": backend,
+                        "size_bytes": size_bytes,
+                        "uploaded_by": username,
+                        "created_at": now,
+                    },
+                }, 201, origin)
+                return
+
+            if sub == "files" and len(parts) == 6 and parts[5] == "delete":
+                file_id = parts[4]
+                f_row = conn.execute(
+                    "SELECT storage_backend, storage_ref, uploaded_by FROM org_files WHERE org_id = ? AND file_id = ?",
+                    (org_id, file_id),
+                ).fetchone()
+                if not f_row:
+                    self._send_json({"error": "File not found"}, 404, origin)
+                    return
+                if org_info["role"] not in ("owner", "admin") and (f_row[2] or "").lower() != username.lower():
+                    self._send_json({"error": "Forbidden: cannot delete another member's file"}, 403, origin)
+                    return
+                if f_row[0] == "github":
+                    github_delete_raw_file(
+                        org_info["github_token"],
+                        org_info["github_repo"],
+                        org_info.get("github_branch") or "main",
+                        f_row[1],
+                        f"Au1Password delete org file {file_id} by {username}",
+                    )
+                else:
+                    conn.execute("DELETE FROM org_blobs WHERE blob_key = ?", (f_row[1],))
+                conn.execute("DELETE FROM org_files WHERE org_id = ? AND file_id = ?", (org_id, file_id))
+                self._send_json({"success": True, "deleted": file_id}, 200, origin)
+                return
+
+        self._send_json({"error": "Not found"}, 404, origin)
+
     def do_GET(self):
         valid, origin = self._validate_origin_and_host()
         if not valid:
@@ -4975,6 +5607,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self.end_headers()
 
 
+        elif url.path == "/api/users/public-key" or url.path == "/api/orgs" or url.path.startswith("/api/orgs/"):
+            self._handle_orgs_get(url, params, origin)
+
         elif url.path == "/" or url.path == "/index.html":
             html_path = APP_DIR / "index.html"
             with open(html_path, "rb") as f:
@@ -5010,6 +5645,8 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self._handle_recovery_put(body, origin)
             elif url.path == "/api/vault/blob":
                 self._handle_put_vault_blob(body, origin)
+            elif url.path.startswith("/api/orgs/"):
+                self._handle_orgs_put(url, body, origin)
             else:
                 self.send_response(404)
                 self.end_headers()
@@ -5528,6 +6165,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 "auth_url": f"https://github.com/login/oauth/authorize?{qs}",
                 "callback_url": callback_url
             }, 200, origin)
+
+        elif url.path == "/api/users/public-key" or url.path == "/api/orgs" or url.path.startswith("/api/orgs/"):
+            self._handle_orgs_post(url, origin)
 
         elif url.path == "/api/sync/github/create-repo":
             if not self._validate_session_token():
