@@ -157,7 +157,170 @@ current_session = {
 
 # Multi-User Database & Active Sessions Store
 DB_PATH = DEFAULT_DATA_DIR / "au1password.db"
-active_sessions = {}
+DEFAULT_PERSISTENT_SESSION_TTL = 7 * 86400  # 7 days
+
+
+class PersistentSessionDict(dict):
+    """RAM-backed session cache persisted to PostgreSQL/SQLite `user_sessions`.
+
+    Stores only SHA-256(token) + metadata (username, account_id, zk_only, timestamps);
+    never stores plaintext passwords, vault keys, or raw bearer tokens in the DB.
+    """
+
+    @staticmethod
+    def _hash_token(token: str) -> str:
+        return hashlib.sha256(str(token).encode("utf-8")).hexdigest()
+
+    def _persist_session(self, token: str, sess: dict) -> None:
+        if not token or not isinstance(sess, dict) or not sess.get("unlocked"):
+            return
+        now = time.time()
+        created_at = float(sess.get("token_created_at") or now)
+        expires_at = float(sess.get("expires_at") or (created_at + DEFAULT_PERSISTENT_SESSION_TTL))
+        token_hash = self._hash_token(token)
+        username = sess.get("username")
+        account_id = sess.get("account_id")
+        zk_only = 1 if sess.get("zk_only") else 0
+        try:
+            init_db()
+            with get_db() as conn:
+                if conn.is_pg:
+                    conn.execute(
+                        """
+                        INSERT INTO user_sessions (token_hash, username, account_id, zk_only, created_at, expires_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (token_hash) DO UPDATE SET
+                            username = EXCLUDED.username,
+                            account_id = EXCLUDED.account_id,
+                            zk_only = EXCLUDED.zk_only,
+                            created_at = EXCLUDED.created_at,
+                            expires_at = EXCLUDED.expires_at
+                        """,
+                        (token_hash, username, account_id, zk_only, created_at, expires_at),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO user_sessions (token_hash, username, account_id, zk_only, created_at, expires_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (token_hash, username, account_id, zk_only, created_at, expires_at),
+                    )
+        except Exception:
+            pass
+
+    def _load_from_db(self, token: str):
+        if not token or not isinstance(token, str):
+            return None
+        token_hash = self._hash_token(token)
+        now = time.time()
+        try:
+            init_db()
+            with get_db() as conn:
+                cursor = conn.execute(
+                    "SELECT username, account_id, zk_only, created_at, expires_at FROM user_sessions WHERE token_hash = ?",
+                    (token_hash,),
+                )
+                row = cursor.fetchone()
+                if not row:
+                    return None
+                username, account_id, zk_only, created_at, expires_at = row
+                if expires_at is not None and now > float(expires_at):
+                    conn.execute("DELETE FROM user_sessions WHERE token_hash = ?", (token_hash,))
+                    return None
+                sess = {
+                    "unlocked": True,
+                    "username": username,
+                    "account_id": account_id,
+                    "zk_only": bool(zk_only),
+                    "derived_key": None,
+                    "salt": None,
+                    "vault": None,
+                    "session_token": token,
+                    "token_created_at": float(created_at),
+                    "expires_at": float(expires_at),
+                }
+                super().__setitem__(token, sess)
+                return sess
+        except Exception:
+            return None
+
+    def _delete_from_db(self, token: str) -> None:
+        if not token or not isinstance(token, str):
+            return
+        try:
+            init_db()
+            with get_db() as conn:
+                conn.execute("DELETE FROM user_sessions WHERE token_hash = ?", (self._hash_token(token),))
+        except Exception:
+            pass
+
+    def __setitem__(self, token, sess):
+        super().__setitem__(token, sess)
+        self._persist_session(token, sess)
+
+    def __contains__(self, token):
+        if super().__contains__(token):
+            return True
+        return self._load_from_db(token) is not None
+
+    def get(self, token, default=None):
+        if super().__contains__(token):
+            return super().__getitem__(token)
+        loaded = self._load_from_db(token)
+        return loaded if loaded is not None else default
+
+    def __getitem__(self, token):
+        if super().__contains__(token):
+            return super().__getitem__(token)
+        loaded = self._load_from_db(token)
+        if loaded is not None:
+            return loaded
+        raise KeyError(token)
+
+    def __delitem__(self, token):
+        if super().__contains__(token):
+            super().__delitem__(token)
+        self._delete_from_db(token)
+
+    def pop(self, token, *args):
+        existed = super().__contains__(token)
+        val = super().pop(token, *args) if existed else (args[0] if args else None)
+        self._delete_from_db(token)
+        if not existed and not args:
+            raise KeyError(token)
+        return val
+
+    def clear(self):
+        super().clear()
+        try:
+            init_db()
+            with get_db() as conn:
+                conn.execute("DELETE FROM user_sessions")
+        except Exception:
+            pass
+
+    def purge_account(self, account_id=None, username=None):
+        try:
+            init_db()
+            with get_db() as conn:
+                if account_id:
+                    conn.execute("DELETE FROM user_sessions WHERE account_id = ?", (account_id,))
+                if username:
+                    conn.execute("DELETE FROM user_sessions WHERE LOWER(username) = LOWER(?)", (username,))
+        except Exception:
+            pass
+
+    def prune_expired(self, now: float) -> None:
+        try:
+            init_db()
+            with get_db() as conn:
+                conn.execute("DELETE FROM user_sessions WHERE expires_at < ?", (now,))
+        except Exception:
+            pass
+
+
+active_sessions = PersistentSessionDict()
 temp_2fa_sessions = {}
 temp_2fa_setups = {}
 oauth_states = {}
@@ -286,6 +449,16 @@ def init_db(force=False):
                     )
                 """)
                 conn.execute("""
+                    CREATE TABLE IF NOT EXISTS user_sessions (
+                        token_hash VARCHAR(64) PRIMARY KEY,
+                        username VARCHAR(255),
+                        account_id TEXT,
+                        zk_only INTEGER NOT NULL DEFAULT 1,
+                        created_at DOUBLE PRECISION NOT NULL,
+                        expires_at DOUBLE PRECISION NOT NULL
+                    )
+                """)
+                conn.execute("""
                     CREATE TABLE IF NOT EXISTS ephemeral_sends (
                         send_id VARCHAR(64) PRIMARY KEY,
                         ciphertext TEXT NOT NULL,
@@ -342,6 +515,16 @@ def init_db(force=False):
                         totp_enabled INTEGER DEFAULT 0,
                         auth_salt TEXT,
                         auth_verifier TEXT
+                    )
+                """)
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS user_sessions (
+                        token_hash TEXT PRIMARY KEY,
+                        username TEXT,
+                        account_id TEXT,
+                        zk_only INTEGER NOT NULL DEFAULT 1,
+                        created_at REAL NOT NULL,
+                        expires_at REAL NOT NULL
                     )
                 """)
                 conn.execute("""
@@ -513,11 +696,12 @@ def prune_expired_sessions():
             oauth_states.pop(k, None)
         expired_sess = [
             k for k, v in active_sessions.items()
-            if (now - v.get("token_created_at", now) > 86400)
-            or (v.get("expires_at") is not None and now > v["expires_at"])
+            if (v.get("expires_at") is not None and now > v["expires_at"])
+            or (v.get("expires_at") is None and now - v.get("token_created_at", now) > DEFAULT_PERSISTENT_SESSION_TTL)
         ]
         for k in expired_sess:
             active_sessions.pop(k, None)
+        active_sessions.prune_expired(now)
         expired_recovery = [k for k, v in recovery_sessions.items() if v.get("expires_at", 0) < now]
         for k in expired_recovery:
             recovery_sessions.pop(k, None)
@@ -3135,6 +3319,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             for session_token, session in list(active_sessions.items()):
                 if session.get("account_id") == account_id or (username and session.get("username") == username):
                     active_sessions.pop(session_token, None)
+            active_sessions.purge_account(account_id=account_id, username=username)
             for temp_token, session in list(temp_2fa_sessions.items()):
                 if session.get("account_id") == account_id or (username and session.get("username") == username):
                     temp_2fa_sessions.pop(temp_token, None)
