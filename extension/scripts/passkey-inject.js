@@ -13,9 +13,23 @@
 
   const CHANNEL_REQ = "AU1_WEBAUTHN_REQUEST";
   const CHANNEL_RES = "AU1_WEBAUTHN_RESPONSE";
+  const CHANNEL_PING = "AU1_WEBAUTHN_BRIDGE_PING";
+  const CHANNEL_READY = "AU1_WEBAUTHN_BRIDGE_READY";
   const REQUEST_TIMEOUT_MS = 180_000;
+  const BRIDGE_WAIT_MS = 4_000;
 
   const pending = new Map();
+  let bridgeReady = false;
+  const queuedMessages = [];
+
+  function flushQueuedMessages() {
+    while (queuedMessages.length > 0) {
+      const item = queuedMessages.shift();
+      if (!pending.has(item.requestId)) continue;
+      clearTimeout(item.waitTimer);
+      window.postMessage(item.msg, window.location.origin);
+    }
+  }
 
   function toB64Url(buf) {
     if (!buf) return "";
@@ -180,13 +194,24 @@
   window.addEventListener("message", (event) => {
     if (event.source !== window) return;
     const msg = event.data;
-    if (!msg || msg.type !== CHANNEL_RES || typeof msg.requestId !== "string") return;
+    if (!msg) return;
+    if (msg.type === CHANNEL_READY) {
+      bridgeReady = true;
+      flushQueuedMessages();
+      return;
+    }
+    if (msg.type !== CHANNEL_RES || typeof msg.requestId !== "string") return;
     const entry = pending.get(msg.requestId);
     if (!entry) return;
     pending.delete(msg.requestId);
     clearTimeout(entry.timer);
     entry.resolve(msg);
   });
+
+  // Ping isolated bridge in case it already loaded
+  try {
+    window.postMessage({ type: CHANNEL_PING }, window.location.origin);
+  } catch (_) {}
 
   function sendBridgeRequest(method, payload, signal) {
     return new Promise((resolve, reject) => {
@@ -217,12 +242,29 @@
         }
       });
 
-      window.postMessage({
+      const wireMsg = {
         type: CHANNEL_REQ,
         requestId,
         method,
         payload
-      }, window.location.origin);
+      };
+
+      if (bridgeReady) {
+        window.postMessage(wireMsg, window.location.origin);
+      } else {
+        const waitTimer = setTimeout(() => {
+          if (!bridgeReady && pending.has(requestId)) {
+            const entry = pending.get(requestId);
+            pending.delete(requestId);
+            clearTimeout(entry.timer);
+            entry.resolve({ fallback: true });
+          }
+        }, BRIDGE_WAIT_MS);
+        queuedMessages.push({ requestId, msg: wireMsg, waitTimer });
+        try {
+          window.postMessage({ type: CHANNEL_PING }, window.location.origin);
+        } catch (_) {}
+      }
     });
   }
 

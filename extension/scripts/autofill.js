@@ -1756,7 +1756,15 @@
   // -------------------------------------------------------------------------
   const WEBAUTHN_REQ_TYPE = "AU1_WEBAUTHN_REQUEST";
   const WEBAUTHN_RES_TYPE = "AU1_WEBAUTHN_RESPONSE";
+  const WEBAUTHN_PING_TYPE = "AU1_WEBAUTHN_BRIDGE_PING";
+  const WEBAUTHN_READY_TYPE = "AU1_WEBAUTHN_BRIDGE_READY";
   let activePasskeyModal = null;
+
+  function announceWebAuthnBridgeReady() {
+    try {
+      window.postMessage({ type: WEBAUTHN_READY_TYPE }, window.location.origin);
+    } catch (_) {}
+  }
 
   function closePasskeyModal() {
     if (activePasskeyModal) {
@@ -2086,7 +2094,12 @@
   window.addEventListener("message", (event) => {
     if (event.source !== window) return;
     const msg = event.data;
-    if (!msg || msg.type !== WEBAUTHN_REQ_TYPE || typeof msg.requestId !== "string") return;
+    if (!msg) return;
+    if (msg.type === WEBAUTHN_PING_TYPE) {
+      announceWebAuthnBridgeReady();
+      return;
+    }
+    if (msg.type !== WEBAUTHN_REQ_TYPE || typeof msg.requestId !== "string") return;
     if (!extSettings.enablePasskeys || !window.chrome?.runtime?.id) {
       postWebAuthnResponse(msg.requestId, { fallback: true });
       return;
@@ -2100,6 +2113,7 @@
     }
   });
 
+  announceWebAuthnBridgeReady();
   syncAutofillPreferences();
 
   if (document.readyState === "loading") {

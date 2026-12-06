@@ -2831,7 +2831,7 @@ async function handleWebAuthnCreate(request, sender) {
     updated_at: nowSec
   };
 
-  await commitVaultMutation(await resolveServerUrl(), (vault) => applyItemSave(vault, itemToSave).vault);
+  await commitVaultMutation(await getServerUrl(), (vault) => applyItemSave(vault, itemToSave).vault);
 
   return {
     success: true,
@@ -2953,7 +2953,7 @@ async function handleWebAuthnGet(request, sender) {
     passkey: { ...pk, signCount: nextSignCount },
     updated_at: Math.floor(Date.now() / 1000)
   };
-  commitVaultMutation(await resolveServerUrl(), (vault) => applyItemSave(vault, updatedItem).vault).catch(() => {});
+  commitVaultMutation(await getServerUrl(), (vault) => applyItemSave(vault, updatedItem).vault).catch(() => {});
 
   return {
     success: true,
