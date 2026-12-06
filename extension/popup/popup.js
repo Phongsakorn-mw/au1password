@@ -2617,6 +2617,7 @@ function handlePinUnlock(e) {
 function setExtensionLockedState(locked) {
   popupVaultLocked = Boolean(locked);
   vaultStateVersion += 1;
+  document.body.classList.remove("vault-booting");
 
   if (locked) {
     allItems = [];

@@ -2747,22 +2747,16 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
         if (localSession) {
           setLockBadge(false);
-          let serverMeta = {};
-          try {
-            const res = await fetchWithTimeout(`${serverUrl}/api/vault/status`, {
-              headers: await getAuthHeaders()
-            });
-            if (res.ok) serverMeta = await readJsonSafe(res);
-          } catch (e) {
-            serverMeta = { offline: true };
-          }
+          const sessionMeta = await sessionGet(["lastServerMeta"]);
+          const cachedMeta = sessionMeta.lastServerMeta?.serverUrl === serverUrl ? sessionMeta.lastServerMeta : {};
           sendResponse({
             success: true,
             data: {
-              ...serverMeta,
+              ...cachedMeta,
+              exists: cachedMeta.exists ?? true,
               unlocked: true,
               username: localSession.username || undefined,
-              account_id: localSession.accountId || serverMeta.account_id || undefined,
+              account_id: localSession.accountId || undefined,
               lastLockReason: null,
               extSettings,
               pinConfigured: pinMeta.pinConfigured,
@@ -2776,12 +2770,46 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           return;
         }
 
+        if (pinMeta.pinUnlockAvailable) {
+          setLockBadge(true);
+          const sessionMeta = await sessionGet(["lastUsername", "vaultAccountId", "lastServerMeta"]);
+          const cachedMeta = sessionMeta.lastServerMeta?.serverUrl === serverUrl ? sessionMeta.lastServerMeta : {};
+          sendResponse({
+            success: true,
+            data: {
+              ...cachedMeta,
+              exists: cachedMeta.exists ?? true,
+              unlocked: false,
+              username: sessionMeta.lastUsername || undefined,
+              account_id: sessionMeta.vaultAccountId || undefined,
+              lastLockReason: pinMeta.lastLockReason,
+              extSettings,
+              pinConfigured: true,
+              pinUnlockAvailable: true
+            },
+            extSettings,
+            pinConfigured: true,
+            pinUnlockAvailable: true,
+            serverUrl
+          });
+          return;
+        }
+
         let serverData = {};
         try {
           const res = await fetchWithTimeout(`${serverUrl}/api/vault/status`, {
             headers: await getAuthHeaders()
           });
           serverData = await readJsonSafe(res);
+          await sessionSet({
+            lastServerMeta: {
+              serverUrl,
+              exists: serverData.exists,
+              mode: serverData.mode,
+              zk_supported: serverData.zk_supported,
+              user_count: serverData.user_count
+            }
+          });
         } catch (err) {
           if (!pinMeta.pinUnlockAvailable) throw err;
           serverData = { offline: true };

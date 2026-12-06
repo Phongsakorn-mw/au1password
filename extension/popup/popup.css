@@ -1082,6 +1082,13 @@ body.vault-locked {
   overflow-y: auto !important;
   overflow-x: hidden !important;
 }
+body.vault-booting #popupUnlockForm,
+body.vault-booting #pinUnlockBox,
+body.vault-booting .locked-icon-wrapper,
+body.vault-booting #unlockTitle,
+body.vault-booting #unlockSubtitle {
+  display: none !important;
+}
 body.vault-locked .popup-tabs,
 body.vault-locked .tab-content,
 body.vault-locked .item-edit-drawer,
