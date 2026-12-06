@@ -2316,169 +2316,22 @@
 
         <div style="background: var(--bg-elevated); border: 1px solid var(--surface-border); border-radius: var(--radius-sm); padding: 14px;">
           <div style="display:flex; justify-content:space-between; align-items:center;">
-            <div style="font-size: 11px; font-weight: 700; color: var(--cyan); text-transform: uppercase;" id="syncHubActiveCloudTitle">Active Cloud: Google Drive</div>
+            <div style="font-size: 11px; font-weight: 700; color: var(--cyan); text-transform: uppercase;" id="syncHubActiveCloudTitle">GitHub Cloud</div>
             <span class="audit-pill" id="syncHubActivePill" style="background:rgba(59,130,246,0.2); color:#60a5fa;" data-i18n="sync_active_pill">Active</span>
           </div>
-          <div style="font-size: 15px; font-weight: 700; margin: 4px 0;" id="syncHubCloudStatus" data-i18n="sync_connected_lbl">Connected</div>
+          <div style="font-size: 15px; font-weight: 700; margin: 4px 0;" id="syncHubCloudStatus" data-i18n="not_connected">Not Connected</div>
           <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 10px;" id="syncHubCloudMtime" data-i18n="sync_cloud_synced_lbl">Cloud: Synced</div>
           <button class="btn-secondary" style="width: 100%; justify-content: center; font-size: 11.5px; padding: 6px;" onclick="triggerPullSync()" data-i18n="sync_pull_cloud_btn">Pull from Cloud</button>
         </div>
       </div>
 
-      <!-- Cloud Provider Sub-tabs -->
-      <div>
-        <div style="font-size: 12px; font-weight: 700; color: var(--text-main); margin-bottom: 8px;" data-i18n="select_cloud">Select Cloud Storage Destination</div>
-        <div style="display: flex; gap: 6px; border-bottom: 1px solid var(--surface-border); padding-bottom: 8px; flex-wrap: wrap;">
-          <button class="btn-audit-tab active" id="tabSyncGdriveBtn" onclick="switchSyncProviderTab('gdrive')">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>
-            <span>Google Drive</span>
-          </button>
-          <button class="btn-audit-tab" id="tabSyncGithubBtn" onclick="switchSyncProviderTab('github')">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></svg>
-            <span>GitHub (Repo/Gist)</span>
-          </button>
-          <button class="btn-audit-tab" id="tabSyncGitlabBtn" onclick="switchSyncProviderTab('gitlab')">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22.65 14.39L12 22.13 1.35 14.39a.84.84 0 0 1-.3-.94l1.22-3.78 2.44-7.51A.42.42 0 0 1 4.82 2a.43.43 0 0 1 .58 0 .42.42 0 0 1 .11.18l2.44 7.49h8.1l2.44-7.51A.42.42 0 0 1 18.6 2a.43.43 0 0 1 .58 0 .42.42 0 0 1 .11.18l2.44 7.51L23 13.45a.84.84 0 0 1-.35.94z"/></svg>
-            <span>GitLab</span>
-          </button>
-          <button class="btn-audit-tab" id="tabSyncSafehostBtn" onclick="switchSyncProviderTab('safehost')">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"/><rect x="2" y="14" width="20" height="8" rx="2" ry="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
-            <span>SafeHost (WebDAV)</span>
-          </button>
-        </div>
-      </div>
-
-      <!-- PANEL 1: Google Drive -->
-      <div id="panelSyncGdrive" class="sync-provider-panel">
-        <div style="background: var(--bg-elevated); border: 1px solid var(--surface-border); border-radius: var(--radius-sm); padding: 12px 14px; margin-bottom: 10px;">
-          <div style="display: flex; justify-content: space-between; align-items: center;">
-            <div>
-              <div style="font-size: 12px; font-weight: 600;" data-i18n="sync_google_acct">Google Account</div>
-              <div style="font-size: 11px; color: var(--accent);" id="syncHubAccountEmail">Connecting…</div>
-            </div>
-            <div style="display: flex; gap: 6px;">
-              <button class="btn-secondary" style="font-size: 11px; padding: 4px 8px;" onclick="reauthGoogleDrive()" data-i18n="sync_reconnect_btn">Re-Connect / Switch</button>
-              <button class="btn-secondary" style="font-size: 11px; padding: 4px 8px; color: var(--rose);" onclick="disconnectGoogleDrive()" data-i18n="sync_disconnect_btn">Disconnect</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="form-group">
-          <label class="form-label" data-i18n="sync_gdrive_space">Google Drive Storage Space</label>
-          <select class="form-select" id="syncTargetFolderSelect" onchange="saveSyncOptions()">
-            <option value="appDataFolder" data-i18n="sync_gdrive_appdata">Hidden AppData (Private, No Drive clutter, Recommended)</option>
-            <option value="MyDrive" data-i18n="sync_gdrive_mydrive">Root Google Drive (Visible file 'au1password-vault.enc' in MyDrive)</option>
-          </select>
-        </div>
-        <button class="btn-secondary" style="font-size: 11.5px; width: 100%; margin-top: 8px; justify-content: center;" onclick="setActiveSyncProvider('gdrive')" data-i18n="sync_gdrive_set_active">★ Set Google Drive as Active Provider</button>
-      </div>
-
-      <!-- PANEL 2: GitHub -->
-      <div id="panelSyncGithub" class="sync-provider-panel" style="display: none; flex-direction: column; gap: 10px;">
-        <div id="ghOauthBanner" style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-radius: 8px; background: rgba(59, 130, 246, 0.08); border: 1px solid rgba(59, 130, 246, 0.28);">
-          <div id="ghOauthBannerDesc" style="font-size: 11.5px; color: var(--text-muted);" data-i18n="sync_gh_oauth_desc">1-click GitHub login: authorize &amp; auto-create a private vault repo.</div>
-          <button type="button" class="btn-primary" id="btnConnectGithubOAuth" style="white-space: nowrap; font-size: 11.5px; padding: 7px 12px;" onclick="startGithubOAuth()" data-i18n="sync_gh_oauth_btn">Connect with GitHub</button>
+      <!-- GitHub Cloud Sync (1-Click OAuth Only) -->
+      <div id="panelSyncGithub" class="sync-provider-panel" style="display: flex; flex-direction: column; gap: 10px;">
+        <div id="ghOauthBanner" style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 14px; border-radius: 8px; background: rgba(59, 130, 246, 0.08); border: 1px solid rgba(59, 130, 246, 0.28);">
+          <div id="ghOauthBannerDesc" style="font-size: 12px; color: var(--text-muted);" data-i18n="sync_gh_oauth_desc">1-click GitHub login: authorize &amp; auto-create a private vault repo.</div>
+          <button type="button" class="btn-primary" id="btnConnectGithubOAuth" style="white-space: nowrap; font-size: 12px; padding: 8px 14px;" onclick="startGithubOAuth()" data-i18n="sync_gh_oauth_btn">Connect with GitHub</button>
         </div>
         <div id="ghOauthHintBox" style="display: none; font-size: 11px; color: #fbbf24; background: rgba(251, 191, 36, 0.08); border: 1px solid rgba(251, 191, 36, 0.3); border-radius: 6px; padding: 8px 10px; line-height: 1.45;"></div>
-        <div style="display: flex; gap: 10px;">
-          <div class="form-group" style="flex: 1;">
-            <label class="form-label" data-i18n="sync_dest_type">Destination Type</label>
-            <select class="form-select" id="ghTargetTypeSelect" onchange="toggleGithubTypeInputs()">
-              <option value="repo" data-i18n="sync_gh_repo_opt">Private Repository</option>
-              <option value="gist" data-i18n="sync_gh_gist_opt">Private Secret Gist</option>
-            </select>
-          </div>
-          <div class="form-group" style="flex: 1;">
-            <label class="form-label" data-i18n="sync_branch_name">Branch Name</label>
-            <input type="text" class="form-input" id="ghBranchInput" value="main" placeholder="main">
-          </div>
-        </div>
-
-        <div class="form-group" id="ghRepoGroup">
-          <label class="form-label" data-i18n="sync_repo_label">Repository (owner/repo)</label>
-          <div style="display: flex; gap: 6px;">
-            <input type="text" class="form-input" id="ghRepoInput" style="flex: 1;" placeholder="e.g. username/au1password-vault">
-            <button type="button" class="btn-secondary" id="btnAutoCreateGhRepo" style="white-space: nowrap; font-size: 11px; padding: 0 10px;" onclick="autoCreateGithubRepo()" data-i18n="sync_gh_auto_create_repo">+ Auto-Create Private Repo</button>
-          </div>
-        </div>
-
-        <div class="form-group" id="ghGistGroup" style="display: none;">
-          <label class="form-label" data-i18n="sync_gist_label">Gist ID (leave empty to auto-create)</label>
-          <input type="text" class="form-input" id="ghGistInput" placeholder="e.g. 8f4b238910...">
-        </div>
-
-        <div class="form-group">
-          <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 4px;">
-            <label class="form-label" style="margin: 0;" data-i18n="sync_gh_pat_label">Personal Access Token (PAT with repo or gist scope)</label>
-            <a href="https://github.com/settings/tokens/new?description=Au1Password+Vault+Sync&scopes=repo,gist" target="_blank" rel="noopener noreferrer" style="font-size: 11px; color: #60a5fa; text-decoration: none; white-space: nowrap;" data-i18n="sync_gh_create_pat_link">Authorize &amp; Generate PAT ↗</a>
-          </div>
-          <input type="password" class="form-input" id="ghTokenInput" placeholder="ghp_xxxxxxxxxxxxxxxxxxxx">
-        </div>
-
-        <div style="display: flex; gap: 8px; margin-top: 4px;">
-          <button class="btn-secondary" style="flex: 1; font-size: 11.5px; justify-content: center;" onclick="testSyncProvider('github')" data-i18n="test_conn">Test Connection</button>
-          <button class="btn-secondary" style="flex: 1; font-size: 11.5px; justify-content: center;" onclick="saveSyncProviderConfig('github')" data-i18n="sync_save_gh">Save GitHub Config</button>
-          <button class="btn-primary" style="flex: 1.2; font-size: 11.5px; justify-content: center;" onclick="setActiveSyncProvider('github')" data-i18n="set_active">★ Set Active</button>
-        </div>
-      </div>
-
-      <!-- PANEL 3: GitLab -->
-      <div id="panelSyncGitlab" class="sync-provider-panel" style="display: none; flex-direction: column; gap: 10px;">
-        <div style="display: flex; gap: 10px;">
-          <div class="form-group" style="flex: 1.5;">
-            <label class="form-label" data-i18n="sync_gl_url_label">GitLab Server URL</label>
-            <input type="text" class="form-input" id="glServerInput" value="https://gitlab.com" placeholder="https://gitlab.com">
-          </div>
-          <div class="form-group" style="flex: 1;">
-            <label class="form-label" data-i18n="sync_gl_branch_label">Branch</label>
-            <input type="text" class="form-input" id="glBranchInput" value="main" placeholder="main">
-          </div>
-        </div>
-
-        <div class="form-group">
-          <label class="form-label" data-i18n="sync_gl_proj_label">Project ID or URL-encoded Path</label>
-          <input type="text" class="form-input" id="glProjectInput" placeholder="e.g. 12345678 or mygroup/myproject">
-        </div>
-
-        <div class="form-group">
-          <label class="form-label" data-i18n="sync_gl_pat_label">Personal / Project Access Token (api / write_repository)</label>
-          <input type="password" class="form-input" id="glTokenInput" placeholder="glpat-xxxxxxxxxxxxxxxxxxxx">
-        </div>
-
-        <div style="display: flex; gap: 8px; margin-top: 4px;">
-          <button class="btn-secondary" style="flex: 1; font-size: 11.5px; justify-content: center;" onclick="testSyncProvider('gitlab')" data-i18n="test_conn">Test Connection</button>
-          <button class="btn-secondary" style="flex: 1; font-size: 11.5px; justify-content: center;" onclick="saveSyncProviderConfig('gitlab')" data-i18n="sync_save_gl">Save GitLab Config</button>
-          <button class="btn-primary" style="flex: 1.2; font-size: 11.5px; justify-content: center;" onclick="setActiveSyncProvider('gitlab')" data-i18n="set_active">★ Set Active</button>
-        </div>
-      </div>
-
-      <!-- PANEL 4: SafeHost / WebDAV / HTTPS -->
-      <div id="panelSyncSafehost" class="sync-provider-panel" style="display: none; flex-direction: column; gap: 10px;">
-        <div class="form-group">
-          <label class="form-label" data-i18n="sync_sh_url_label">SafeHost Endpoint / WebDAV URL</label>
-          <input type="text" class="form-input" id="shEndpointInput" placeholder="https://safehost.example.com/api/v1/vault or WebDAV URL">
-        </div>
-
-        <div style="display: flex; gap: 10px;">
-          <div class="form-group" style="flex: 1;">
-            <label class="form-label" data-i18n="sync_sh_auth_label">Auth Header Type</label>
-            <select class="form-select" id="shAuthTypeSelect">
-              <option value="bearer" data-i18n="sync_sh_bearer">Bearer Token (Authorization: Bearer ...)</option>
-              <option value="basic" data-i18n="sync_sh_basic">Basic Auth (Base64 user:pass)</option>
-              <option value="header" data-i18n="sync_sh_header">Custom Header (X-SafeHost-Key)</option>
-            </select>
-          </div>
-          <div class="form-group" style="flex: 1.5;">
-            <label class="form-label" data-i18n="sync_sh_token_label">API Key / Secret Token</label>
-            <input type="password" class="form-input" id="shTokenInput" placeholder="Secret Key / Access Token">
-          </div>
-        </div>
-
-        <div style="display: flex; gap: 8px; margin-top: 4px;">
-          <button class="btn-secondary" style="flex: 1; font-size: 11.5px; justify-content: center;" onclick="testSyncProvider('safehost')" data-i18n="sync_sh_test_btn">Test Endpoint</button>
-          <button class="btn-secondary" style="flex: 1; font-size: 11.5px; justify-content: center;" onclick="saveSyncProviderConfig('safehost')" data-i18n="sync_save_sh">Save SafeHost Config</button>
-          <button class="btn-primary" style="flex: 1.2; font-size: 11.5px; justify-content: center;" onclick="setActiveSyncProvider('safehost')" data-i18n="set_active">★ Set Active</button>
-        </div>
       </div>
 
       <!-- Sync Automation Settings -->
@@ -8955,38 +8808,22 @@
         }
       }
 
-      // Update Top-Right Active Cloud Summary Card & Navbar Sync Dot for the ACTUAL active provider
+      // Update Top-Right GitHub Cloud Summary Card & Navbar Sync Dot
       const titleEl = document.getElementById("syncHubActiveCloudTitle");
       const statusEl = document.getElementById("syncHubCloudStatus");
       const metaEl = document.getElementById("syncHubCloudMtime");
-      const providerNames = { gdrive: "Google Drive", github: "GitHub", gitlab: "GitLab", safehost: "SafeHost (WebDAV)" };
       if (titleEl) {
-        titleEl.textContent = `Active Cloud: ${providerNames[activeSyncProvider] || activeSyncProvider}`;
+        titleEl.textContent = "GitHub Cloud";
       }
-      if (activeSyncProvider !== "gdrive") {
-        let isConn = false;
-        let detail = "";
-        if (activeSyncProvider === "github") {
-          isConn = ghConnected;
-          detail = ghCfg.repo ? `Repo: ${ghCfg.repo} (${ghCfg.branch || "main"})` : (ghCfg.gist_id ? `Gist: ${ghCfg.gist_id}` : "");
-        } else if (activeSyncProvider === "gitlab") {
-          const glCfg = data.providers?.gitlab || {};
-          isConn = Boolean(glCfg.token && (glCfg.project_id || glCfg.project));
-          detail = (glCfg.project_id || glCfg.project) ? `Project: ${glCfg.project_id || glCfg.project}` : "";
-        } else if (activeSyncProvider === "safehost") {
-          const shCfg = data.providers?.safehost || {};
-          isConn = Boolean(shCfg.endpoint_url || shCfg.endpoint);
-          detail = shCfg.endpoint_url || shCfg.endpoint || "";
-        }
-        if (statusEl) {
-          statusEl.textContent = isConn ? t("sync_connected_lbl") : t("not_connected");
-          statusEl.style.color = isConn ? "#10b981" : "#f43f5e";
-        }
-        if (metaEl) {
-          metaEl.textContent = isConn ? (detail || t("sync_cloud_synced_lbl")) : (currentLang === "th" ? "ยังไม่ได้ตั้งค่าการเชื่อมต่อ" : "Not configured yet");
-        }
-        setSyncDot(isConn ? "connected" : "offline");
+      const detail = ghCfg.repo ? `Repo: ${ghCfg.repo} (${ghCfg.branch || "main"})` : (ghCfg.gist_id ? `Gist: ${ghCfg.gist_id}` : "");
+      if (statusEl) {
+        statusEl.textContent = ghConnected ? t("sync_connected_lbl") : t("not_connected");
+        statusEl.style.color = ghConnected ? "#10b981" : "#f43f5e";
       }
+      if (metaEl) {
+        metaEl.textContent = ghConnected ? (detail || t("sync_cloud_synced_lbl")) : (currentLang === "th" ? "กด Connect with GitHub เพื่อเชื่อมต่อ" : "Click Connect with GitHub to link");
+      }
+      setSyncDot(ghConnected ? "connected" : "offline");
     } catch (e) {
       console.warn("loadSyncProvidersStatus error:", e);
     }
