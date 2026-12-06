@@ -365,6 +365,10 @@ const EXT_I18N = {
     settings_updated_toast: "Settings updated",
     settings_update_failed: "Failed to update settings",
     pin_not_configured_toast: "Set a Quick PIN first before enabling PIN lock",
+    settings_quick_actions: "Quick Actions",
+    lock_vault_now_btn: "Lock Vault Immediately",
+    open_webapp_settings_btn: "Open Web App & Settings",
+    settings_security_footer: "Zero-Knowledge AES-256-GCM + PBKDF2 Client-Side Encryption",
     never_save_title: "Suppressed Sites (Never Save)",
     never_save_clear_all: "Clear all",
     never_save_empty: "No suppressed sites",
@@ -632,6 +636,10 @@ const EXT_I18N = {
     settings_updated_toast: "อัปเดตการตั้งค่าแล้ว",
     settings_update_failed: "อัปเดตการตั้งค่าไม่สำเร็จ",
     pin_not_configured_toast: "กรุณาตั้งรหัส Quick PIN ก่อนเปิดใช้งานโหมดล็อกด้วย PIN",
+    settings_quick_actions: "การดำเนินการด่วน",
+    lock_vault_now_btn: "ล็อกคลังรหัสผ่านทันที",
+    open_webapp_settings_btn: "เปิดเว็บแอปและการตั้งค่า",
+    settings_security_footer: "การเข้ารหัสฝั่งไคลเอนต์แบบ Zero-Knowledge AES-256-GCM + PBKDF2",
     never_save_title: "เว็บไซต์ที่ละเว้น (ไม่บันทึกรหัส)",
     never_save_clear_all: "ล้างทั้งหมด",
     never_save_empty: "ไม่มีเว็บไซต์ที่ถูกละเว้น",
@@ -789,6 +797,10 @@ function applyPopupI18n() {
   setTxt("settingShowInlineToastLabel", "setting_show_inline_toast");
   setTxt("neverSaveOriginsTitle", "never_save_title");
   setTxt("btnClearNeverSaveOrigins", "never_save_clear_all");
+  setTxt("settingsQuickActionsTitle", "settings_quick_actions");
+  setTxt("btnLockVaultNowText", "lock_vault_now_btn");
+  setTxt("linkOpenAppSettingsText", "open_webapp_settings_btn");
+  setTxt("settingsSecurityFooterText", "settings_security_footer");
   if (!popupVaultLocked && typeof renderNeverSaveOriginsList === "function") renderNeverSaveOriginsList();
 
   const pinUnlockInp = document.getElementById("pinUnlockInput");
