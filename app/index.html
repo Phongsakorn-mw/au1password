@@ -2375,8 +2375,8 @@
 
       <!-- PANEL 2: GitHub -->
       <div id="panelSyncGithub" class="sync-provider-panel" style="display: none; flex-direction: column; gap: 10px;">
-        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-radius: 8px; background: rgba(59, 130, 246, 0.08); border: 1px solid rgba(59, 130, 246, 0.28);">
-          <div style="font-size: 11.5px; color: var(--text-muted);" data-i18n="sync_gh_oauth_desc">1-click GitHub login: authorize &amp; auto-create a private vault repo.</div>
+        <div id="ghOauthBanner" style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-radius: 8px; background: rgba(59, 130, 246, 0.08); border: 1px solid rgba(59, 130, 246, 0.28);">
+          <div id="ghOauthBannerDesc" style="font-size: 11.5px; color: var(--text-muted);" data-i18n="sync_gh_oauth_desc">1-click GitHub login: authorize &amp; auto-create a private vault repo.</div>
           <button type="button" class="btn-primary" id="btnConnectGithubOAuth" style="white-space: nowrap; font-size: 11.5px; padding: 7px 12px;" onclick="startGithubOAuth()" data-i18n="sync_gh_oauth_btn">Connect with GitHub</button>
         </div>
         <div id="ghOauthHintBox" style="display: none; font-size: 11px; color: #fbbf24; background: rgba(251, 191, 36, 0.08); border: 1px solid rgba(251, 191, 36, 0.3); border-radius: 6px; padding: 8px 10px; line-height: 1.45;"></div>
@@ -8927,6 +8927,66 @@
         if (sh.auth_type && document.getElementById("shAuthTypeSelect")) document.getElementById("shAuthTypeSelect").value = sh.auth_type;
         if (shToken && document.getElementById("shTokenInput")) document.getElementById("shTokenInput").value = shToken;
       }
+
+      // Update GitHub OAuth banner state when already connected
+      const ghCfg = data.providers?.github || {};
+      const ghConnected = Boolean(ghCfg.token && (ghCfg.repo || ghCfg.gist_id));
+      const ghBanner = document.getElementById("ghOauthBanner");
+      const ghBannerDesc = document.getElementById("ghOauthBannerDesc");
+      const ghOauthBtn = document.getElementById("btnConnectGithubOAuth");
+      if (ghBanner && ghBannerDesc && ghOauthBtn) {
+        if (ghConnected) {
+          ghBanner.style.background = "rgba(16, 185, 129, 0.1)";
+          ghBanner.style.borderColor = "rgba(16, 185, 129, 0.35)";
+          const targetLabel = ghCfg.repo || ghCfg.gist_id;
+          ghBannerDesc.style.color = "#6ee7b7";
+          ghBannerDesc.textContent = currentLang === "th"
+            ? `เชื่อมต่อ GitHub แล้ว: ${targetLabel}`
+            : `Connected to GitHub: ${targetLabel}`;
+          ghOauthBtn.className = "btn-secondary";
+          ghOauthBtn.textContent = currentLang === "th" ? "เชื่อมต่อใหม่" : "Reconnect";
+        } else {
+          ghBanner.style.background = "rgba(59, 130, 246, 0.08)";
+          ghBanner.style.borderColor = "rgba(59, 130, 246, 0.28)";
+          ghBannerDesc.style.color = "var(--text-muted)";
+          ghBannerDesc.textContent = t("sync_gh_oauth_desc");
+          ghOauthBtn.className = "btn-primary";
+          ghOauthBtn.textContent = t("sync_gh_oauth_btn");
+        }
+      }
+
+      // Update Top-Right Active Cloud Summary Card & Navbar Sync Dot for the ACTUAL active provider
+      const titleEl = document.getElementById("syncHubActiveCloudTitle");
+      const statusEl = document.getElementById("syncHubCloudStatus");
+      const metaEl = document.getElementById("syncHubCloudMtime");
+      const providerNames = { gdrive: "Google Drive", github: "GitHub", gitlab: "GitLab", safehost: "SafeHost (WebDAV)" };
+      if (titleEl) {
+        titleEl.textContent = `Active Cloud: ${providerNames[activeSyncProvider] || activeSyncProvider}`;
+      }
+      if (activeSyncProvider !== "gdrive") {
+        let isConn = false;
+        let detail = "";
+        if (activeSyncProvider === "github") {
+          isConn = ghConnected;
+          detail = ghCfg.repo ? `Repo: ${ghCfg.repo} (${ghCfg.branch || "main"})` : (ghCfg.gist_id ? `Gist: ${ghCfg.gist_id}` : "");
+        } else if (activeSyncProvider === "gitlab") {
+          const glCfg = data.providers?.gitlab || {};
+          isConn = Boolean(glCfg.token && (glCfg.project_id || glCfg.project));
+          detail = (glCfg.project_id || glCfg.project) ? `Project: ${glCfg.project_id || glCfg.project}` : "";
+        } else if (activeSyncProvider === "safehost") {
+          const shCfg = data.providers?.safehost || {};
+          isConn = Boolean(shCfg.endpoint_url || shCfg.endpoint);
+          detail = shCfg.endpoint_url || shCfg.endpoint || "";
+        }
+        if (statusEl) {
+          statusEl.textContent = isConn ? t("sync_connected_lbl") : t("not_connected");
+          statusEl.style.color = isConn ? "#10b981" : "#f43f5e";
+        }
+        if (metaEl) {
+          metaEl.textContent = isConn ? (detail || t("sync_cloud_synced_lbl")) : (currentLang === "th" ? "ยังไม่ได้ตั้งค่าการเชื่อมต่อ" : "Not configured yet");
+        }
+        setSyncDot(isConn ? "connected" : "offline");
+      }
     } catch (e) {
       console.warn("loadSyncProvidersStatus error:", e);
     }
@@ -9013,7 +9073,7 @@
           : `Connected to GitHub (${msg.repo})`,
         'success'
       );
-      if (typeof loadSyncModalStatus === 'function') loadSyncModalStatus();
+      loadSyncProvidersStatus();
     }
   });
 
@@ -9071,7 +9131,7 @@
         if (repoEl && data.repo) repoEl.value = data.repo;
         if (branchEl && data.branch) branchEl.value = data.branch;
         showToast(data.message || `Ready: ${data.repo}`, 'success');
-        if (typeof loadSyncModalStatus === 'function') loadSyncModalStatus();
+        loadSyncProvidersStatus();
       } else {
         showToast(data.error || 'Failed to create GitHub repo', 'error');
       }
