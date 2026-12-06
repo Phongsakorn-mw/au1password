@@ -449,6 +449,13 @@ def init_db(force=False):
                     )
                 """)
                 conn.execute("""
+                    CREATE TABLE IF NOT EXISTS app_config (
+                        key VARCHAR(128) PRIMARY KEY,
+                        value_json TEXT NOT NULL,
+                        updated_at DOUBLE PRECISION NOT NULL
+                    )
+                """)
+                conn.execute("""
                     CREATE TABLE IF NOT EXISTS user_sessions (
                         token_hash VARCHAR(64) PRIMARY KEY,
                         username VARCHAR(255),
@@ -774,6 +781,18 @@ def redact_config(cfg: dict) -> dict:
 def load_config():
     with _config_lock:
         cfg = copy.deepcopy(DEFAULT_CONFIG)
+        if os.environ.get("DATABASE_URL"):
+            try:
+                init_db()
+                with get_db() as conn:
+                    row = conn.execute("SELECT value_json FROM app_config WHERE key = ?", ("global_config",)).fetchone()
+                if row and row[0]:
+                    db_cfg = json.loads(row[0])
+                    if isinstance(db_cfg, dict):
+                        _deep_merge_config(cfg, db_cfg, preserve_secrets=False)
+                        return cfg
+            except Exception as e:
+                print(f"[Config] Error loading DB config: {e}")
         if DEFAULT_CONFIG_PATH.exists():
             try:
                 with open(DEFAULT_CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -787,6 +806,22 @@ def load_config():
 
 def save_config(cfg):
     with _config_lock:
+        if os.environ.get("DATABASE_URL"):
+            try:
+                init_db()
+                with get_db() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO app_config (key, value_json, updated_at)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT (key) DO UPDATE SET
+                            value_json = EXCLUDED.value_json,
+                            updated_at = EXCLUDED.updated_at
+                        """,
+                        ("global_config", json.dumps(cfg), time.time()),
+                    )
+            except Exception as e:
+                print(f"[Config] Error saving DB config: {e}")
         cfg_dir = DEFAULT_CONFIG_PATH.parent
         cfg_dir.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(prefix=".config_", suffix=".tmp", dir=str(cfg_dir))
@@ -5412,6 +5447,8 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                     "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "message": f"Successfully pushed Zero-Knowledge vault to {provider_name}"
                 }, 200, origin)
+            except ValueError as e:
+                self._send_json({"error": str(e)}, 400, origin)
             except Exception as e:
                 self._send_json({"error": f"Push to cloud failed: {str(e)}"}, 500, origin)
 
