@@ -237,6 +237,28 @@ const CHECKS = [
     assert.deepEqual([await page.eval("currentUsername"), await page.titles()], ["alice", ["Bank"]], "the vault on screen was replaced");
   }],
 
+  ["S1 a late password sign-in with 2FA leaves no password or question in the next person's page", async world => {
+    const { server, page } = await withPin(world);
+    const bob = await (await world.browser.profile()).open(server.url);
+    await bob.register("bob");
+    await bob.enable2fa();
+    await lock(page);
+    await page.click("#btnQuickUsePassword");
+    await page.hold("Au1Crypto", "deriveAuthProofBase64");
+    await page.fill("#authUsernameInput", "bob");
+    await page.fill("#masterPasswordInput", PASSWORD);
+    await page.press("Enter");
+    await page.waitFor("window.__holding", "bob's password to be checked");
+    await page.click("#btnUsePin");
+    await enterPin(page, PIN);
+    await unlocked(page, "alice's PIN");
+    await page.release();
+    await new Promise(r => setTimeout(r, 2000));
+    assert.deepEqual(await page.eval(`[pending2faPassword, pending2faTempToken, pending2faUsername, getComputedStyle(document.getElementById("auth2faPromptContainer")).display]`),
+      [null, null, null, "none"], "bob's sign-in is waiting in alice's page");
+    assert.deepEqual([await page.eval("currentUsername"), await page.titles()], ["alice", ["Bank"]]);
+  }],
+
   ["S1 signing out empties the list of sign-in methods", async world => {
     const { page } = await withPin(world);
     await page.click("#btnLogoutUser");
