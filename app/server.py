@@ -23,6 +23,7 @@ import re
 import hmac
 import hashlib
 from html import escape as html_escape
+from http.client import HTTPException
 import ipaddress
 import struct
 import urllib.parse
@@ -441,6 +442,14 @@ def get_db():
         pass
     return DBWrapper(conn, is_pg=False)
 
+def _forget_shared_team_tokens(conn) -> None:
+    """Teams used to get the one GitHub token of the server. A team may only use the connection of its owner."""
+    for org_id, owner, token in conn.execute("SELECT org_id, owner_username, github_token FROM organizations WHERE github_token <> ''").fetchall():
+        row = conn.execute("SELECT config_json FROM sync_accounts WHERE account_key = ?", (account_key(owner),)).fetchone()
+        if not row or json.loads(row[0] or "{}").get("github", {}).get("token") != token:
+            conn.execute("UPDATE organizations SET github_token = '' WHERE org_id = ?", (org_id,))
+
+
 def init_db(force=False):
     global _db_initialized
     if _db_initialized and not force:
@@ -616,6 +625,7 @@ def init_db(force=False):
                     conn.execute("ALTER TABLE recovery_challenges ADD COLUMN account_etag TEXT")
                 except Exception:
                     pass
+            _forget_shared_team_tokens(conn)
         _db_initialized = True
 
 try:
@@ -1566,6 +1576,13 @@ def _github_api(token: str, path: str, method: str = "GET", payload: dict = None
         return resp.read()
 
 
+def github_can_write(token: str, repo: str) -> bool:
+    try:
+        return bool(json.loads(_github_api(token, f"/repos/{repo}")).get("permissions", {}).get("push"))
+    except (OSError, ValueError, HTTPException):
+        return False
+
+
 def _github_contents_path(cfg_gh: dict) -> str:
     repo = cfg_gh["repo"].strip()
     if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repo):
@@ -2023,12 +2040,18 @@ def _paused_teams(username) -> int:
                             (username or "",)).fetchone()[0]
 
 
-def _resume_teams(username, token, login) -> None:
-    """Teams whose files are in this GitHub account work again."""
-    if username:
-        with _db_lock, _sync_db() as conn:
-            conn.execute("UPDATE organizations SET github_token = ? WHERE LOWER(owner_username) = LOWER(?) AND github_token = '' AND LOWER(github_repo) LIKE ? ESCAPE '!'",
-                         (token, username, login.lower().replace("_", "!_") + "/%"))
+def _resume_teams(username, token) -> None:
+    """Teams of this owner work again when this GitHub account can write to their repository."""
+    if not username:
+        return
+    with _sync_db() as conn:
+        paused = conn.execute("SELECT org_id, github_repo FROM organizations WHERE LOWER(owner_username) = LOWER(?) AND github_repo <> '' AND github_token = ''",
+                              (username,)).fetchall()
+    writable = [org_id for org_id, repo in paused if github_can_write(token, repo)]
+    with _db_lock, _sync_db() as conn:
+        if sync_engine.settings(account_key(username))["github"]["token"] == token:
+            for org_id in writable:
+                conn.execute("UPDATE organizations SET github_token = ? WHERE org_id = ?", (token, org_id))
 
 
 sync_engine = SyncEngine(
@@ -4414,7 +4437,7 @@ button{{font:inherit;font-weight:600;padding:10px 18px;border:0;border-radius:9p
             self._send_json({"error": str(e)}, 400, origin)
             return
         sync_engine.connect_github(key, token, created)
-        _resume_teams(username, token, created["login"])
+        _resume_teams(username, token)
         self._send_json({
             "success": True,
             "repo": created["full_name"],
@@ -4526,7 +4549,7 @@ document.getElementById("go").onclick = async () => {{
             if not self._session_of(record["session_token"]).get("unlocked"):
                 raise ValueError("ออกจากระบบ Au1Password ไปแล้ว ให้เริ่มใหม่จาก Sync Center" if thai else "You signed out of Au1Password in the meantime. Start again from the Sync Center.")
             sync_engine.connect_github(record["account_key"], answer["access_token"], created)
-            _resume_teams(record["username"], answer["access_token"], created["login"])
+            _resume_teams(record["username"], answer["access_token"])
         except Exception as e:
             return "เชื่อมต่อ GitHub ไม่สำเร็จ" if thai else "GitHub was not connected", str(e), False
         repo = created["full_name"]
@@ -4709,10 +4732,10 @@ document.getElementById("go").onclick = async () => {{
         }
 
     def _org_is_paused(self, org_info: dict, origin) -> bool:
-        """The files of this team are in GitHub and nowhere else, so without a sign-in they are unavailable, not empty."""
+        """The files of this team are in GitHub and nowhere else, so without a connection they are unavailable, not empty."""
         paused = bool(org_info["github_repo"] and not org_info["github_token"])
         if paused:
-            self._send_json({"error": "The owner of this team disconnected GitHub, where its files are. They come back when the owner connects again.",
+            self._send_json({"error": "The files of this team are in a GitHub repository that its owner is not connected to. They come back when the owner connects a GitHub account that can write to it.",
                              "code": "team_paused"}, 409, origin)
         return paused
 
