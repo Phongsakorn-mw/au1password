@@ -30,6 +30,8 @@ const QuickUnlock = (() => {
       throw new UnlockProblem("offline");
     }
     const data = same(await res.json().catch(() => ({})));
+    if (res.status === 401 && activeSessionToken) handleSessionUnauthorized();
+    same();
     if (!res.ok) throw new UnlockProblem(data.code, { ...data, left: data.attempts_left, seconds: data.retry_after });
     return data;
   }
@@ -389,9 +391,9 @@ const QuickUnlock = (() => {
 
   /** Signing out of this browser also ends its PIN. Locking does not. */
   async function signOut() {
-    const pin = readStore().accounts[activeAccountId]?.pin;
+    const accountId = activeAccountId, pin = readStore().accounts[accountId]?.pin;
     if (pin) await post("/api/unlock/remove", { id: pin.id }).catch(() => {});
-    if (activeAccountId) forgetAccount(activeAccountId);
+    if (accountId) forgetAccount(accountId);
   }
 
   document.addEventListener("DOMContentLoaded", () => {
