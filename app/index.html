@@ -8454,6 +8454,7 @@
         }
 
         async function completePasswordUnlock(data, unlockPassword, fallbackUsername) {
+          same();
           if (data.requires_2fa) {
             pending2faTempToken = data.temp_token;
             pending2faPassword = unlockPassword;
@@ -8462,7 +8463,7 @@
             show2faPrompt();
             return;
           }
-          activeSessionToken = same(data.token || data.session_token);
+          activeSessionToken = data.token || data.session_token;
           const resolvedUser = data.username || fallbackUsername;
           const loadedOk = await loadVaultItems(unlockPassword, resolvedUser, data.account_id || null);
           if (!loadedOk) {
