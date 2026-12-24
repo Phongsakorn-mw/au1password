@@ -519,7 +519,7 @@ def init_db(force=False):
                     "CREATE TABLE IF NOT EXISTS org_files (file_id VARCHAR(64) PRIMARY KEY, org_id VARCHAR(64) NOT NULL, encrypted_meta_json TEXT NOT NULL, storage_backend VARCHAR(32) NOT NULL, storage_ref TEXT NOT NULL, size_bytes INTEGER NOT NULL, uploaded_by VARCHAR(255) NOT NULL, created_at DOUBLE PRECISION NOT NULL)",
                     "CREATE INDEX IF NOT EXISTS org_files_org_idx ON org_files (org_id, created_at)",
                     "CREATE TABLE IF NOT EXISTS org_blobs (blob_key VARCHAR(160) PRIMARY KEY, org_id VARCHAR(64) NOT NULL, ciphertext TEXT NOT NULL, etag VARCHAR(64), updated_at DOUBLE PRECISION NOT NULL)",
-                    "CREATE TABLE IF NOT EXISTS sync_accounts (account_key TEXT PRIMARY KEY, config_json TEXT, state_json TEXT, updated_at DOUBLE PRECISION NOT NULL)",
+                    "CREATE TABLE IF NOT EXISTS sync_accounts (account_key TEXT PRIMARY KEY, config_json TEXT, state_json TEXT, base_envelope TEXT, updated_at DOUBLE PRECISION NOT NULL)",
                     quick_unlock.TABLE.format(real="DOUBLE PRECISION"),
                     "CREATE INDEX IF NOT EXISTS quick_unlock_account_idx ON quick_unlock (account_id)",
                     "CREATE TABLE IF NOT EXISTS vault_snapshots (account_key TEXT NOT NULL, id TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL, source TEXT NOT NULL, item_count INTEGER, envelope TEXT NOT NULL, PRIMARY KEY (account_key, id))",
@@ -602,7 +602,7 @@ def init_db(force=False):
                     "CREATE TABLE IF NOT EXISTS org_files (file_id TEXT PRIMARY KEY, org_id TEXT NOT NULL, encrypted_meta_json TEXT NOT NULL, storage_backend TEXT NOT NULL, storage_ref TEXT NOT NULL, size_bytes INTEGER NOT NULL, uploaded_by TEXT NOT NULL, created_at REAL NOT NULL)",
                     "CREATE INDEX IF NOT EXISTS org_files_org_idx ON org_files (org_id, created_at)",
                     "CREATE TABLE IF NOT EXISTS org_blobs (blob_key TEXT PRIMARY KEY, org_id TEXT NOT NULL, ciphertext TEXT NOT NULL, etag TEXT, updated_at REAL NOT NULL)",
-                    "CREATE TABLE IF NOT EXISTS sync_accounts (account_key TEXT PRIMARY KEY, config_json TEXT, state_json TEXT, updated_at REAL NOT NULL)",
+                    "CREATE TABLE IF NOT EXISTS sync_accounts (account_key TEXT PRIMARY KEY, config_json TEXT, state_json TEXT, base_envelope TEXT, updated_at REAL NOT NULL)",
                     quick_unlock.TABLE.format(real="REAL"),
                     "CREATE INDEX IF NOT EXISTS quick_unlock_account_idx ON quick_unlock (account_id)",
                     "CREATE TABLE IF NOT EXISTS vault_snapshots (account_key TEXT NOT NULL, id TEXT NOT NULL, created_at REAL NOT NULL, source TEXT NOT NULL, item_count INTEGER, envelope TEXT NOT NULL, PRIMARY KEY (account_key, id))",
@@ -1220,6 +1220,7 @@ def _db_transaction(conn):
 def _forget_old_vault_key(conn, username):
     """Call in the transaction that changes an account's vault key: nothing the old key opens may stay usable."""
     conn.execute("DELETE FROM vault_snapshots WHERE account_key = ?", (account_key(username),))
+    conn.execute("UPDATE sync_accounts SET base_envelope = NULL WHERE account_key = ?", (account_key(username),))
     conn.execute("DELETE FROM quick_unlock WHERE account_id = (SELECT account_id FROM users WHERE LOWER(username) = LOWER(?))", (username,))
 
 def _valid_expected_version(value):
@@ -4224,6 +4225,9 @@ button{{font:inherit;font-weight:600;padding:10px 18px;border:0;border-radius:9p
             elif path == "/api/sync/commit":
                 done = sync_engine.commit(key, req.get("envelope"), str(req.get("expected_etag") or ""), req.get("revision"))
                 self._send_json({"success": True, **done}, 200, origin)
+            elif path == "/api/sync/snapshots/restore":
+                done = sync_engine.restore(key, str(req.get("id")), str(req.get("expected_etag") or ""))
+                self._send_json({"success": True, **done}, 200, origin)
             elif path == "/api/sync/disconnect":
                 sync_engine.disconnect(key)
                 self._send_json({"success": True}, 200, origin)
@@ -4426,7 +4430,7 @@ document.getElementById("go").onclick = async () => {{
         done = ""
         if result:
             message = json.dumps({"type": "au1_github_oauth_success", **result}).replace("<", "\\u003c")
-            done = f"<script>if (window.opener) {{ window.opener.postMessage({message}, window.location.origin); setTimeout(() => window.close(), 800); }}</script>"
+            done = f"<script>new BroadcastChannel('au1_sync').postMessage({message}); setTimeout(() => window.close(), 800);</script>"
         self._send_html(title, text, 200 if result else 502, origin, done)
 
     def _confirm_github_oauth(self, req: dict, origin) -> None:

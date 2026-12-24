@@ -188,9 +188,16 @@ class SyncEngine:
             return None, None
         return state.get("base_rev"), state.get("base_etag")
 
-    def _synced(self, key, settings, revision, etag, **changes):
+    def _synced(self, key, settings, revision, etag, text, **changes):
+        with self._db_lock:
+            self._write_row(key, base_envelope=json.loads(text))
         self._update_state(key, base_target=sync_target(settings), base_rev=revision, base_etag=etag,
                            last_sync_at=time.time(), conflict=None, last_error=None, cloud_newer=False, **changes)
+
+    def _base_envelope(self, key):
+        with self._db() as conn:
+            row = conn.execute("SELECT base_envelope FROM sync_accounts WHERE account_key = ?", (key,)).fetchone()
+        return json.loads(row[0]) if row and row[0] else None
 
     def status(self, key):
         settings, state = self.settings(key), self._state(key)
@@ -238,7 +245,7 @@ class SyncEngine:
         revision = file_revision(raw)
         now = time.time()
         if remote is not None and file_revision(remote) == revision:
-            self._synced(key, settings, revision, etag)
+            self._synced(key, settings, revision, etag, local)
             return {"action": "unchanged"}
 
         changes = {"last_push_at": now}
@@ -247,7 +254,7 @@ class SyncEngine:
             if replaced:
                 changes["notice"] = {"kind": "overwrote_cloud", "at": now, "snapshot_id": self._snapshot(key, replaced, "cloud")}
         result = self._write_remote(settings, raw, remote)
-        self._synced(key, settings, revision, etag, **changes)
+        self._synced(key, settings, revision, etag, local, **changes)
         return {**result, "overwrote_cloud": "notice" in changes}
 
     def _settle_push(self, settings, remote, local, local_is_clean, resolution):
@@ -301,7 +308,7 @@ class SyncEngine:
         base_rev, base_etag = self._base(key, settings)
         now = time.time()
         if remote_etag == local_etag:
-            self._synced(key, settings, revision, local_etag, last_pull_at=now)
+            self._synced(key, settings, revision, local_etag, local, last_pull_at=now)
             return {"status": "up_to_date"}
         clean = local is None or local_etag == base_etag
         mode, discards = "replace", False
@@ -318,6 +325,7 @@ class SyncEngine:
             raise self._foreign()
         self._offers[key] = {"revision": revision, "etag": remote_etag, "text": remote.decode("utf-8"), "discards": discards}
         return {"status": "ready", "mode": mode, "envelope": envelope, "revision": revision,
+                "base": self._base_envelope(key) if mode == "merge" and base_etag else None,
                 "expected_etag": local_etag, "replaced_unpushed": discards}
 
     def commit(self, key, envelope, expected_etag, revision, check=None):
@@ -346,7 +354,7 @@ class SyncEngine:
             if not self._store_local(key, text, expected_etag):
                 raise SyncError("vault_changed", "The vault changed while pulling. Pull again.", 409)
             self._offers.pop(key, None)
-            self._synced(key, self.settings(key), revision, offer["etag"], last_pull_at=now, **notice)
+            self._synced(key, self.settings(key), revision, offer["etag"], offer["text"], last_pull_at=now, **notice)
         self.vault_changed(key)
         return {"etag": self._etag(text), "replaced_unpushed": offer["discards"]}
 
@@ -411,6 +419,18 @@ class SyncEngine:
         with self._db() as conn:
             row = conn.execute("SELECT envelope FROM vault_snapshots WHERE id = ? AND account_key = ?", (snapshot_id, key)).fetchone()
         return json.loads(row[0]) if row else None
+
+    def restore(self, key, snapshot_id, expected_etag):
+        """Put an earlier version back. The version it replaces becomes an earlier version."""
+        with self._exclusive(key):
+            envelope = self.snapshot(key, snapshot_id)
+            if envelope is None:
+                raise SyncError("version_missing", "That version is no longer kept.", 404)
+            self._snapshot(key, self._load_local(key), "device")
+            if not self._store_local(key, json.dumps(envelope), expected_etag):
+                raise SyncError("vault_changed", "The vault changed meanwhile. Try again.", 409)
+        self.vault_changed(key)
+        return {"etag": self._etag(envelope)}
 
     def dismiss_notice(self, key):
         self._update_state(key, notice=None)

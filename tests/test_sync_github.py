@@ -353,6 +353,33 @@ def s3_save_during_pull_is_not_lost():
     assert st == 409, f"stale commit returned {st}"
 
 
+def s3_merge_gets_the_last_common_version():
+    a, b = two_machines("prompt")
+    common = remote_json("alice/vault")
+    a.save([item("a", "Edit on machine A")])
+    a.push()
+    b.save([item("b", "First edit on machine B")])
+    b.save([item("b", "Second edit on machine B")])
+    st, ready = b.call("POST", "/api/sync/pull", {"resolution": "merge"})
+    assert st == 200 and ready.get("mode") == "merge", f"{st} {ready}"
+    assert ready.get("base") == common, "the client cannot tell a deleted item from a new one without the last common version"
+
+
+def s3_restore_brings_an_earlier_version_back():
+    a, b = diverge("cloud")
+    assert b.pull()[0] == 200
+    pulled = b.blob()
+    lost = b.status()["notice"]["snapshot_id"]
+    st, res = b.call("POST", "/api/sync/snapshots/restore", {"id": lost, "expected_etag": "0" * 64})
+    assert st == 409 and b.blob()["etag"] == pulled["etag"], f"restore ignored a save made meanwhile: {st} {res}"
+    st, res = b.call("POST", "/api/sync/snapshots/restore", {"id": lost, "expected_etag": pulled["etag"]})
+    assert st == 200 and res["etag"] == b.blob()["etag"], f"{st} {res}"
+    assert b.titles() == ["Edit on machine B", "Shared item"], b.titles()
+    assert pulled["etag"] in [v["id"] for v in b.call("GET", "/api/sync/snapshots")[1]["snapshots"]], "the replaced version was not kept"
+    st, _ = b.call("POST", "/api/sync/snapshots/restore", {"id": "missing", "expected_etag": res["etag"]})
+    assert st == 404, st
+
+
 # ---------------------------------------------------------------- S4 large files
 
 def s4_large_vault_round_trip():
@@ -487,6 +514,8 @@ CHECKS = [
     ("S3 a machine without local edits just takes the newer version", s3_clean_machine_fast_forwards),
     ("S3 pull keeps an edit that was never pushed", s3_pull_keeps_unpushed_edit),
     ("S3 a save made during a pull is not overwritten", s3_save_during_pull_is_not_lost),
+    ("S3 a merge is given the last version both sides had", s3_merge_gets_the_last_common_version),
+    ("S3 an earlier version can be restored", s3_restore_brings_an_earlier_version_back),
     ("S4 a vault over 1 MB comes back byte for byte", s4_large_vault_round_trip),
     ("S5 damaged files and files of other accounts are rejected", s5_bad_files_are_rejected),
     ("S5 another account's file is never overwritten", s5_foreign_file_is_never_overwritten),
