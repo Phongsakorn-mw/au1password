@@ -58,7 +58,14 @@ export class Server {
     return srv;
   }
 
+  /** Another test can take the free port before this server does. Then the server exits, and a new port is tried. */
   async run() {
+    for (let tries = 1; !await this.runOnFreePort(); tries += 1) {
+      if (tries === 5) throw new Error(`server did not start: ${fs.readFileSync(this.log, "utf8").slice(-2000)}`);
+    }
+  }
+
+  async runOnFreePort() {
     this.port = await new Promise(resolve => {
       const probe = net.createServer().listen(0, "127.0.0.1", () => {
         const { port } = probe.address();
@@ -66,7 +73,7 @@ export class Server {
       });
     });
     const { DATABASE_URL, ...inherited } = process.env;
-    const out = fs.openSync(this.log, "a");
+    const out = fs.openSync(this.log, "a"), written = fs.fstatSync(out).size;
     this.proc = spawn("python3", [path.join(SUPPORT, "serve.py"), this.root], {
       stdio: ["ignore", out, out],
       env: {
@@ -76,7 +83,9 @@ export class Server {
       },
     });
     this.url = `http://localhost:${this.port}`;
-    await until(() => fetch(`http://127.0.0.1:${this.port}/api/vault/status`).then(r => r.ok, () => false), "server start", 20000);
+    const running = () => fs.readFileSync(this.log).subarray(written).includes("server running on");
+    await until(() => running() || this.proc.exitCode !== null, "server start", 20000);
+    return this.proc.exitCode === null;
   }
 
   async stop() {
@@ -299,8 +308,6 @@ export class Page {
     } });
     return authenticatorId;
   }
-
-  // What a person does in the vault
 
   async register(username, password = PASSWORD) {
     await this.click("#tabAuthRegister");

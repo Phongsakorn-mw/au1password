@@ -142,8 +142,6 @@ def ok(result, what):
     return res
 
 
-# ---------------------------------------------------------------- U1, U3
-
 def u1_pin_opens_and_saves():
     srv = server()
     dev = Browser(srv, "alice").register([item("a", "Bank")])
@@ -206,12 +204,14 @@ def u3_forged_passkey_answers_are_refused():
     options = ok(alice.call("POST", "/api/unlock/passkey/register-options", alice.owner()), "options")
     st, res = mallory.call("POST", "/api/unlock/passkey/register", stranger.create(options["challenge"], srv.url))
     assert st == 409, f"mallory used alice's registration challenge: {st} {res}"
+    options = ok(mallory.call("POST", "/api/unlock/passkey/register-options", mallory.owner()), "options")
+    unknown_kind = b64u(bytes.fromhex("300b300506032a030403020000"))
+    st, res = mallory.call("POST", "/api/unlock/passkey/register", {**stranger.create(options["challenge"], srv.url), "public_key": unknown_kind})
+    assert (st, res.get("code")) == (400, "passkey_unsupported"), f"an unknown kind of key: {st} {res}"
     victim = ok(alice.call("GET", "/api/unlock/methods"), "list")["methods"][0]["id"]
     assert mallory.call("POST", "/api/unlock/remove", {"id": victim})[0] == 404, "mallory removed alice's passkey"
     assert ok(mallory.call("GET", "/api/unlock/methods"), "list")["methods"] == []
 
-
-# ---------------------------------------------------------------- U2
 
 def u2_five_wrong_pins_end_the_pin():
     srv = server()
@@ -254,8 +254,6 @@ def u2_success_restores_the_tries():
         ok(dev.try_pin(), "right PIN after four wrong ones")
 
 
-# ---------------------------------------------------------------- U4
-
 def u4_server_never_holds_the_secrets():
     srv = on_localhost(server())
     dev = Browser(srv, "alice", "a very recognisable master password").register([item("a", "Bank")])
@@ -281,8 +279,6 @@ def u4_server_never_holds_the_secrets():
     assert dev.password.encode() not in stored, "master password found on the server"
     assert f'"{PIN}"'.encode() not in stored and f" {PIN}".encode() not in stored, "PIN found on the server"
 
-
-# ---------------------------------------------------------------- U5
 
 def new_password_body(dev, password):
     auth_salt, vault_salt = os.urandom(32), os.urandom(32)
@@ -353,8 +349,6 @@ def u5_recovery_ends_quick_unlock():
         "recovery_wrapper": recovery_wrapper(2)}, token=verified["recovery_token"]), "complete recovery")
     assert_quick_unlock_is_gone(dev, passkey, "account recovery")
 
-
-# ---------------------------------------------------------------- U6
 
 def u6_2fa_is_required_to_set_up():
     srv = on_localhost(server())

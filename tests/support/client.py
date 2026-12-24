@@ -42,6 +42,12 @@ def request(base, method, path, body=None, token=None, headers=None, timeout=30)
         return status, {"raw": raw.decode("utf-8", "replace")}
 
 
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
 class Server:
     running = []
 
@@ -70,7 +76,6 @@ class Server:
         conn.close()
 
     def query(self, sql):
-        """Read the server's database directly."""
         if self.database_url:
             import psycopg2
             conn = psycopg2.connect(self.database_url)
@@ -84,25 +89,30 @@ class Server:
             conn.close()
 
     def start(self):
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            self.port = probe.getsockname()[1]
+        """Another test can take the free port before this server does. Then the server exits, and a new port is tried."""
+        for _ in range(5):
+            if self._start_on(free_port()):
+                return
+        raise RuntimeError(f"server did not start: {self.log_path.read_text()[-2000:]}")
+
+    def _start_on(self, port):
         env = {k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET")}
-        env.update(AU1_DATA_DIR=str(self.data_dir), AU1_FAKE_GITHUB=self.github_url, PORT=str(self.port),
+        env.update(AU1_DATA_DIR=str(self.data_dir), AU1_FAKE_GITHUB=self.github_url, PORT=str(port),
                    PYTHONUNBUFFERED="1", **self.extra_env)
         if self.database_url:
             env["DATABASE_URL"] = self.database_url
         self.log = open(self.log_path, "ab")
+        written = self.log_path.stat().st_size
         self.proc = subprocess.Popen([sys.executable, str(SUPPORT / "serve.py"), str(self.root)],
                                      env=env, stdout=self.log, stderr=self.log)
-        self.url = f"http://127.0.0.1:{self.port}"
-        for _ in range(100):
-            try:
-                if request(self.url, "GET", "/api/vault/status", timeout=1)[0] == 200:
-                    return
-            except OSError:
-                time.sleep(0.1)
-        raise RuntimeError(f"server did not start: {self.log_path.read_text()[-2000:]}")
+        self.port, self.url = port, f"http://127.0.0.1:{port}"
+        deadline = time.time() + 20
+        while time.time() < deadline and self.proc.poll() is None:
+            if b"server running on" in self.log_path.read_bytes()[written:]:
+                return True
+            time.sleep(0.05)
+        self.stop()
+        return False
 
     def stop(self):
         self.proc.terminate()

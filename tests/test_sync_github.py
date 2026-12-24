@@ -49,8 +49,6 @@ def connected_device(srv, name, token, items, mode="manual", policy="prompt"):
     return dev
 
 
-# ---------------------------------------------------------------- S1 isolation
-
 def s1_status_is_private():
     fresh_github()
     srv = server()
@@ -190,8 +188,6 @@ def s1_oauth_link_cannot_capture_someone_elses_github():
     assert "alice/" not in json.dumps(bob.status()), "bob captured alice's GitHub account with a shared link"
 
 
-# ---------------------------------------------------------------- S2 triggers
-
 def s2_auto_pushes_after_save():
     fresh_github()
     srv = server()
@@ -244,8 +240,6 @@ def s2_pending_change_survives_restart():
     srv.start()
     assert eventually(lambda: remote_json("alice/vault") == saved, timeout=15), "the pending change was forgotten after a restart"
 
-
-# ---------------------------------------------------------------- S3 conflicts
 
 def two_machines(policy, mode="manual"):
     """The same account on two servers that started from one copy of the data, synced through one repository."""
@@ -380,8 +374,6 @@ def s3_restore_brings_an_earlier_version_back():
     assert st == 404, st
 
 
-# ---------------------------------------------------------------- S4 large files
-
 def s4_large_vault_round_trip():
     a, b = two_machines("prompt")
     saved = a.save([item("big", "Large", notes=base64.b64encode(os.urandom(2_500_000)).decode())])
@@ -396,8 +388,6 @@ def s4_large_vault_round_trip():
     a.save([item("big", "Large again", notes="x" * 1_500_000)])
     assert a.push()[0] == 200, "a large file cannot be updated a second time"
 
-
-# ---------------------------------------------------------------- S5 bad files
 
 def s5_bad_files_are_rejected():
     fresh_github()
@@ -442,8 +432,6 @@ def s5_foreign_file_is_never_overwritten():
     assert gh.read("alice/vault") == foreign, "push destroyed another account's file"
     assert st == 409, f"push onto another account's file returned {st}"
 
-
-# ---------------------------------------------------------------- S6 status
 
 def s6_status_tells_the_truth():
     fresh_github()
