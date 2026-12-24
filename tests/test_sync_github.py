@@ -170,6 +170,35 @@ def s1_machine_vault_cannot_be_replaced_by_a_stranger():
     assert request(srv.url, "POST", "/api/vault/unlock", {"password": "owner password"})[0] == 200, "the owner cannot open the vault any more"
 
 
+def s1_disconnect_also_ends_the_teams_use_of_the_token():
+    fresh_github()
+    srv = server()
+    alice = connected_device(srv, "alice", ALICE_GH, [item("a1", "Alice bank")])
+    bob = Device(srv, "bob").register([item("b1", "Bob mail")])
+    key = {"ct": "x", "epk": "y"}
+    st, res = alice.call("POST", "/api/orgs", {"name": "Family", "wrapped_org_key": key})
+    assert st == 201, res
+    team, repo = f"/api/orgs/{res['org']['org_id']}", res["org"]["github_repo"]
+    for name in ("alice", "bob"):
+        assert request(srv.url, "POST", "/api/users/public-key", {"public_key_jwk": {"kty": "EC", "crv": "P-256", "x": "x", "y": "y"}},
+                       token={"alice": alice, "bob": bob}[name].token)[0] == 200
+    st, res = alice.call("POST", f"{team}/members", {"username": "bob", "role": "member", "wrapped_org_key": key})
+    assert st == 200, res
+    save = lambda dev, text: dev.call("PUT", f"{team}/vault", {"ciphertext": text})
+    assert save(bob, "first")[0] == 200 and gh.read(repo, "shared-vault.enc") == b"first"
+    assert repo not in json.dumps(bob.call("GET", "/api/orgs")[1]), "a member can read the name of the owner's repository"
+    st, res = alice.call("POST", "/api/sync/disconnect", {})
+    assert st == 200 and res.get("paused_teams") == 1, f"alice is not told that her team stops: {res}"
+    calls = len(gh.log)
+    st, res = save(bob, "second")
+    assert len(gh.log) == calls, "alice's token was used after she disconnected"
+    assert ALICE_GH not in str(srv.query("SELECT github_token FROM organizations")), "alice's token is still stored"
+    assert st == 409, f"the save has to fail, not land somewhere else: {st} {res}"
+    assert bob.call("GET", f"{team}/vault")[0] == 409, "the team vault looks empty instead of unavailable"
+    alice.connect(ALICE_GH)
+    assert bob.call("GET", f"{team}/vault")[1].get("ciphertext") == "first", "reconnecting did not bring the team vault back"
+
+
 def s1_shared_repo_keeps_two_files():
     fresh_github()
     srv = server()
@@ -463,6 +492,52 @@ def s5_bad_files_are_rejected():
         assert alice.titles() == ["Alice bank"], name
 
 
+def changed_around(good):
+    """Files whose vault still opens, while something next to it was changed. Nothing there is covered by the encryption."""
+    text = json.dumps(good)
+    deep = "[" * 100_000 + "]" * 100_000
+    count = f'"item_count": {good["meta"]["item_count"]}'
+    assert count in text
+    return {
+        "other iteration count": json.dumps({**good, "kdf": {**good["kdf"], "iterations": good["kdf"]["iterations"] + 1}}),
+        "unknown field": json.dumps({**good, "note": "<img src=x onerror=alert(1)>"}),
+        "unknown field in meta": json.dumps({**good, "meta": {**good["meta"], "note": "\ud800"}}),
+        "HTML as a number": text.replace(count, '"item_count": "<img src=x onerror=alert(1)>"'),
+        "number too large to store": text.replace(count, f'"item_count": {2 ** 70}'),
+        "NaN": text.replace(count, '"item_count": NaN'),
+        "Infinity": text.replace(count, '"item_count": -Infinity'),
+        "endless iteration count": text.replace(f'"iterations": {good["kdf"]["iterations"]}', '"iterations": 1e400'),
+        "version 1.0": text.replace('"version": 1,', '"version": 1.0,'),
+        "one field twice": text[:-1] + ', "format": "au1password-vault-v1"}',
+        "endless nesting": deep,
+        "endless nesting in meta": text.replace(count, f'{count}, "deep": {deep}'),
+        "wrong types": json.dumps({**good, "kdf": [1, 2]}),
+    }
+
+
+def s5_changed_details_around_the_vault_are_refused():
+    fresh_github()
+    srv = server()
+    alice = connected_device(srv, "alice", ALICE_GH, [item("a1", "Alice bank")], policy="cloud")
+    old_client = Device(srv, "olduser")
+    st, res = request(srv.url, "POST", "/api/auth/register", {"username": "olduser", "password": old_client.password})
+    assert st == 200, res
+    old_client.token = res["token"]
+    old_client.connect(BOB_GH)
+    old_client.settings(sync_mode="manual", conflict_policy="cloud")
+    for dev, repo in ((alice, "alice/vault"), (old_client, "bob/vault")):
+        assert dev.push()[0] == 200
+        before = dev.blob()
+        newer = {**before["envelope"], "meta": {**before["envelope"]["meta"], "last_modified": int(time.time()) + 60}}
+        for name, text in changed_around(newer).items():
+            gh.write(repo, text.encode())
+            st, res = dev.pull(resolution="cloud")
+            assert dev.blob() == before, f"{dev.username}, {name}: the vault was replaced"
+            assert st in (409, 422), f"{dev.username}, {name}: expected a rejection, got {st} {res}"
+    assert Device(srv, "alice").login().titles() == ["Alice bank"]
+    assert request(srv.url, "POST", "/api/vault/unlock", {"username": "olduser", "password": old_client.password})[0] == 200
+
+
 def s5_foreign_file_is_never_overwritten():
     fresh_github()
     srv = server()
@@ -504,6 +579,22 @@ def s6_status_tells_the_truth():
     assert (st["sync_mode"], st["conflict_policy"], st["state"]) == ("manual", "local", "disconnected"), "settings were lost"
 
 
+def s6_a_file_that_does_not_open_is_an_error():
+    fresh_github()
+    srv = server()
+    alice = connected_device(srv, "alice", ALICE_GH, [item("a1", "Alice bank")])
+    assert alice.push()[0] == 200
+    good = alice.blob()["envelope"]
+    broken = {**good, "cipher": {**good["cipher"], "tag_base64": base64.b64encode(b"0" * 16).decode()}}
+    gh.write("alice/vault", json.dumps(broken).encode())
+    assert alice.pull()[0] == 422
+    status = alice.status()
+    assert (status["state"], (status["last_error"] or {}).get("code")) == ("error", "remote_unreadable"), f"after a file that does not open: {status['state']}"
+    gh.write("alice/vault", json.dumps(good).encode())
+    alice.pull()
+    assert alice.status()["state"] == "synced", "the error stays after the file was repaired"
+
+
 def s6_revoked_token_asks_to_reconnect():
     fresh_github()
     srv = server()
@@ -535,6 +626,7 @@ CHECKS = [
     ("S1 a lookalike user name is another account", s1_lookalike_name_is_another_account),
     ("S1 a visitor without an account gets no machine vault or token", s1_visitor_gets_no_machine_vault),
     ("S1 a stranger cannot replace the vault of this machine", s1_machine_vault_cannot_be_replaced_by_a_stranger),
+    ("S1 disconnecting also ends the team's use of the token", s1_disconnect_also_ends_the_teams_use_of_the_token),
     ("S1 two accounts sharing one repository keep separate files", s1_shared_repo_keeps_two_files),
     ("S1 GitHub sign-in connects only the account that started it", s1_oauth_connects_only_the_account_that_started_it),
     ("S1 a sign-in link cannot capture another person's GitHub", s1_oauth_link_cannot_capture_someone_elses_github),
@@ -553,8 +645,10 @@ CHECKS = [
     ("S3 an earlier version can be restored", s3_restore_brings_an_earlier_version_back),
     ("S4 a vault over 1 MB comes back byte for byte", s4_large_vault_round_trip),
     ("S5 damaged files and files of other accounts are rejected", s5_bad_files_are_rejected),
+    ("S5 a file with changed details around the vault is refused", s5_changed_details_around_the_vault_are_refused),
     ("S5 another account's file is never overwritten", s5_foreign_file_is_never_overwritten),
     ("S6 status follows connect, failed push, disconnect and restart", s6_status_tells_the_truth),
+    ("S6 a cloud file that does not open is shown as an error", s6_a_file_that_does_not_open_is_an_error),
     ("S6 a revoked token is reported as such", s6_revoked_token_asks_to_reconnect),
     ("S6 a public repository is refused", s6_public_repo_is_refused),
 ]

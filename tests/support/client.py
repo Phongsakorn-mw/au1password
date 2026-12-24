@@ -239,7 +239,8 @@ class Device:
         try:
             remote = decrypt(res["envelope"], self.key)
         except Exception:
-            return 422, {"code": "remote_corrupt", "error": "client could not decrypt the cloud file"}
+            self.call("POST", "/api/sync/unreadable", {"revision": res["revision"]})
+            return 422, {"code": "remote_unreadable", "error": "client could not decrypt the cloud file"}
         envelope = res["envelope"]
         if res["mode"] == "merge":
             local = self.vault()

@@ -184,6 +184,22 @@ const CHECKS = [
     assert.deepEqual(await page.titles(), ["Keep me"]);
   }],
 
+  ["S5 a cloud file that does not open is refused, and the page keeps saying so", async world => {
+    const { github, page } = await connected(world, { items: ["Keep me"] });
+    await page.click(PUSH);
+    await page.waitText(PILL, /synced/i);
+    const file = JSON.parse(await github.read("alice/au1password-vault"));
+    file.cipher.tag_base64 = Buffer.alloc(16).toString("base64");
+    await github.admin("write", { repo: "alice/au1password-vault" }, JSON.stringify(file));
+    await page.click(PULL);
+    await page.waitText("#syncMessage", /cannot be opened/i);
+    await page.waitText(PILL, /failed/i);
+    await page.reload();
+    await page.waitFor("!isVaultLocked()");
+    await page.waitText(PILL, /failed/i);
+    assert.deepEqual(await page.titles(), ["Keep me"]);
+  }],
+
   ["S5 a vault file from another account can only be opened with its own password", async world => {
     const github = await world.github(), server = await world.server({ github });
     const bobProfile = await world.browser.profile(), aliceProfile = await world.browser.profile();
