@@ -312,6 +312,17 @@ def u5_new_password_ends_quick_unlock():
     assert_quick_unlock_is_gone(dev, passkey, "a new master password")
 
 
+def u5_a_passkey_request_from_before_a_new_password_is_refused():
+    srv = on_localhost(server())
+    dev = Browser(srv, "alice").register([])
+    options = ok(dev.call("POST", "/api/unlock/passkey/register-options", dev.owner()), "options")
+    current, etag = dev.proof(), dev.blob()["etag"]
+    ok(dev.call("POST", "/api/auth/zk/change-password", {
+        "current_auth_proof_base64": current, "expected_etag": etag, **new_password_body(dev, "another master password")}), "change password")
+    st, res = dev.login().call("POST", "/api/unlock/passkey/register", Passkey().create(options["challenge"], srv.url))
+    assert st == 409, f"a passkey was confirmed with the old master password: {st} {res}"
+
+
 def recovery_key():
     key = ec.generate_private_key(ec.SECP256R1())
     return key, b64u(key.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint))
@@ -372,6 +383,28 @@ def u6_2fa_is_required_to_set_up():
     ok(add_passkey(dev, totp_code=totp(secret)), "add passkey with 2FA")
 
 
+def u6_a_passkey_request_from_before_2fa_is_refused():
+    srv = on_localhost(server())
+    dev = Browser(srv, "alice").register([])
+    options = ok(dev.call("POST", "/api/unlock/passkey/register-options", dev.owner()), "options before 2FA")
+    enable_2fa(dev)
+    st, res = dev.call("POST", "/api/unlock/passkey/register", Passkey().create(options["challenge"], srv.url))
+    assert st == 409, f"a passkey request from before 2FA was finished without passing 2FA: {st} {res}"
+    assert ok(dev.call("GET", "/api/unlock/methods"), "list")["methods"] == []
+
+
+def u6_turning_on_2fa_ends_the_other_sessions():
+    srv = server()
+    here = Browser(srv, "alice").register([item("a", "Bank")])
+    elsewhere, bob = Browser(srv, "alice").login(), Browser(srv, "bob").register([])
+    enable_2fa(here)
+    assert elsewhere.call("GET", "/api/vault/blob")[0] == 401, "a sign-in that never passed 2FA is still open"
+    srv.restart()
+    assert elsewhere.call("GET", "/api/vault/blob")[0] == 401, "a sign-in that never passed 2FA came back after a restart"
+    assert here.titles() == ["Bank"], "the browser that turned 2FA on was signed out"
+    assert bob.titles() == [], "another account was signed out"
+
+
 def u6_setup_needs_the_master_password():
     srv = on_localhost(server())
     dev = Browser(srv, "alice").register([])
@@ -408,7 +441,10 @@ CHECKS = [
     ("U4 database and log hold no PIN, vault key or master password", u4_server_never_holds_the_secrets),
     ("U5 a new master password ends PIN and passkey", u5_new_password_ends_quick_unlock),
     ("U5 account recovery ends PIN and passkey", u5_recovery_ends_quick_unlock),
+    ("U5 a passkey request from before a new master password is refused", u5_a_passkey_request_from_before_a_new_password_is_refused),
     ("U6 with 2FA on, setting up needs the authenticator code", u6_2fa_is_required_to_set_up),
+    ("U6 a passkey request from before 2FA is refused", u6_a_passkey_request_from_before_2fa_is_refused),
+    ("U6 turning on 2FA ends the other sessions", u6_turning_on_2fa_ends_the_other_sessions),
     ("U6 setting up needs the master password", u6_setup_needs_the_master_password),
     ("U6 a PIN session cannot take over account recovery", u6_pin_session_cannot_take_over_recovery),
 ]

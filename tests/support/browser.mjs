@@ -25,6 +25,15 @@ export async function until(check, what, timeout = 10000) {
   }
 }
 
+export function totp(secret) {
+  const bits = [...secret].map(c => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("");
+  const key = Buffer.from(bits.match(/.{8}/g).map(b => parseInt(b, 2)));
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30000)));
+  const mac = crypto.createHmac("sha1", key).update(counter).digest();
+  return String((mac.readUInt32BE(mac[19] & 15) & 0x7fffffff) % 1e6).padStart(6, "0");
+}
+
 export class GitHub {
   static async start() {
     const gh = new GitHub();
@@ -338,6 +347,14 @@ export class Page {
     await this.fill("#itemPasswordInput", password);
     await this.click("#btnSaveItemModal");
     await this.waitGone("#itemModal");
+  }
+
+  /** Turn on 2FA for the signed-in account. Returns the authenticator secret. */
+  async enable2fa() {
+    const post = (path, body) => this.eval(`fetch("${path}", { method: "POST", headers: getAuthHeaders(), body: ${JSON.stringify(JSON.stringify(body))} }).then(async r => ({ status: r.status, ...await r.json() }))`);
+    const { secret } = await post("/api/auth/2fa/setup", {});
+    assert.equal((await post("/api/auth/2fa/enable", { code: totp(secret) })).status, 200, "2FA was not turned on");
+    return secret;
   }
 
   async openSync() {

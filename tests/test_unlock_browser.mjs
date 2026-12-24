@@ -1,7 +1,7 @@
 // PIN and passkey unlock in the web vault, with a virtual authenticator.
 // usage: node tests/test_unlock_browser.mjs [--root <checkout>] [--only <text>]
 import crypto from "node:crypto";
-import { PASSWORD, assert, runChecks, until } from "./support/browser.mjs";
+import { PASSWORD, assert, runChecks, totp, until } from "./support/browser.mjs";
 
 const PIN = "7391540862";
 
@@ -58,15 +58,6 @@ async function enterPin(page, pin) {
 }
 
 const unlocked = (page, how) => page.waitFor("!isVaultLocked()", `unlock with ${how}`, 20000);
-
-function totp(secret) {
-  const bits = [...secret].map(c => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("");
-  const key = Buffer.from(bits.match(/.{8}/g).map(b => parseInt(b, 2)));
-  const counter = Buffer.alloc(8);
-  counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30000)));
-  const mac = crypto.createHmac("sha1", key).update(counter).digest();
-  return String((mac.readUInt32BE(mac[19] & 15) & 0x7fffffff) % 1e6).padStart(6, "0");
-}
 
 const CHECKS = [
   ["U1 set a PIN, lock, reload, unlock with it, then edit and save", async world => {
@@ -190,6 +181,25 @@ const CHECKS = [
     for (const [name, value] of Object.entries(secrets)) assert.ok(!local.includes(value), `localStorage contains the ${name}`);
   }],
 
+  ["U4 a PIN set-up that is under way never takes the next person's key", async world => {
+    const { server, page } = await vault(world);
+    const bob = await (await world.browser.profile()).open(server.url);
+    await bob.register("bob");
+    await page.eval(`{ const send = window.fetch; window.fetch = async (url, options) => {
+      const res = await send(url, options);
+      if (url === "/api/unlock/pin/enroll") await new Promise(go => { window.__release = go; });
+      return res;
+    }; }`);
+    await setPin(page);
+    await page.waitFor("window.__release", "the answer to the set-up", 20000);
+    await page.eval("lockVault()");
+    await page.signIn("bob");
+    await page.eval("window.__release()");
+    await new Promise(r => setTimeout(r, 1500));
+    const kept = await page.eval(`Object.values(JSON.parse(localStorage.getItem("au1_quick_unlock")).accounts).filter(a => a.pin).map(a => a.username)`);
+    assert.deepEqual(kept, [], "one person's PIN now opens the next person's vault key");
+  }],
+
   ["U5 changing the master password ends the PIN and the passkey", async world => {
     const { page } = await withPin(world);
     await page.addAuthenticator();
@@ -254,9 +264,7 @@ const CHECKS = [
   ["U6 an account with 2FA needs its code before a PIN or passkey is set up", async world => {
     const { page } = await vault(world);
     await page.addAuthenticator();
-    const secret = await page.eval(`fetch("/api/auth/2fa/setup", { method: "POST", headers: getAuthHeaders() }).then(r => r.json()).then(r => r.secret)`);
-    const enabled = await page.eval(`fetch("/api/auth/2fa/enable", { method: "POST", headers: getAuthHeaders(), body: JSON.stringify({ code: "${totp(secret)}", secret: "${secret}" }) }).then(r => r.status)`);
-    assert.equal(enabled, 200, "2FA was not enabled");
+    const secret = await page.enable2fa();
     await setPin(page);
     await page.waitVisible("#quickSetupTotp", 20000);
     await page.fill("#quickSetupTotp", "000000");

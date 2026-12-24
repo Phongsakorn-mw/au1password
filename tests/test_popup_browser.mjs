@@ -95,6 +95,44 @@ const checks = [
     assert.equal(await web.eval("vaultItems.length"), ITEMS.length);
   }],
 
+  ["S5 popup: a cloud file that opens but holds no vault is refused", async world => {
+    const { github, web, popup, api, connect } = await person(world, { items: ITEMS });
+    await connect("manual");
+    await api("/api/sync/push", {});
+    const before = await api("/api/vault/blob");
+    const file = await web.eval(`Au1Crypto.encryptVaultEnvelope({ version: 1, items: "damaged" }, activeVaultKey, activeVaultEnvelope.kdf).then(JSON.stringify)`);
+    await github.admin("write", { repo: REPO }, file);
+    await openTab(popup, "sync");
+    await popup.click("#btnSyncPull");
+    await popup.waitText("#syncFeedbackBox", /Not finished/);
+    assert.deepEqual(await api("/api/vault/blob"), before, "the stored vault was replaced");
+  }],
+
+  ["S1 popup: locking leaves no repository or state of the account in the popup", async world => {
+    const { popup, api, connect } = await person(world);
+    await connect("manual");
+    await api("/api/sync/push", {});
+    await openTab(popup, "sync");
+    await popup.waitText("#syncTargetFolder", new RegExp(REPO));
+    await popup.waitText("#syncStatusBadge", /^Synced$/);
+    await popup.click("#btnQuickLock");
+    await popup.waitVisible("#lockedView");
+    const left = await popup.eval(`["syncTargetFolder", "syncStatusBadge", "headerSyncText", "syncLastTimestamp", "syncModeVal"].map(id => document.getElementById(id).textContent)`);
+    assert.deepEqual(left, ["–", "Not connected", "Not connected", "Never", "–"]);
+  }],
+
+  ["U6 popup: a sign-in from before 2FA was turned on cannot set a PIN", async world => {
+    const { web, popup } = await person(world, { items: ITEMS });
+    await web.enable2fa();
+    await openTab(popup, "settings");
+    await popup.fill("#inputPinNew", "482913");
+    await popup.fill("#inputPinConfirm", "482913");
+    await popup.click("#btnSavePin");
+    await popup.waitVisible("#lockedView");
+    assert.equal(await popup.visible("#pinUnlockBox"), false, "the PIN was set");
+    await popup.waitText("#popupUnlockError", /expired/i);
+  }],
+
   ["U3 a passkey made for the web vault works with the extension installed", async world => {
     const { web } = await person(world);
     await web.addAuthenticator();

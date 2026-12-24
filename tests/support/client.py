@@ -133,14 +133,17 @@ class Server:
         self.log_path.unlink(missing_ok=True)
 
 
-def encrypt(vault, key, salt, iterations=ITERATIONS):
+def seal(plain, key):
     iv = os.urandom(12)
-    sealed = AESGCM(key).encrypt(iv, json.dumps(vault).encode(), AAD)
+    sealed = AESGCM(key).encrypt(iv, plain, AAD)
+    return {"cipher": {"algorithm": "AES-256-GCM", "iv_base64": b64(iv), "tag_base64": b64(sealed[-16:])}, "ciphertext_base64": b64(sealed[:-16])}
+
+
+def encrypt(vault, key, salt, iterations=ITERATIONS):
     return {
         "version": 1, "format": "au1password-vault-v1",
         "kdf": {"algorithm": "PBKDF2-HMAC-SHA256", "salt_base64": b64(salt), "iterations": iterations},
-        "cipher": {"algorithm": "AES-256-GCM", "iv_base64": b64(iv), "tag_base64": b64(sealed[-16:])},
-        "ciphertext_base64": b64(sealed[:-16]),
+        **seal(json.dumps(vault).encode(), key),
         "meta": {"last_modified": int(time.time()), "item_count": len(vault.get("items", []))},
     }
 

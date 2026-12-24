@@ -48,7 +48,114 @@ async function diverged(world, policy) {
   return { github: a.github, pageA, pageB };
 }
 
+/** The page's next call of this crypto function waits until release(page). */
+const hold = (page, name) => page.eval(`(() => {
+  const real = Au1Crypto.${name};
+  window.__holding = false;
+  Au1Crypto.${name} = async (...args) => {
+    Au1Crypto.${name} = real;
+    window.__holding = true;
+    await new Promise(go => { window.__release = go; });
+    return real(...args);
+  };
+})()`);
+const release = page => page.eval("window.__release()");
+
+async function signOut(page) {
+  await page.click("#btnLogoutUser");
+  await page.waitVisible("#unlockModal");
+}
+
+/** bob has an account with one item. Returns what the server holds for him, read in his own browser. */
+async function bobElsewhere(world, server) {
+  const own = await (await world.browser.profile()).open(server.url);
+  await own.register("bob");
+  await own.addItem("Bob's item");
+  return async () => {
+    await own.reload();
+    await own.waitFor("!isVaultLocked()");
+    return own.titles();
+  };
+}
+
 const CHECKS = [
+  ["S1 signing out leaves nothing of the account in the page for the next person", async world => {
+    const { page } = await connected(world, { items: ["Alice's item"] });
+    await page.click(PUSH);
+    await page.waitText(PILL, /synced/i);
+    await page.click("#syncVersions summary");
+    await page.eval(`document.getElementById("syncRepoInput").value = "alice-private-repo"`);
+    const traces = () => page.eval(`(() => {
+      const typed = [...document.querySelectorAll("input, textarea")].map(field => field.value);
+      return [document.body.outerHTML, ...typed].join("\\n").match(/.{0,60}(alice|Item-pass-1|authorize\\?).{0,40}/gi) || [];
+    })()`);
+    assert.ok((await traces()).length > 3, "the check itself finds nothing");
+    await closeSync(page);
+    await signOut(page);
+    assert.deepEqual(await traces(), [], "still in the page after signing out");
+    assert.equal(await page.eval(`document.querySelector("${PILL}").dataset.state`), "disconnected");
+    await page.register("bob");
+    await page.openSync();
+    await page.waitText(PILL, /not connected/i);
+    assert.equal(await page.eval(`document.getElementById("syncVersions").open`), false);
+    assert.deepEqual(await traces(), [], "shown to the next person");
+  }],
+
+  ["S1 connecting tells the browser's other tabs no names", async world => {
+    const github = await world.github(), server = await world.server({ github }), profile = await world.browser.profile();
+    const alice = await profile.open(server.url), bob = await profile.open(server.url);
+    await alice.register("alice");
+    await bob.register("bob");
+    await bob.eval(`window.__heard = []; new BroadcastChannel("au1_sync").onmessage = e => window.__heard.push(e.data)`);
+    await alice.connectGitHub(profile, github, "alice");
+    await alice.waitText(PILL, /synced/i);
+    const heard = await until(() => bob.eval("window.__heard.length && JSON.stringify(window.__heard)"), "the message to other tabs");
+    assert.doesNotMatch(heard, /alice/, "another account's tab was told who connected");
+    await bob.waitText(PILL, /not connected/i);
+  }],
+
+  ["S1 opening another file stops when that person signs out", async world => {
+    const github = await world.github(), server = await world.server({ github }), profile = await world.browser.profile();
+    const carol = await (await world.browser.profile()).open(server.url);
+    await carol.register("carol", "another long password");
+    await carol.addItem("Carol's item");
+    await github.admin("write", { repo: "alice/au1password-vault" }, await carol.eval("JSON.stringify(activeVaultEnvelope)"));
+    const bobsTitles = await bobElsewhere(world, server);
+    const page = await profile.open(server.url);
+    await page.register("alice");
+    await page.connectGitHub(profile, github, "alice");
+    await page.fill("#syncOtherPassword", "another long password");
+    await hold(page, "decryptVaultEnvelope");
+    await page.click("#btnSyncOtherOpen");
+    await page.waitFor("window.__holding", "the file to be opened");
+    await closeSync(page);
+    await signOut(page);
+    await page.signIn("bob");
+    await release(page);
+    await new Promise(r => setTimeout(r, 2500));
+    assert.deepEqual(await page.titles(), ["Bob's item"], "the file was brought into the next person's page");
+    assert.deepEqual(await bobsTitles(), ["Bob's item"], "the file was saved into the next person's vault");
+  }],
+
+  ["S1 a save that is under way stops when the vault locks and someone else signs in", async world => {
+    const server = await world.server(), bobsTitles = await bobElsewhere(world, server);
+    const page = await (await world.browser.profile()).open(server.url);
+    await page.register("alice");
+    await page.addItem("Alice's item");
+    await page.eval("openNewItemModal('login')");
+    await page.fill("#itemTitleInput", "Alice's second item");
+    await page.fill("#itemPasswordInput", "Item-pass-1!");
+    await hold(page, "encryptVaultEnvelope");
+    await page.click("#btnSaveItemModal");
+    await page.waitFor("window.__holding", "the save to start");
+    await page.eval("lockVault()");
+    await page.signIn("bob");
+    await release(page);
+    await new Promise(r => setTimeout(r, 1500));
+    assert.deepEqual(await page.titles(), ["Bob's item"], "the items of one person are on the next person's screen");
+    assert.deepEqual(await bobsTitles(), ["Bob's item"], "the next person's vault was replaced");
+  }],
+
   ["S6 connecting names the repository and shows it as synced", async world => {
     const github = await world.github(), server = await world.server({ github }), profile = await world.browser.profile();
     const page = await profile.open(server.url);
@@ -198,6 +305,23 @@ const CHECKS = [
     await page.waitFor("!isVaultLocked()");
     await page.waitText(PILL, /failed/i);
     assert.deepEqual(await page.titles(), ["Keep me"]);
+  }],
+
+  ["S5 a cloud file that opens but holds no vault is refused", async world => {
+    const { github, page } = await connected(world, { policy: "cloud", items: ["Keep me"] });
+    await page.click(PUSH);
+    await page.waitText(PILL, /synced/i);
+    const blob = () => page.eval(`fetch("/api/vault/blob", { headers: getAuthHeaders() }).then(r => r.text())`);
+    const before = await blob();
+    for (const vault of [{ version: 1, items: "damaged" }, { version: 1, items: { a: {} } }, { version: 1, items: ["a"] }, { version: 1 }, []]) {
+      const file = await page.eval(`Au1Crypto.encryptVaultEnvelope(${JSON.stringify(vault)}, activeVaultKey, activeVaultEnvelope.kdf).then(JSON.stringify)`);
+      await github.admin("write", { repo: "alice/au1password-vault" }, file);
+      await page.click(PULL);
+      await page.waitText("#syncMessage", /cannot be opened/i);
+      await page.waitText(PILL, /failed/i);
+      assert.equal(await blob(), before, `${JSON.stringify(vault)} replaced the stored vault`);
+      assert.deepEqual(await page.titles(), ["Keep me"]);
+    }
   }],
 
   ["S5 a vault file from another account can only be opened with its own password", async world => {

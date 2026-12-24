@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "support"))
-from client import Device, Server, decrypt, eventually, item, request, run_checks
+from client import Device, Server, decrypt, eventually, item, request, run_checks, seal, unb64
 from fake_github import FakeGitHub
 
 ap = argparse.ArgumentParser()
@@ -170,6 +170,19 @@ def s1_machine_vault_cannot_be_replaced_by_a_stranger():
     assert request(srv.url, "POST", "/api/vault/unlock", {"password": "owner password"})[0] == 200, "the owner cannot open the vault any more"
 
 
+def s1_a_vault_cannot_be_replaced_by_one_with_another_key():
+    """A page that mixes up two sessions sends alice's file with bob's sign-in. bob could never open it."""
+    fresh_github()
+    srv = server()
+    alice, bob = Device(srv, "alice").register([item("a1", "Alice bank")]), Device(srv, "bob").register([item("b1", "Bob mail")])
+    before = bob.blob()
+    for etag in ({"expected_etag": before["etag"]}, {}):
+        st, res = bob.call("PUT", "/api/vault/blob", {"envelope": alice.blob()["envelope"], **etag})
+        assert bob.blob() == before, f"bob's vault was replaced by alice's: {st}"
+        assert st == 409, f"expected a rejection, got {st} {res}"
+    assert request(srv.url, "POST", "/api/vault/lock", {}, bob.token)[0] == 200 and bob.login().titles() == ["Bob mail"]
+
+
 def s1_disconnect_also_ends_the_teams_use_of_the_token():
     fresh_github()
     srv = server()
@@ -259,6 +272,23 @@ def s1_oauth_link_cannot_capture_someone_elses_github():
     gh.oauth_codes["code-alice"] = "alice"
     oauth_open(f"{srv.url}/api/sync/github/callback?code=code-alice&state={state}")
     assert "alice/" not in json.dumps(bob.status()), "bob captured alice's GitHub account with a shared link"
+
+
+def s1_oauth_ends_with_the_session_that_started_it():
+    """alice starts to connect and signs out. Whoever uses the browser next finishes GitHub's page with their own account."""
+    fresh_github()
+    srv = server(env={"GITHUB_CLIENT_ID": "cid", "GITHUB_CLIENT_SECRET": "csecret"})
+    alice = Device(srv, "alice").register([item("a1", "Alice bank")])
+    for way in ("callback", "confirm"):
+        state, cookie = start_oauth(alice)
+        assert alice.call("POST", "/api/auth/logout", {})[0] == 200
+        gh.oauth_codes["code-bob"] = "bob"
+        if way == "callback":
+            oauth_open(f"{srv.url}/api/sync/github/callback?code=code-bob&state={state}", cookie)
+        else:
+            request(srv.url, "POST", "/api/sync/github/confirm", {"state": state, "code": "code-bob"})
+        assert "bob/" not in json.dumps(alice.login().status()), f"{way}: alice's account took the GitHub account of the next person"
+    assert not gh.repos, f"a repository was made for a sign-in that had ended: {sorted(gh.repos)}"
 
 
 def s2_auto_pushes_after_save():
@@ -538,6 +568,27 @@ def s5_changed_details_around_the_vault_are_refused():
     assert request(srv.url, "POST", "/api/vault/unlock", {"username": "olduser", "password": old_client.password})[0] == 200
 
 
+def s5_a_file_that_opens_but_holds_no_vault_is_refused():
+    """Only a session whose key the server holds. The browser tests cover the clients that open the file themselves."""
+    fresh_github()
+    srv = server()
+    old_client = Device(srv, "olduser")
+    st, res = request(srv.url, "POST", "/api/auth/register", {"username": "olduser", "password": old_client.password})
+    assert st == 200, res
+    old_client.token = res["token"]
+    old_client.connect(BOB_GH)
+    old_client.settings(sync_mode="manual", conflict_policy="cloud")
+    assert old_client.push()[0] == 200
+    before = old_client.blob()
+    kdf = before["envelope"]["kdf"]
+    key = old_client.derive(unb64(kdf["salt_base64"]), kdf["iterations"])
+    for vault in ({"items": "damaged"}, {"items": {"a1": {}}}, {"items": ["a1"]}, {"items": [], "folders": "damaged"}, {}, [], None):
+        gh.write("bob/vault", json.dumps({**before["envelope"], **seal(json.dumps(vault).encode(), key)}).encode())
+        st, res = old_client.pull(resolution="cloud")
+        assert old_client.blob() == before, f"{vault}: the vault was replaced"
+        assert st == 422, f"{vault}: expected a rejection, got {st} {res}"
+
+
 def s5_foreign_file_is_never_overwritten():
     fresh_github()
     srv = server()
@@ -626,10 +677,12 @@ CHECKS = [
     ("S1 a lookalike user name is another account", s1_lookalike_name_is_another_account),
     ("S1 a visitor without an account gets no machine vault or token", s1_visitor_gets_no_machine_vault),
     ("S1 a stranger cannot replace the vault of this machine", s1_machine_vault_cannot_be_replaced_by_a_stranger),
+    ("S1 a vault cannot be replaced by one with another key", s1_a_vault_cannot_be_replaced_by_one_with_another_key),
     ("S1 disconnecting also ends the team's use of the token", s1_disconnect_also_ends_the_teams_use_of_the_token),
     ("S1 two accounts sharing one repository keep separate files", s1_shared_repo_keeps_two_files),
     ("S1 GitHub sign-in connects only the account that started it", s1_oauth_connects_only_the_account_that_started_it),
     ("S1 a sign-in link cannot capture another person's GitHub", s1_oauth_link_cannot_capture_someone_elses_github),
+    ("S1 signing out ends a GitHub sign-in that is under way", s1_oauth_ends_with_the_session_that_started_it),
     ("S2 auto pushes after a save", s2_auto_pushes_after_save),
     ("S2 manual never pushes by itself", s2_manual_never_pushes_alone),
     ("S2 periodic pushes on schedule and only when something changed", s2_periodic_pushes_on_schedule),
@@ -646,6 +699,7 @@ CHECKS = [
     ("S4 a vault over 1 MB comes back byte for byte", s4_large_vault_round_trip),
     ("S5 damaged files and files of other accounts are rejected", s5_bad_files_are_rejected),
     ("S5 a file with changed details around the vault is refused", s5_changed_details_around_the_vault_are_refused),
+    ("S5 a file that opens but holds no vault is refused", s5_a_file_that_opens_but_holds_no_vault_is_refused),
     ("S5 another account's file is never overwritten", s5_foreign_file_is_never_overwritten),
     ("S6 status follows connect, failed push, disconnect and restart", s6_status_tells_the_truth),
     ("S6 a cloud file that does not open is shown as an error", s6_a_file_that_does_not_open_is_an_error),
