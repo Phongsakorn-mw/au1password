@@ -27,7 +27,7 @@ const ITEMS = [
 ];
 const OWN_TEXT = JSON.stringify(ITEMS) + ITEMS.map(i => i.notes).join() + "Research and development shared vault";
 
-/** Goes through the screens in the order a person meets them. show(name, fn) opens one, inspects it and closes it. */
+/** Goes through the screens in the order a person meets them. show(name, fn) opens one, inspects it and closes it. fn may return another tab to look at. */
 async function tour(world, page, github, show) {
   const run = code => page.eval(`(async () => { ${code} })()`);
   const close = id => run(`closeModal(${JSON.stringify(id)})`);
@@ -83,8 +83,14 @@ async function tour(world, page, github, show) {
   const push = () => run(`await fetch("/api/sync/push", { method: "POST", headers: getAuthHeaders(), body: "{}" });`);
   const state = wanted => until(async () => (await page.eval(`fetch("/api/sync/status", { headers: getAuthHeaders() }).then(r => r.json())`)).state === wanted, `sync state ${wanted}`);
   await sync("sync-not-connected", async () => {});
+  let question;
+  await show("sync-which-account", async () => {
+    question = await page.comeBackFromGitHub(world.profile, github, "alice", world.look);
+    await question.waitVisible("#go");
+    return question;
+  });
   await show("sync-connected", async () => {
-    await page.connectGitHub(world.profile, github, "alice");
+    await question.click("#go");
     await page.waitVisible("#syncConnected");
   }, () => page.click("#syncHubModal .modal-header button"));
   await run(`await fetch("/api/sync/config", { method: "POST", headers: getAuthHeaders(), body: JSON.stringify({ sync_mode: "manual", conflict_policy: "prompt" }) });`);
@@ -154,18 +160,18 @@ for (const [size, box] of Object.entries(SIZES)) for (const lang of ["en", "th"]
     const show = async (name, open, close) => {
       screens += 1;
       try {
-        await open();
-        await page.eval("new Promise(done => requestAnimationFrame(() => setTimeout(done, 40)))");
-        if (SHOTS) await page.screenshot(path.join(SHOTS, look, `${String(screens).padStart(2, "0")}-${name}.png`));
-        for (const finding of await page.eval(`(${inspect})(${JSON.stringify(lang)}, ${JSON.stringify(OWN_TEXT)})`)) findings.push(`${name}: ${finding}`);
-        for (const problem of page.problems.splice(0)) if (!/status of (40[0-9]|422)/.test(problem)) findings.push(`${name}: ${problem}`);
+        const other = await open(), seen = other?.screenshot ? other : page;
+        await seen.eval("new Promise(done => requestAnimationFrame(() => setTimeout(done, 40)))");
+        if (SHOTS) await seen.screenshot(path.join(SHOTS, look, `${String(screens).padStart(2, "0")}-${name}.png`));
+        for (const finding of await seen.eval(`(${inspect})(${JSON.stringify(lang)}, ${JSON.stringify(OWN_TEXT)})`)) findings.push(`${name}: ${finding}`);
+        for (const problem of [...page.problems.splice(0), ...(seen === page ? [] : seen.problems)]) if (!/status of (40[0-9]|422)/.test(problem)) findings.push(`${name}: ${problem}`);
         await close?.();
       } catch (err) {
         findings.push(`${name}: ${err.message}`);
         throw new Error(`stopped at "${name}" after ${findings.length} findings\n${findings.join("\n")}`);
       }
     };
-    await tour({ ...world, profile }, page, github, show);
+    await tour({ ...world, profile, look: { ...box, lang, theme } }, page, github, show);
     assert.equal(findings.length, 0, `${findings.length} findings on ${screens} screens\n${findings.join("\n")}`);
   }]);
 }

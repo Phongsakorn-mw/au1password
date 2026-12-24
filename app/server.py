@@ -23,7 +23,6 @@ import re
 import hmac
 import hashlib
 from html import escape as html_escape
-from http.cookies import CookieError, SimpleCookie
 import ipaddress
 import struct
 import urllib.parse
@@ -2869,18 +2868,16 @@ body{{font:16px/1.6 system-ui,"Noto Sans Thai",sans-serif;background:light-dark(
 main{{max-width:420px;padding:28px;border:1px solid light-dark(#d9dee7,#2a313d);border-radius:14px;background:light-dark(#fff,#171b23)}}
 h1{{font-size:20px;margin:0 0 8px}}p{{margin:0 0 16px;overflow-wrap:anywhere}}
 button{{font:inherit;font-weight:600;padding:10px 18px;border:0;border-radius:9px;background:#2563eb;color:#fff;cursor:pointer}}
-</style></head><body><main><h1>{html_escape(title)}</h1><p>{html_escape(text)}</p>{extra}</main></body></html>"""
+</style><script>document.documentElement.style.colorScheme = ["light", "white"].includes(localStorage.getItem("au1_theme")) ? "light" : "dark";</script></head><body><main><h1>{html_escape(title)}</h1><p>{html_escape(text)}</p>{extra}</main></body></html>"""
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self._apply_security_headers(origin)
         self.end_headers()
         self.wfile.write(page.encode("utf-8"))
 
-    def _send_json(self, data, status=200, origin=None, cookie=None):
+    def _send_json(self, data, status=200, origin=None):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        if cookie:
-            self.send_header("Set-Cookie", cookie)
         self._apply_security_headers(origin)
         self.end_headers()
         self.wfile.write(json.dumps(data).encode("utf-8"))
@@ -4429,8 +4426,8 @@ button{{font:inherit;font-weight:600;padding:10px 18px;border:0;border-radius:9p
             "message": f"{'Created private' if created['created'] else 'Connected to existing'} repo {created['full_name']}"
         }, 200, origin)
 
-    # Connecting GitHub with OAuth. The state ties the redirect to the account that started it, and the cookie
-    # ties it to the browser. A redirect without the cookie can be somebody else's link, so it has to be confirmed.
+    # Connecting GitHub with OAuth. The state ties the redirect to the account that started it. The person who comes
+    # back from GitHub can be someone else, by a shared link or a shared browser, so the page names the account and asks.
 
     @staticmethod
     def _github_oauth_app() -> tuple:
@@ -4453,7 +4450,7 @@ button{{font:inherit;font-weight:600;padding:10px 18px;border:0;border-radius:9p
                 "error": f"GitHub sign-in is not set up on this server. Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET (callback URL: {callback_url})."
             }, 400, origin)
             return
-        state, browser, now = secrets.token_urlsafe(24), secrets.token_urlsafe(24), time.time()
+        state, now = secrets.token_urlsafe(24), time.time()
         with state_lock:
             for old in [k for k, v in oauth_states.items() if v.get("expires_at", 0) < now]:
                 oauth_states.pop(old, None)
@@ -4462,15 +4459,13 @@ button{{font:inherit;font-weight:600;padding:10px 18px;border:0;border-radius:9p
                 "account_key": key,
                 "username": sess.get("username") or "",
                 "session_token": self._extract_token(),
-                "browser": browser,
                 "lang": "th" if req.get("lang") == "th" else "en",
                 "redirect_uri": callback_url,
                 "repo_name": str(req.get("repo_name", "")).strip(),
                 "expires_at": now + 600
             }
         query = urllib.parse.urlencode({"client_id": client_id, "redirect_uri": callback_url, "scope": "repo", "state": state})
-        cookie = f"au1_github_oauth={browser}; Path=/api/sync/github; Max-Age=600; HttpOnly; SameSite=Lax{'; Secure' if proto == 'https' else ''}"
-        self._send_json({"success": True, "auth_url": f"https://github.com/login/oauth/authorize?{query}", "callback_url": callback_url}, 200, origin, cookie)
+        self._send_json({"success": True, "auth_url": f"https://github.com/login/oauth/authorize?{query}", "callback_url": callback_url}, 200, origin)
 
     def _github_oauth_state(self, state, take: bool):
         with state_lock:
@@ -4485,43 +4480,36 @@ button{{font:inherit;font-weight:600;padding:10px 18px;border:0;border-radius:9p
         if not record or not code:
             self._send_html("GitHub was not connected", params.get("error", ["This sign-in link is invalid or has expired. Start again from the Sync Center."])[0], 400, origin)
             return
-        try:
-            cookie = SimpleCookie(self.headers.get("Cookie") or "").get("au1_github_oauth")
-        except CookieError:
-            cookie = None
         thai = record["lang"] == "th"
-        if not cookie or not hmac.compare_digest(cookie.value.encode(), record["browser"].encode()):
-            account = record["username"] or ("vault ในเครื่องนี้" if thai else "the vault on this computer")
-            ask = json.dumps({"state": state, "code": code}).replace("<", "\\u003c")
-            self._send_html(
-                "เชื่อม GitHub กับบัญชีนี้หรือไม่" if thai else "Connect your GitHub to this account?",
-                f"บัญชี Au1Password “{account}” จะเก็บ vault ไว้ใน GitHub ของคุณ ทำต่อเฉพาะเมื่อนี่คือบัญชีของคุณเอง" if thai
-                else f"The Au1Password account “{account}” will store its vault in your GitHub. Continue only if this is your own account.",
-                200, origin,
-                f"""<button id="go">{'ใช่ เชื่อมต่อ' if thai else 'Yes, connect it'}</button><script>
+        account = record["username"] or ("vault ในเครื่องนี้" if thai else "the vault on this computer")
+        ask = json.dumps({"state": state, "code": code}).replace("<", "\\u003c")
+        self._send_html(
+            "เชื่อม GitHub กับบัญชีนี้หรือไม่" if thai else "Connect your GitHub to this account?",
+            f"บัญชี Au1Password “{account}” จะเก็บ vault ไว้ใน GitHub ของคุณ ทำต่อเฉพาะเมื่อนี่คือบัญชีของคุณเอง" if thai
+            else f"The Au1Password account “{account}” will store its vault in your GitHub. Continue only if this is your own account.",
+            200, origin,
+            f"""<button id="go">{'ใช่ เชื่อมต่อ' if thai else 'Yes, connect it'}</button><script>
 document.getElementById("go").onclick = async () => {{
+  document.getElementById("go").disabled = true;
   const res = await fetch("/api/sync/github/confirm", {{method: "POST", headers: {{"Content-Type": "application/json"}}, body: JSON.stringify({ask})}});
   const data = await res.json();
   document.querySelector("h1").textContent = data.title;
   document.querySelector("p").textContent = data.text;
   document.getElementById("go").remove();
+  if (!data.success) return;
+  new BroadcastChannel("au1_sync").postMessage("connected");
+  setTimeout(() => window.close(), 800);
 }};</script>""")
-            return
-        title, text, result = self._finish_github_oauth(state, code)
-        done = ""
-        if result:
-            done = "<script>new BroadcastChannel('au1_sync').postMessage('connected'); setTimeout(() => window.close(), 800);</script>"
-        self._send_html(title, text, 200 if result else 502, origin, done)
 
     def _confirm_github_oauth(self, req: dict, origin) -> None:
-        title, text, result = self._finish_github_oauth(str(req.get("state") or ""), str(req.get("code") or ""))
-        self._send_json({"success": bool(result), "title": title, "text": text}, 200 if result else 502, origin)
+        title, text, connected = self._finish_github_oauth(str(req.get("state") or ""), str(req.get("code") or ""))
+        self._send_json({"success": connected, "title": title, "text": text}, 200 if connected else 502, origin)
 
     def _finish_github_oauth(self, state: str, code: str) -> tuple:
-        """Exchange the code and connect the account that started the flow. Returns (title, text, repo info or None)."""
+        """Exchange the code and connect the account that started the flow. Returns (title, text, connected)."""
         record = self._github_oauth_state(state, take=True)
         if not record:
-            return "GitHub was not connected", "This sign-in link is invalid or has expired. Start again from the Sync Center.", None
+            return "GitHub was not connected", "This sign-in link is invalid or has expired. Start again from the Sync Center.", False
         thai = record["lang"] == "th"
         client_id, client_secret = self._github_oauth_app()
         try:
@@ -4540,12 +4528,12 @@ document.getElementById("go").onclick = async () => {{
             sync_engine.connect_github(record["account_key"], answer["access_token"], created)
             _resume_teams(record["username"], answer["access_token"], created["login"])
         except Exception as e:
-            return "เชื่อมต่อ GitHub ไม่สำเร็จ" if thai else "GitHub was not connected", str(e), None
+            return "เชื่อมต่อ GitHub ไม่สำเร็จ" if thai else "GitHub was not connected", str(e), False
         repo = created["full_name"]
         return (
             "เชื่อมต่อ GitHub แล้ว" if thai else "GitHub connected",
             f"vault จะซิงก์กับ private repo {repo} ปิดหน้านี้ได้เลย" if thai else f"Your vault syncs with the private repo {repo}. You can close this page.",
-            {"repo": repo, "branch": created["default_branch"], "created": created["created"], "login": created["login"]},
+            True,
         )
 
     def _quick_unlock_session(self, origin):

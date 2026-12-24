@@ -383,8 +383,8 @@ export class Page {
     await this.waitVisible("#settingsModal");
   }
 
-  /** Press Connect, come back from GitHub's page after the person there approved it, and confirm the account. */
-  async connectGitHub(profile, github, login) {
+  /** Press Connect and come back from GitHub's page after the person there approved it. Returns the page that opens then. */
+  async comeBackFromGitHub(profile, github, login, look) {
     await this.openSync();
     await this.eval("window.__opened = null");
     await this.click("#btnConnectGithubOAuth");
@@ -393,8 +393,12 @@ export class Page {
     const code = crypto.randomUUID();
     await github.admin("oauth-code", { login, code });
     const back = `${authorize.searchParams.get("redirect_uri")}?${new URLSearchParams({ state: authorize.searchParams.get("state"), code })}`;
-    const answer = await profile.open(back);
-    if (await answer.visible("#go")) await answer.click("#go");
+    return profile.open(back, look);
+  }
+
+  async connectGitHub(profile, github, login) {
+    const question = await this.comeBackFromGitHub(profile, github, login);
+    if (await question.visible("#go")) await question.click("#go");
   }
 
   titles() { return this.eval("vaultItems.filter(i => !i.trashed).map(i => i.title).sort()"); }
