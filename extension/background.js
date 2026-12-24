@@ -2546,6 +2546,23 @@ async function fetchWithFallback(serverUrl, primaryPath, fallbackPath, options =
   return { res: fbRes, data: fbData };
 }
 
+// The server cannot open the vault, so this device proves that the cloud file opens before it replaces anything.
+async function commitPulledVault(serverUrl, pulled) {
+  const session = await ensureUnlockedSession({ refreshTimer: false });
+  try {
+    await Au1Crypto.decryptVaultEnvelope(pulled.envelope, session.key);
+  } catch (_) {
+    throw new Error("The cloud file is damaged. Your vault was not changed.");
+  }
+  const res = await fetchWithTimeout(`${serverUrl}/api/sync/commit`, {
+    method: "POST",
+    headers: { ...(await getAuthHeaders()), "Content-Type": "application/json" },
+    body: JSON.stringify({ envelope: pulled.envelope, expected_etag: pulled.expected_etag, revision: pulled.revision })
+  });
+  const data = await readJsonSafe(res);
+  if (!res.ok || !data.success) throw new Error(data.error || "Failed to store the pulled vault");
+}
+
 async function refreshVaultAfterSyncPull(serverUrl, pullData) {
   const session = await ensureUnlockedSession({ refreshTimer: false });
   const blobRes = await fetchWithTimeout(`${serverUrl}/api/vault/blob`, {
@@ -3663,8 +3680,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         const { data } = await fetchWithFallback(serverUrl, "/api/sync/pull", "/api/gdrive/sync-pull", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ protocol: 2 }),
           requireSuccessField: true
         });
+        if (data.status === "ready") await commitPulledVault(serverUrl, data);
         const mergedResult = await refreshVaultAfterSyncPull(serverUrl, data);
         sendResponse({ success: true, data: mergedResult });
         return;

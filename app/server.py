@@ -23,6 +23,7 @@ import re
 import hmac
 import hashlib
 from html import escape as html_escape
+from http.cookies import CookieError, SimpleCookie
 import ipaddress
 import struct
 import urllib.parse
@@ -49,6 +50,7 @@ try:
         validate_uuid,
         verify_p256_signature,
     )
+    from .sync_engine import LOCAL, MODES, POLICIES, SyncEngine, SyncError, account_key, file_revision, sync_target
 except ImportError:
     from recovery import (
         BACKUP_STAGE_TTL_SECONDS,
@@ -66,6 +68,7 @@ except ImportError:
         validate_uuid,
         verify_p256_signature,
     )
+    from sync_engine import LOCAL, MODES, POLICIES, SyncEngine, SyncError, account_key, file_revision, sync_target
 
 # Paths
 data_dir_env = os.environ.get("AU1_DATA_DIR") or os.environ.get("OTTER_DATA_DIR")
@@ -507,6 +510,8 @@ def init_db(force=False):
                     "CREATE TABLE IF NOT EXISTS org_files (file_id VARCHAR(64) PRIMARY KEY, org_id VARCHAR(64) NOT NULL, encrypted_meta_json TEXT NOT NULL, storage_backend VARCHAR(32) NOT NULL, storage_ref TEXT NOT NULL, size_bytes INTEGER NOT NULL, uploaded_by VARCHAR(255) NOT NULL, created_at DOUBLE PRECISION NOT NULL)",
                     "CREATE INDEX IF NOT EXISTS org_files_org_idx ON org_files (org_id, created_at)",
                     "CREATE TABLE IF NOT EXISTS org_blobs (blob_key VARCHAR(160) PRIMARY KEY, org_id VARCHAR(64) NOT NULL, ciphertext TEXT NOT NULL, etag VARCHAR(64), updated_at DOUBLE PRECISION NOT NULL)",
+                    "CREATE TABLE IF NOT EXISTS sync_accounts (account_key TEXT PRIMARY KEY, config_json TEXT, state_json TEXT, updated_at DOUBLE PRECISION NOT NULL)",
+                    "CREATE TABLE IF NOT EXISTS vault_snapshots (account_key TEXT NOT NULL, id TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL, source TEXT NOT NULL, item_count INTEGER, envelope TEXT NOT NULL, PRIMARY KEY (account_key, id))",
                 ):
                     conn.execute(ddl)
                 try:
@@ -585,6 +590,8 @@ def init_db(force=False):
                     "CREATE TABLE IF NOT EXISTS org_files (file_id TEXT PRIMARY KEY, org_id TEXT NOT NULL, encrypted_meta_json TEXT NOT NULL, storage_backend TEXT NOT NULL, storage_ref TEXT NOT NULL, size_bytes INTEGER NOT NULL, uploaded_by TEXT NOT NULL, created_at REAL NOT NULL)",
                     "CREATE INDEX IF NOT EXISTS org_files_org_idx ON org_files (org_id, created_at)",
                     "CREATE TABLE IF NOT EXISTS org_blobs (blob_key TEXT PRIMARY KEY, org_id TEXT NOT NULL, ciphertext TEXT NOT NULL, etag TEXT, updated_at REAL NOT NULL)",
+                    "CREATE TABLE IF NOT EXISTS sync_accounts (account_key TEXT PRIMARY KEY, config_json TEXT, state_json TEXT, updated_at REAL NOT NULL)",
+                    "CREATE TABLE IF NOT EXISTS vault_snapshots (account_key TEXT NOT NULL, id TEXT NOT NULL, created_at REAL NOT NULL, source TEXT NOT NULL, item_count INTEGER, envelope TEXT NOT NULL, PRIMARY KEY (account_key, id))",
                 ):
                     conn.execute(ddl)
                 try:
@@ -1196,6 +1203,10 @@ def _db_transaction(conn):
         if conn.is_pg and prev_autocommit is not None:
             conn.conn.autocommit = prev_autocommit
 
+def _forget_old_vault_key(conn, username):
+    """Call in the transaction that changes an account's vault key: nothing the old key opens may stay usable."""
+    conn.execute("DELETE FROM vault_snapshots WHERE account_key = ?", (account_key(username),))
+
 def _valid_expected_version(value):
     return not isinstance(value, bool) and isinstance(value, int) and value > 0
 
@@ -1469,20 +1480,24 @@ def github_create_private_repo(token: str, repo_name: str = "au1password-vault")
             check_req.add_header("Authorization", f"Bearer {token}")
             check_req.add_header("Accept", "application/vnd.github.v3+json")
             check_req.add_header("User-Agent", "Au1Password-Vault/1.0")
+            existing = None
             try:
                 with urllib.request.urlopen(check_req, timeout=10) as existing_resp:
                     existing = json.loads(existing_resp.read().decode("utf-8"))
-                    return {
-                        "full_name": existing.get("full_name") or f"{login}/{raw_name}",
-                        "default_branch": existing.get("default_branch") or "main",
-                        "html_url": existing.get("html_url") or f"https://github.com/{login}/{raw_name}",
-                        "created": False,
-                        "already_exists": True,
-                        "private": bool(existing.get("private", True)),
-                        "login": login
-                    }
             except Exception:
                 pass
+            if existing and not existing.get("private"):
+                raise ValueError(f"The repository {login}/{raw_name} is public. Make it private or choose another name.")
+            if existing:
+                return {
+                    "full_name": existing.get("full_name") or f"{login}/{raw_name}",
+                    "default_branch": existing.get("default_branch") or "main",
+                    "html_url": existing.get("html_url") or f"https://github.com/{login}/{raw_name}",
+                    "created": False,
+                    "already_exists": True,
+                    "private": True,
+                    "login": login
+                }
         body = ""
         try:
             body = e.read().decode("utf-8", errors="ignore")
@@ -1490,76 +1505,62 @@ def github_create_private_repo(token: str, repo_name: str = "au1password-vault")
             pass
         raise ValueError(f"GitHub repo creation failed (HTTP {e.code}): {body[:200]}")
 
-def github_upload_vault(cfg_gh: dict, vault_path: Path) -> dict:
-    """Push Zero-Knowledge encrypted vault to GitHub (Private Repo or Gist)."""
-    with open(vault_path, "rb") as f:
-        vault_bytes = f.read()
+def _github_api(token: str, path: str, method: str = "GET", payload: dict = None, accept: str = "application/vnd.github+json") -> bytes:
+    req = urllib.request.Request(
+        f"https://api.github.com{path}",
+        data=json.dumps(payload).encode("utf-8") if payload is not None else None,
+        method=method,
+    )
+    req.add_header("Authorization", f"Bearer {token}")
+    req.add_header("Accept", accept)
+    req.add_header("Content-Type", "application/json")
+    req.add_header("User-Agent", "Au1Password-Vault/1.0")
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return resp.read()
 
-    token = cfg_gh.get("token", "").strip()
-    if not token:
-        raise ValueError("GitHub token is not configured")
 
-    target_type = cfg_gh.get("target_type", "repo")
-    file_path = cfg_gh.get("file_path", "vault.enc").strip() or "vault.enc"
-
-    if target_type == "gist":
-        gist_id = cfg_gh.get("gist_id", "").strip()
-        url = f"https://api.github.com/gists/{gist_id}" if gist_id else "https://api.github.com/gists"
-        method = "PATCH" if gist_id else "POST"
-        payload = {
-            "description": "Au1Password Zero-Knowledge Encrypted Vault",
-            "public": False,
-            "files": {
-                file_path: {"content": vault_bytes.decode("utf-8")}
-            }
-        }
-        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), method=method)
-        req.add_header("Authorization", f"Bearer {token}")
-        req.add_header("Accept", "application/vnd.github.v3+json")
-        req.add_header("User-Agent", "Au1Password-Vault/1.0")
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return {"id": data.get("id"), "url": data.get("html_url"), "action": "updated" if gist_id else "created", "provider": "github_gist"}
-
-    # Private Repository Push
-    repo = cfg_gh.get("repo", "").strip()
-    if not repo or "/" not in repo:
+def _github_contents_path(cfg_gh: dict) -> str:
+    repo = cfg_gh["repo"].strip()
+    if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repo):
         raise ValueError("GitHub repository must be specified as 'owner/repo'")
-    branch = cfg_gh.get("branch", "main").strip() or "main"
+    return f"/repos/{repo}/contents/{urllib.parse.quote(cfg_gh.get('file_path') or 'vault.enc')}"
 
-    # Check existing file for sha
-    api_url = f"https://api.github.com/repos/{repo}/contents/{file_path}?ref={branch}"
-    sha = None
+
+def github_read_vault(cfg_gh: dict):
+    """Bytes of the vault file on GitHub, or None. The raw media type is the one that also works above 1 MB."""
+    token = cfg_gh["token"].strip()
+    if cfg_gh.get("target_type") == "gist":
+        data = json.loads(_github_api(token, f"/gists/{urllib.parse.quote(cfg_gh['gist_id'], safe='')}"))
+        found = (data.get("files") or {}).get(cfg_gh.get("file_path") or "vault.enc")
+        if found and found.get("truncated"):
+            raise ValueError("This vault is too large for a Gist. Connect a repository instead.")
+        return found["content"].encode("utf-8") if found else None
+    ref = urllib.parse.quote(cfg_gh.get("branch") or "main")
     try:
-        check_req = urllib.request.Request(api_url)
-        check_req.add_header("Authorization", f"Bearer {token}")
-        check_req.add_header("Accept", "application/vnd.github.v3+json")
-        check_req.add_header("User-Agent", "Au1Password-Vault/1.0")
-        with urllib.request.urlopen(check_req, timeout=10) as resp:
-            existing = json.loads(resp.read().decode("utf-8"))
-            sha = existing.get("sha")
+        return _github_api(token, f"{_github_contents_path(cfg_gh)}?ref={ref}", accept="application/vnd.github.raw+json")
     except urllib.error.HTTPError as e:
-        if e.code != 404:
-            raise
+        if e.code == 404:
+            return None
+        raise
 
-    b64_content = base64.b64encode(vault_bytes).decode("ascii")
-    put_url = f"https://api.github.com/repos/{repo}/contents/{file_path}"
+
+def github_write_vault(cfg_gh: dict, raw: bytes, previous) -> dict:
+    """Store the vault file. GitHub refuses the write when the file is no longer `previous`."""
+    token = cfg_gh["token"].strip()
+    if cfg_gh.get("target_type") == "gist":
+        files = {cfg_gh.get("file_path") or "vault.enc": {"content": raw.decode("utf-8")}}
+        _github_api(token, f"/gists/{urllib.parse.quote(cfg_gh['gist_id'], safe='')}", "PATCH", {"files": files})
+        return {"action": "updated", "provider": "github_gist"}
     payload = {
-        "message": f"Au1Password Zero-Knowledge vault sync [{time.strftime('%Y-%m-%d %H:%M:%S')}]",
-        "content": b64_content,
-        "branch": branch
+        "message": f"Au1Password vault sync [{time.strftime('%Y-%m-%d %H:%M:%S')}]",
+        "content": base64.b64encode(raw).decode("ascii"),
+        "branch": cfg_gh.get("branch") or "main",
     }
-    if sha:
-        payload["sha"] = sha
+    if previous is not None:
+        payload["sha"] = file_revision(previous)
+    res = json.loads(_github_api(token, _github_contents_path(cfg_gh), "PUT", payload))
+    return {"commit": res.get("commit", {}).get("sha", "")[:7], "action": "updated" if previous is not None else "created", "provider": "github"}
 
-    put_req = urllib.request.Request(put_url, data=json.dumps(payload).encode("utf-8"), method="PUT")
-    put_req.add_header("Authorization", f"Bearer {token}")
-    put_req.add_header("Accept", "application/vnd.github.v3+json")
-    put_req.add_header("User-Agent", "Au1Password-Vault/1.0")
-    with urllib.request.urlopen(put_req, timeout=15) as resp:
-        res = json.loads(resp.read().decode("utf-8"))
-        commit_sha = res.get("commit", {}).get("sha", "")[:7]
-        return {"commit": commit_sha, "action": "updated" if sha else "created", "provider": "github"}
 
 def github_put_raw_file(token: str, repo: str, branch: str, file_path: str, raw_bytes: bytes, commit_msg: str) -> dict:
     """Relay zero-knowledge encrypted bytes to a GitHub Private Repository file."""
@@ -1648,52 +1649,6 @@ def github_delete_raw_file(token: str, repo: str, branch: str, file_path: str, c
     except Exception:
         pass
 
-
-def github_download_vault(cfg_gh: dict, vault_path: Path) -> dict:
-    """Pull Zero-Knowledge encrypted vault from GitHub."""
-    token = cfg_gh.get("token", "").strip()
-    if not token:
-        raise ValueError("GitHub token is not configured")
-
-    target_type = cfg_gh.get("target_type", "repo")
-    file_path = cfg_gh.get("file_path", "vault.enc").strip() or "vault.enc"
-
-    if target_type == "gist":
-        gist_id = cfg_gh.get("gist_id", "").strip()
-        if not gist_id:
-            raise ValueError("GitHub Gist ID is required")
-        req = urllib.request.Request(f"https://api.github.com/gists/{gist_id}")
-        req.add_header("Authorization", f"Bearer {token}")
-        req.add_header("Accept", "application/vnd.github.v3+json")
-        req.add_header("User-Agent", "Au1Password-Vault/1.0")
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            files = data.get("files", {})
-            file_info = files.get(file_path) or (list(files.values())[0] if files else None)
-            if not file_info:
-                raise ValueError("Vault file not found in Gist")
-            content = file_info.get("content", "")
-            envelope = json.loads(content)
-            write_envelope_atomically(vault_path, envelope, backup=True)
-            return envelope
-
-    repo = cfg_gh.get("repo", "").strip()
-    if not repo or "/" not in repo:
-        raise ValueError("GitHub repository must be specified as 'owner/repo'")
-    branch = cfg_gh.get("branch", "main").strip() or "main"
-
-    api_url = f"https://api.github.com/repos/{repo}/contents/{file_path}?ref={branch}"
-    req = urllib.request.Request(api_url)
-    req.add_header("Authorization", f"Bearer {token}")
-    req.add_header("Accept", "application/vnd.github.v3+json")
-    req.add_header("User-Agent", "Au1Password-Vault/1.0")
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-        b64_content = data.get("content", "").replace("\n", "").replace("\r", "")
-        content = base64.b64decode(b64_content).decode("utf-8")
-        envelope = json.loads(content)
-        write_envelope_atomically(vault_path, envelope, backup=True)
-        return envelope
 
 _DISALLOWED_SYNC_HOSTNAMES = {
     "localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback",
@@ -1834,191 +1789,196 @@ def gitlab_test_connection(server_url: str, token: str) -> dict:
         data = json.loads(resp.read().decode("utf-8"))
         return {"username": data.get("username"), "name": data.get("name"), "id": data.get("id")}
 
-def gitlab_upload_vault(cfg_gl: dict, vault_path: Path) -> dict:
-    """Push Zero-Knowledge encrypted vault to GitLab Project."""
-    with open(vault_path, "rb") as f:
-        vault_bytes = f.read()
-
-    token = cfg_gl.get("token", "").strip()
-    if not token:
-        raise ValueError("GitLab token is not configured")
-    project_id = str(cfg_gl.get("project_id", "")).strip()
-    if not project_id:
-        raise ValueError("GitLab Project ID or URL-encoded path is required")
-
+def _gitlab_file_url(cfg_gl: dict) -> str:
     server_url = validate_sync_url((cfg_gl.get("server_url") or "https://gitlab.com").rstrip("/"))
-    branch = cfg_gl.get("branch", "main").strip() or "main"
-    file_path = urllib.parse.quote(cfg_gl.get("file_path", "vault.enc").strip() or "vault.enc", safe="")
-    encoded_project = urllib.parse.quote(project_id, safe="")
+    project = urllib.parse.quote(str(cfg_gl["project_id"]).strip(), safe="")
+    file_path = urllib.parse.quote(cfg_gl.get("file_path") or "vault.enc", safe="")
+    return f"{server_url}/api/v4/projects/{project}/repository/files/{file_path}"
 
-    # Check if file exists
-    check_url = f"{server_url}/api/v4/projects/{encoded_project}/repository/files/{file_path}?ref={branch}"
-    exists = False
-    try:
-        check_req = urllib.request.Request(check_url)
-        check_req.add_header("PRIVATE-TOKEN", token)
-        check_req.add_header("User-Agent", "Au1Password-Vault/1.0")
-        with _safe_sync_urlopen(check_req, timeout=10) as resp:
-            exists = True
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            exists = False
-        else:
-            raise
 
-    b64_content = base64.b64encode(vault_bytes).decode("ascii")
-    action_url = f"{server_url}/api/v4/projects/{encoded_project}/repository/files/{file_path}"
-    method = "PUT" if exists else "POST"
+def gitlab_read_vault(cfg_gl: dict):
+    ref = urllib.parse.quote(cfg_gl.get("branch") or "main")
+    req = urllib.request.Request(f"{_gitlab_file_url(cfg_gl)}/raw?ref={ref}")
+    req.add_header("PRIVATE-TOKEN", cfg_gl["token"].strip())
+    req.add_header("User-Agent", "Au1Password-Vault/1.0")
+    return _read_or_none(req)
+
+
+def gitlab_write_vault(cfg_gl: dict, raw: bytes, previous) -> dict:
     payload = {
-        "branch": branch,
-        "content": b64_content,
+        "branch": cfg_gl.get("branch") or "main",
+        "content": base64.b64encode(raw).decode("ascii"),
         "encoding": "base64",
-        "commit_message": f"Au1Password Zero-Knowledge automated vault sync [skip ci]"
+        "commit_message": "Au1Password vault sync [skip ci]"
     }
-    req = urllib.request.Request(action_url, data=json.dumps(payload).encode("utf-8"), method=method)
-    req.add_header("PRIVATE-TOKEN", token)
+    method = "POST" if previous is None else "PUT"
+    req = urllib.request.Request(_gitlab_file_url(cfg_gl), data=json.dumps(payload).encode("utf-8"), method=method)
+    req.add_header("PRIVATE-TOKEN", cfg_gl["token"].strip())
     req.add_header("Content-Type", "application/json")
     req.add_header("User-Agent", "Au1Password-Vault/1.0")
-    with _safe_sync_urlopen(req, timeout=15) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-        return {"file_path": data.get("file_path"), "action": "updated" if exists else "created", "provider": "gitlab"}
+    with _safe_sync_urlopen(req, timeout=60):
+        return {"action": "created" if previous is None else "updated", "provider": "gitlab"}
 
-def gitlab_download_vault(cfg_gl: dict, vault_path: Path) -> dict:
-    """Pull Zero-Knowledge encrypted vault from GitLab."""
-    token = cfg_gl.get("token", "").strip()
-    if not token:
-        raise ValueError("GitLab token is not configured")
-    project_id = str(cfg_gl.get("project_id", "")).strip()
-    if not project_id:
-        raise ValueError("GitLab Project ID is required")
 
-    server_url = validate_sync_url((cfg_gl.get("server_url") or "https://gitlab.com").rstrip("/"))
-    branch = cfg_gl.get("branch", "main").strip() or "main"
-    file_path = urllib.parse.quote(cfg_gl.get("file_path", "vault.enc").strip() or "vault.enc", safe="")
-    encoded_project = urllib.parse.quote(project_id, safe="")
-
-    raw_url = f"{server_url}/api/v4/projects/{encoded_project}/repository/files/{file_path}/raw?ref={branch}"
-    req = urllib.request.Request(raw_url)
-    req.add_header("PRIVATE-TOKEN", token)
+def _safehost_request(cfg_sh: dict, method: str, raw: bytes = None):
+    req = urllib.request.Request(validate_sync_url(cfg_sh["endpoint_url"].strip()), data=raw, method=method)
     req.add_header("User-Agent", "Au1Password-Vault/1.0")
-    with _safe_sync_urlopen(req, timeout=15) as resp:
-        content = resp.read().decode("utf-8")
-        envelope = json.loads(content)
-        write_envelope_atomically(vault_path, envelope, backup=True)
-        return envelope
+    if raw is not None:
+        req.add_header("Content-Type", "application/json; charset=utf-8")
+    auth_token = (cfg_sh.get("auth_token") or "").strip()
+    header = {
+        "bearer": ("Authorization", f"Bearer {auth_token}"),
+        "basic": ("Authorization", f"Basic {auth_token}"),
+        "header": ("X-SafeHost-Key", auth_token),
+    }.get((cfg_sh.get("auth_type") or "bearer").lower())
+    if auth_token and header:
+        req.add_header(*header)
+    return req
 
-def safehost_upload_vault(cfg_sh: dict, vault_path: Path) -> dict:
-    """Push Zero-Knowledge encrypted vault to SafeHost / Custom WebDAV / HTTPS Object Storage."""
-    with open(vault_path, "rb") as f:
-        vault_bytes = f.read()
 
-    endpoint_url = cfg_sh.get("endpoint_url", "").strip()
-    if not endpoint_url:
-        raise ValueError("SafeHost endpoint URL is not configured")
-    endpoint_url = validate_sync_url(endpoint_url)
+def safehost_read_vault(cfg_sh: dict):
+    return _read_or_none(_safehost_request(cfg_sh, "GET"))
 
-    auth_type = cfg_sh.get("auth_type", "bearer").lower()
-    auth_token = cfg_sh.get("auth_token", "").strip()
 
-    req = urllib.request.Request(endpoint_url, data=vault_bytes, method="PUT")
-    req.add_header("Content-Type", "application/json; charset=utf-8")
-    req.add_header("User-Agent", "Au1Password-Vault/1.0")
-    if auth_token:
-        if auth_type == "bearer":
-            req.add_header("Authorization", f"Bearer {auth_token}")
-        elif auth_type == "basic":
-            req.add_header("Authorization", f"Basic {auth_token}")
-        elif auth_type == "header":
-            req.add_header("X-SafeHost-Key", auth_token)
-
-    with _safe_sync_urlopen(req, timeout=15) as resp:
+def safehost_write_vault(cfg_sh: dict, raw: bytes) -> dict:
+    with _safe_sync_urlopen(_safehost_request(cfg_sh, "PUT", raw), timeout=60) as resp:
         return {"status": resp.status, "action": "pushed", "provider": "safehost"}
 
-def safehost_download_vault(cfg_sh: dict, vault_path: Path) -> dict:
-    """Pull Zero-Knowledge encrypted vault from SafeHost / Custom WebDAV / HTTPS Object Storage."""
-    endpoint_url = cfg_sh.get("endpoint_url", "").strip()
-    if not endpoint_url:
-        raise ValueError("SafeHost endpoint URL is not configured")
-    endpoint_url = validate_sync_url(endpoint_url)
 
-    auth_type = cfg_sh.get("auth_type", "bearer").lower()
-    auth_token = cfg_sh.get("auth_token", "").strip()
+def _read_or_none(req):
+    try:
+        with _safe_sync_urlopen(req, timeout=60) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
 
-    req = urllib.request.Request(endpoint_url, method="GET")
-    req.add_header("User-Agent", "Au1Password-Vault/1.0")
-    if auth_token:
-        if auth_type == "bearer":
-            req.add_header("Authorization", f"Bearer {auth_token}")
-        elif auth_type == "basic":
-            req.add_header("Authorization", f"Basic {auth_token}")
-        elif auth_type == "header":
-            req.add_header("X-SafeHost-Key", auth_token)
 
-    with _safe_sync_urlopen(req, timeout=15) as resp:
-        content = resp.read().decode("utf-8")
-        envelope = json.loads(content)
-        write_envelope_atomically(vault_path, envelope, backup=True)
-        return envelope
+SYNC_PROVIDER_NAMES = {"github": "GitHub", "gitlab": "GitLab", "safehost": "SafeHost", "gdrive": "Google Drive"}
 
-def sync_push_active(cfg: dict, vault_path: Path) -> tuple:
-    """Unified push to active sync provider."""
-    active = cfg.get("sync", {}).get("active_provider", "gdrive")
-    now_str = time.strftime("%Y-%m-%d %H:%M:%S")
-
-    if active == "github":
-        res = github_upload_vault(cfg["sync"]["github"], vault_path)
-        cfg["sync"]["github"]["last_sync"] = now_str
-        save_config(cfg)
-        return res, "GitHub"
-    elif active == "gitlab":
-        res = gitlab_upload_vault(cfg["sync"]["gitlab"], vault_path)
-        cfg["sync"]["gitlab"]["last_sync"] = now_str
-        save_config(cfg)
-        return res, "GitLab"
-    elif active == "safehost":
-        res = safehost_upload_vault(cfg["sync"]["safehost"], vault_path)
-        cfg["sync"]["safehost"]["last_sync"] = now_str
-        save_config(cfg)
-        return res, "SafeHost"
-    else:
-        # Default Google Drive
-        token = gdrive_get_valid_token(cfg)
-        target_folder = cfg["gdrive"].get("target_folder", "appDataFolder")
-        res_meta, action = gdrive_upload_vault(token, vault_path, target_folder)
-        cfg["gdrive"]["last_sync"] = now_str
-        save_config(cfg)
-        return {"action": action, "drive_file_id": res_meta.get("id")}, "Google Drive"
 
 def sync_pull_active(cfg: dict, vault_path: Path) -> tuple:
-    """Unified pull from active sync provider."""
-    active = cfg.get("sync", {}).get("active_provider", "gdrive")
-    now_str = time.strftime("%Y-%m-%d %H:%M:%S")
-
-    if active == "github":
-        envelope = github_download_vault(cfg["sync"]["github"], vault_path)
-        cfg["sync"]["github"]["last_sync"] = now_str
-        save_config(cfg)
-        return envelope, "GitHub"
-    elif active == "gitlab":
-        envelope = gitlab_download_vault(cfg["sync"]["gitlab"], vault_path)
-        cfg["sync"]["gitlab"]["last_sync"] = now_str
-        save_config(cfg)
-        return envelope, "GitLab"
-    elif active == "safehost":
-        envelope = safehost_download_vault(cfg["sync"]["safehost"], vault_path)
-        cfg["sync"]["safehost"]["last_sync"] = now_str
-        save_config(cfg)
-        return envelope, "SafeHost"
+    """Download the active provider's vault file to vault_path, byte for byte."""
+    settings = cfg["sync"]
+    provider = settings.get("active_provider")
+    if not sync_target(settings):
+        raise SyncError("not_connected", "Connect a cloud provider first.")
+    if provider == "github":
+        raw = github_read_vault(settings["github"])
+    elif provider == "gitlab":
+        raw = gitlab_read_vault(settings["gitlab"])
+    elif provider == "safehost":
+        raw = safehost_read_vault(settings["safehost"])
     else:
         token = gdrive_get_valid_token(cfg)
-        target_folder = cfg["gdrive"].get("target_folder", "appDataFolder")
-        cloud_file = gdrive_find_vault_file(token, target_folder)
-        if not cloud_file:
-            raise ValueError("No vault file found on Google Drive. Push first.")
-        envelope = gdrive_download_vault(token, cloud_file["id"], vault_path)
-        cfg["gdrive"]["last_sync"] = now_str
+        cloud_file = gdrive_find_vault_file(token, cfg["gdrive"].get("target_folder", "appDataFolder"))
+        if cloud_file:
+            gdrive_download_vault(token, cloud_file["id"], vault_path)
+        raw = vault_path.read_bytes() if cloud_file else None
+    if raw is None:
+        raise SyncError("remote_missing", "There is no vault in the cloud yet. Push first.", 409)
+    vault_path.write_bytes(raw)
+    return raw, SYNC_PROVIDER_NAMES[provider]
+
+
+def sync_push_active(cfg: dict, raw: bytes, previous) -> dict:
+    """Upload raw as the active provider's vault file, replacing `previous` (None when there is no file yet)."""
+    settings = cfg["sync"]
+    provider = settings["active_provider"]
+    if provider == "github":
+        return github_write_vault(settings["github"], raw, previous)
+    if provider == "gitlab":
+        return gitlab_write_vault(settings["gitlab"], raw, previous)
+    if provider == "safehost":
+        return safehost_write_vault(settings["safehost"], raw)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        vault_path = Path(tmp_dir) / "vault.enc"
+        vault_path.write_bytes(raw)
+        _, action = gdrive_upload_vault(gdrive_get_valid_token(cfg), vault_path, cfg["gdrive"].get("target_folder", "appDataFolder"))
+    return {"action": action, "provider": "gdrive"}
+
+
+def _sync_config(settings: dict) -> dict:
+    return {**load_config(), "sync": settings}
+
+
+def _sync_read_remote(settings: dict):
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        vault_path = Path(tmp_dir) / "vault.enc"
+        try:
+            sync_pull_active(_sync_config(settings), vault_path)
+        except SyncError as err:
+            if err.code == "remote_missing":
+                return None
+            raise
+        return vault_path.read_bytes()
+
+
+def _local_vault_path() -> Path:
+    return Path(os.path.expanduser(load_config()["vault"]["file_path"]))
+
+
+def _load_stored_vault(key: str):
+    """The stored envelope text of an account, or of the single-user vault file."""
+    if key == LOCAL:
+        vault_path = _local_vault_path()
+        return vault_path.read_text(encoding="utf-8") if vault_path.exists() else None
+    with get_db() as conn:
+        row = conn.execute("SELECT envelope FROM users WHERE LOWER(username) = ?", (key.removeprefix("user:"),)).fetchone()
+    return row[0] if row and row[0] else None
+
+
+def _replace_stored_vault(key: str, text: str, expected_etag: str) -> bool:
+    """Store text only if the vault still has expected_etag. Returns whether it did."""
+    if key == LOCAL:
+        with state_lock:
+            current = _load_stored_vault(key)
+            if (_compute_envelope_etag(current) if current else "") != expected_etag:
+                return False
+            write_envelope_atomically(_local_vault_path(), json.loads(text))
+            return True
+    username = key.removeprefix("user:")
+    with _db_lock, get_db() as conn, _db_transaction(conn):
+        lock = " FOR UPDATE" if conn.is_pg else ""
+        row = conn.execute(f"SELECT envelope FROM users WHERE LOWER(username) = ?{lock}", (username,)).fetchone()
+        if not row or (_compute_envelope_etag(row[0]) if row[0] else "") != expected_etag:
+            return False
+        conn.execute("UPDATE users SET envelope = ?, updated_at = ? WHERE LOWER(username) = ?", (text, time.time(), username))
+        return True
+
+
+def _load_local_sync_settings() -> dict:
+    cfg, tokens = load_config(), load_tokens()
+    return {**cfg["sync"], "gdrive": {"enabled": cfg["gdrive"].get("enabled", True), "connected": bool(tokens and tokens.get("access_token"))}}
+
+
+def _update_local_sync_settings(change) -> None:
+    with _config_lock:
+        cfg = load_config()
+        change(cfg["sync"])
         save_config(cfg)
-        return envelope, "Google Drive"
+
+
+def _sync_db():
+    init_db()
+    return get_db()
+
+
+sync_engine = SyncEngine(
+    db=_sync_db,
+    transaction=_db_transaction,
+    db_lock=_db_lock,
+    validate=lambda envelope: validate_encrypted_envelope(envelope, allow_legacy_format=True),
+    etag=_compute_envelope_etag,
+    load_local=_load_stored_vault,
+    store_local=_replace_stored_vault,
+    load_local_settings=_load_local_sync_settings,
+    update_local_settings=_update_local_sync_settings,
+    read_remote=_sync_read_remote,
+    write_remote=lambda settings, raw, previous: sync_push_active(_sync_config(settings), raw, previous),
+    interval=float(os.environ.get("AU1_SYNC_INTERVAL_SECONDS") or 900),
+)
 
 # ==============================================================================
 # GOOGLE AUTHENTICATOR MIGRATION & QR CODE DECODER (PURE NATIVE)
@@ -2190,6 +2150,8 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         "https://127.0.0.1:8765",
         "https://localhost:8765"
     }
+
+    headers = {}
 
     def setup(self):
         super().setup()
@@ -2389,6 +2351,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         else:
             vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
             write_envelope_atomically(vault_path, envelope, auto_backup)
+        sync_engine.vault_changed(account_key(username))
 
     class _BadRequestError(ValueError):
         pass
@@ -2438,52 +2401,26 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
     def _read_json_body(self) -> dict:
         return self._read_json()
 
-    def _prepare_sync_push_path(self, sess: dict, cfg: dict, tmp_dir: str):
-        username = sess.get("username")
-        if username:
-            init_db()
-            with get_db() as conn:
-                row = conn.execute("SELECT envelope FROM users WHERE LOWER(username) = LOWER(?)", (username,)).fetchone()
-            if not row or not row[0]:
-                return None
-            tmp_vault = Path(tmp_dir) / "vault.enc"
-            tmp_vault.write_text(row[0], encoding="utf-8")
-            return tmp_vault
-        vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
-        return vault_path if vault_path.exists() else None
+    def _gdrive_session(self, origin):
+        """The Google Drive connection belongs to the machine's single-user vault. Accounts never see it."""
+        if not self._validate_session_token():
+            self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+            return None
+        sess = self._get_active_session()
+        if sess.get("username"):
+            self._send_json({"error": "Google Drive sync is not available for accounts. Connect GitHub instead.", "code": "not_available"}, 403, origin)
+            return None
+        return sess
 
-    def _apply_pulled_envelope(self, sess: dict, downloaded_envelope: dict) -> tuple:
-        if sess.get("zk_only") and sess.get("username"):
-            validate_encrypted_envelope(downloaded_envelope, allow_legacy_format=True)
-            init_db()
-            with _db_lock:
-                with get_db() as conn:
-                    conn.execute(
-                        "UPDATE users SET salt = ?, envelope = ?, updated_at = ? WHERE LOWER(username) = LOWER(?)",
-                        (
-                            downloaded_envelope["kdf"]["salt_base64"],
-                            json.dumps(downloaded_envelope),
-                            time.time(),
-                            sess["username"],
-                        ),
-                    )
-                    conn.commit()
-            return False, downloaded_envelope.get("meta", {}).get("item_count", 0)
-
-        unlocked_updated = False
-        items_count = downloaded_envelope.get("meta", {}).get("item_count", 0)
-        if sess.get("unlocked") and sess.get("derived_key"):
-            try:
-                decrypted, _, _ = decrypt_vault(downloaded_envelope, key=sess["derived_key"])
-                with state_lock:
-                    sess["vault"] = decrypted
-                if sess.get("username"):
-                    self._save_session_vault(sess, auto_backup=False)
-                unlocked_updated = True
-                items_count = len(decrypted.get("items", []))
-            except Exception as de:
-                print(f"[Au1Password] Decryption notice after pull: {de}")
-        return unlocked_updated, items_count
+    def _apply_pulled_envelope(self, sess: dict, envelope: dict) -> int:
+        """Replace the single-user vault with a pulled one that this session's key opens. Returns the item count."""
+        if not sess.get("derived_key"):
+            raise ValueError("Unlock the vault again before pulling")
+        vault, _, _ = decrypt_vault(envelope, key=sess["derived_key"])
+        write_envelope_atomically(_local_vault_path(), envelope)
+        with state_lock:
+            sess["vault"] = vault
+        return len(vault.get("items", []))
 
     def _get_user_count(self) -> int:
         init_db()
@@ -2617,6 +2554,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 }, 409, origin)
                 return
 
+            sync_engine.vault_changed(account_key(username))
             new_etag = _compute_envelope_etag(envelope)
             self._send_json({
                 "success": True,
@@ -2649,6 +2587,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             }, 409, origin)
             return
 
+        sync_engine.vault_changed(LOCAL)
         sync_result = None
         if cfg["gdrive"]["enabled"] and load_tokens():
             try:
@@ -2834,9 +2773,27 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             include_session_token_field=include_session_token_field,
         )
 
-    def _send_json(self, data, status=200, origin=None):
+    def _send_html(self, title, text, status, origin, extra=""):
+        """A small standalone page for browser redirects. title and text are escaped, extra is trusted markup."""
+        page = f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Au1Password</title><style>
+:root{{color-scheme:light dark}}
+body{{font:16px/1.6 system-ui,"Noto Sans Thai",sans-serif;background:light-dark(#f3f5f8,#0f1218);color:light-dark(#171b24,#e9ecf2);display:grid;place-items:center;min-height:100vh;margin:0;padding:16px;box-sizing:border-box}}
+main{{max-width:420px;padding:28px;border:1px solid light-dark(#d9dee7,#2a313d);border-radius:14px;background:light-dark(#fff,#171b23)}}
+h1{{font-size:20px;margin:0 0 8px}}p{{margin:0 0 16px;overflow-wrap:anywhere}}
+button{{font:inherit;font-weight:600;padding:10px 18px;border:0;border-radius:9px;background:#2563eb;color:#fff;cursor:pointer}}
+</style></head><body><main><h1>{html_escape(title)}</h1><p>{html_escape(text)}</p>{extra}</main></body></html>"""
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self._apply_security_headers(origin)
+        self.end_headers()
+        self.wfile.write(page.encode("utf-8"))
+
+    def _send_json(self, data, status=200, origin=None, cookie=None):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
         self._apply_security_headers(origin)
         self.end_headers()
         self.wfile.write(json.dumps(data).encode("utf-8"))
@@ -3555,11 +3512,13 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                             conn.execute("DELETE FROM backup_sets WHERE account_id = ?", (account_id,))
                             conn.execute("DELETE FROM recovery_challenges WHERE account_id = ?", (account_id,))
                             conn.execute("DELETE FROM recovery_rate_limits WHERE account_id = ?", (account_id,))
+                            _forget_old_vault_key(conn, username)
                             result_state = _account_state_payload(_account_row_by_id(conn, account_id))
         if err_status is not None:
             self._send_recovery_error(err_status, origin)
             return
         self._purge_account_sessions(account_id, username)
+        sync_engine.vault_changed(account_key(username))
         self._send_json({
             "success": True,
             "account_id": account_id,
@@ -4129,6 +4088,361 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------
     # Zero-Knowledge Organization Sharing (Owner GitHub Relay + ECDH Keys)
     # ------------------------------------------------------------------
+    # Cloud sync
+
+    def _sync_account(self, origin):
+        if not self._validate_session_token():
+            self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+            return None, None
+        sess = self._get_active_session()
+        return sess, account_key(sess.get("username"))
+
+    def _account_config(self, cfg: dict, username: str) -> dict:
+        """The server configuration as one account may see it: its own sync settings and nobody's credentials."""
+        return {
+            "vault": cfg["vault"],
+            "security": cfg["security"],
+            "appearance": cfg["appearance"],
+            "gdrive": {"enabled": False, "connected": False},
+            "sync": sync_engine.settings(account_key(username)),
+        }
+
+    def _sync_status(self, key: str) -> dict:
+        settings, status = sync_engine.settings(key), sync_engine.status(key)
+        last_sync = status["last_sync_at"] and time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(status["last_sync_at"]))
+        shown = redact_config({name: settings.get(name) or {} for name in ("github", "gitlab", "safehost")})
+        providers = {}
+        for name, label, secret in (("github", "GitHub", "token"), ("gitlab", "GitLab", "token"), ("safehost", "SafeHost", "auth_token")):
+            cfg = shown[name]
+            providers[name] = {
+                "name": label,
+                **{k: v for k, v in cfg.items() if not k.startswith("client_")},
+                "connected": bool(sync_target({**settings, "active_provider": name})),
+                "has_token": bool(cfg.get(f"{secret}_configured")),
+                "last_sync": last_sync if settings["active_provider"] == name else cfg.get("last_sync"),
+            }
+        gdrive = {"name": "Google Drive", "enabled": False, "connected": False, "available": False}
+        if key == LOCAL:
+            cfg = load_config()["gdrive"]
+            gdrive = {
+                "name": "Google Drive", "available": True, "enabled": cfg.get("enabled", True),
+                "connected": settings["gdrive"]["connected"], "email": cfg.get("account_email"),
+                "target_folder": cfg.get("target_folder", "appDataFolder"), "last_sync": cfg.get("last_sync"),
+            }
+        return {
+            **status,
+            "active_provider": settings["active_provider"],
+            "sync_mode": settings["sync_mode"],
+            "conflict_policy": settings["conflict_policy"],
+            "providers": {"gdrive": gdrive, **providers},
+        }
+
+    def _update_sync_settings(self, key: str, req: dict, origin, provider_changes: dict) -> None:
+        """Validate and store sync settings. Secrets that arrive empty or masked keep their stored value."""
+        allowed = ("github", "gitlab", "safehost") + (("gdrive",) if key == LOCAL else ())
+
+        def change(settings):
+            for name, values in provider_changes.items():
+                _deep_merge_config(settings.setdefault(name, {}), _normalize_sync_provider_fields(name, values), preserve_secrets=True)
+            for field, choices in (("active_provider", allowed), ("sync_mode", MODES), ("conflict_policy", POLICIES)):
+                if field in req:
+                    value = str(req[field]).lower().strip()
+                    if value not in choices:
+                        raise ValueError(f"Invalid {field}. Supported: {', '.join(choices)}")
+                    settings[field] = value
+            _validate_sync_urls_in_config(settings)
+
+        try:
+            settings = sync_engine.update_settings(key, change)
+        except ValueError as err:
+            self._send_json({"error": str(err)}, 400, origin)
+            return
+        self._send_json({"success": True, "active_provider": settings["active_provider"], "message": "Cloud sync settings saved"}, 200, origin)
+
+    def _handle_sync_get(self, path: str, origin) -> None:
+        _, key = self._sync_account(origin)
+        if key is None:
+            return
+        if path in ("/api/sync/providers", "/api/sync/status"):
+            self._send_json(self._sync_status(key), 200, origin)
+        elif path == "/api/sync/snapshots":
+            self._send_json({"snapshots": sync_engine.snapshots(key)}, 200, origin)
+        elif path.startswith("/api/sync/snapshots/"):
+            envelope = sync_engine.snapshot(key, path.rsplit("/", 1)[1])
+            self._send_json({"envelope": envelope} if envelope else {"error": "No such version"}, 200 if envelope else 404, origin)
+        elif path == "/api/sync/other-file":
+            try:
+                envelope = sync_engine.other_file(key)
+            except SyncError as err:
+                self._send_json(err.payload(), err.status, origin)
+                return
+            self._send_json({"envelope": envelope} if envelope else {"error": "No other vault file was found"}, 200 if envelope else 404, origin)
+        else:
+            self._send_json({"error": "Not found"}, 404, origin)
+
+    def _handle_sync_post(self, path: str, origin) -> None:
+        if path == "/api/sync/github/confirm":
+            self._confirm_github_oauth(self._read_json(), origin)
+            return
+        sess, key = self._sync_account(origin)
+        if key is None:
+            return
+        req = self._read_json()
+        try:
+            if path == "/api/sync/config":
+                name = req.get("provider")
+                changes = {}
+                if name in ("github", "gitlab", "safehost"):
+                    changes[name] = dict(req["config"]) if isinstance(req.get("config"), dict) else {}
+                    if "enabled" in req:
+                        changes[name]["enabled"] = bool(req["enabled"])
+                self._update_sync_settings(key, req, origin, changes)
+            elif path == "/api/sync/provider/select":
+                self._update_sync_settings(key, {"active_provider": req.get("provider", "")}, origin, {})
+            elif path == "/api/sync/push":
+                self._sync_push(key, req, origin)
+            elif path == "/api/sync/pull":
+                self._sync_pull(sess, key, req, origin)
+            elif path == "/api/sync/commit":
+                done = sync_engine.commit(key, req.get("envelope"), str(req.get("expected_etag") or ""), req.get("revision"))
+                self._send_json({"success": True, **done}, 200, origin)
+            elif path == "/api/sync/disconnect":
+                sync_engine.disconnect(key)
+                self._send_json({"success": True}, 200, origin)
+            elif path == "/api/sync/notice/dismiss":
+                sync_engine.dismiss_notice(key)
+                self._send_json({"success": True}, 200, origin)
+            elif path == "/api/sync/github/auth-url":
+                self._start_github_oauth(sess, key, req, origin)
+            elif path == "/api/sync/github/create-repo":
+                self._connect_github_with_token(key, req, origin)
+            elif path == "/api/sync/test":
+                self._test_sync_provider(key, req, origin)
+            else:
+                self._send_json({"error": "Not found"}, 404, origin)
+        except SyncError as err:
+            self._send_json(err.payload(), err.status, origin)
+
+    @staticmethod
+    def _sync_resolution(req: dict):
+        resolution = req.get("resolution")
+        if resolution not in (None, "merge", "cloud", "local"):
+            raise SyncError("invalid_resolution", "resolution must be merge, cloud or local")
+        return resolution
+
+    def _sync_push(self, key: str, req: dict, origin) -> None:
+        result = sync_engine.push(key, self._sync_resolution(req))
+        provider = SYNC_PROVIDER_NAMES[sync_engine.settings(key)["active_provider"]]
+        self._send_json({
+            "success": True,
+            "direction": "push",
+            "provider": provider,
+            "result": result,
+            "overwrote_cloud": result.get("overwrote_cloud", False),
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "message": f"Pushed the encrypted vault to {provider}"
+        }, 200, origin)
+
+    def _sync_pull(self, sess: dict, key: str, req: dict, origin) -> None:
+        """Hand the cloud file to the client that holds the key. Only a session whose key lives here is applied here."""
+        resolution = self._sync_resolution(req)
+        provider = SYNC_PROVIDER_NAMES.get(sync_engine.settings(key)["active_provider"])
+        if not sess.get("derived_key"):
+            if (self.headers.get("Origin") or "").startswith("chrome-extension://") and req.get("protocol") != 2:
+                raise SyncError("client_outdated", "Update the Au1Password extension to pull from the cloud.", 409)
+            self._send_json({"success": True, "provider": provider, **sync_engine.pull(key, resolution)}, 200, origin)
+            return
+
+        if resolution == "merge":
+            raise SyncError("merge_unavailable", "This session cannot merge. Choose cloud or local.")
+
+        opened = {}
+
+        def check(envelope):
+            opened["vault"], _, _ = decrypt_vault(envelope, key=sess["derived_key"])
+
+        res = sync_engine.pull(key, resolution, check)
+        updated = res["status"] == "ready"
+        if updated:
+            res.update(sync_engine.commit(key, res.pop("envelope"), res["expected_etag"], res["revision"], check))
+            with state_lock:
+                sess["vault"] = opened["vault"]
+        items_count = len(sess["vault"].get("items", []))
+        self._send_json({
+            **res,
+            "success": True,
+            "status": "applied" if updated else res["status"],
+            "direction": "pull",
+            "provider": provider,
+            "item_count": items_count,
+            "unlocked_updated": updated,
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "message": f"Pulled the vault from {provider} ({items_count} items)"
+        }, 200, origin)
+
+    def _test_sync_provider(self, key: str, req: dict, origin) -> None:
+        provider = str(req.get("provider", "")).lower().strip()
+        settings = sync_engine.settings(key)
+        stored = settings.get(provider) or {}
+        token = str(req.get("token", "")).strip()
+        if is_masked_or_empty_secret(token):
+            token = stored.get("token") or stored.get("auth_token", "")
+        try:
+            if provider == "github":
+                message = f"Connected to GitHub as {github_test_connection(token).get('login')}"
+            elif provider == "gitlab":
+                server_url = req.get("server_url") or req.get("server") or stored.get("server_url") or "https://gitlab.com"
+                message = f"Connected to GitLab as {gitlab_test_connection(server_url, token).get('username')}"
+            elif provider == "safehost":
+                endpoint_url = req.get("endpoint_url") or req.get("endpoint") or stored.get("endpoint_url")
+                if not endpoint_url:
+                    raise ValueError("SafeHost endpoint URL is required")
+                message = f"SafeHost endpoint ready ({validate_sync_url(endpoint_url)})"
+            elif provider == "gdrive" and key == LOCAL:
+                gdrive_get_valid_token(load_config())
+                message = "Connected to Google Drive"
+            else:
+                raise ValueError(f"Unknown provider: {provider}")
+        except Exception as e:
+            self._send_json({"error": f"Connection test failed: {str(e)}"}, 400, origin)
+            return
+        self._send_json({"success": True, "provider": SYNC_PROVIDER_NAMES[provider], "message": message}, 200, origin)
+
+    def _connect_github_with_token(self, key: str, req: dict, origin) -> None:
+        token = str(req.get("token", "")).strip()
+        if is_masked_or_empty_secret(token):
+            token = sync_engine.settings(key)["github"].get("token", "")
+        try:
+            created = github_create_private_repo(token, str(req.get("repo_name", "")).strip())
+        except Exception as e:
+            self._send_json({"error": str(e)}, 400, origin)
+            return
+        sync_engine.connect_github(key, token, created)
+        self._send_json({
+            "success": True,
+            "repo": created["full_name"],
+            "branch": created["default_branch"],
+            "html_url": created["html_url"],
+            "created": created["created"],
+            "already_exists": created["already_exists"],
+            "active_provider": "github",
+            "message": f"{'Created private' if created['created'] else 'Connected to existing'} repo {created['full_name']}"
+        }, 200, origin)
+
+    # Connecting GitHub with OAuth. The state ties the redirect to the account that started it, and the cookie
+    # ties it to the browser. A redirect without the cookie can be somebody else's link, so it has to be confirmed.
+
+    @staticmethod
+    def _github_oauth_app() -> tuple:
+        cfg = load_config().get("sync", {}).get("github", {})
+        return tuple((os.environ.get(env) or cfg.get(name) or "").strip()
+                     for env, name in (("GITHUB_CLIENT_ID", "client_id"), ("GITHUB_CLIENT_SECRET", "client_secret")))
+
+    def _start_github_oauth(self, sess: dict, key: str, req: dict, origin) -> None:
+        client_id, client_secret = self._github_oauth_app()
+        proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        host = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or f"127.0.0.1:{DEFAULT_PORT}").split(",")[0].strip()
+        if proto not in ("http", "https"):
+            proto = "http" if host.startswith(("127.0.0.1", "localhost")) else "https"
+        callback_url = f"{proto}://{host}/api/sync/github/callback"
+        if not client_id or not client_secret:
+            self._send_json({
+                "success": False,
+                "needs_oauth_app": True,
+                "callback_url": callback_url,
+                "error": f"GitHub sign-in is not set up on this server. Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET (callback URL: {callback_url})."
+            }, 400, origin)
+            return
+        state, browser, now = secrets.token_urlsafe(24), secrets.token_urlsafe(24), time.time()
+        with state_lock:
+            for old in [k for k, v in oauth_states.items() if v.get("expires_at", 0) < now]:
+                oauth_states.pop(old, None)
+            oauth_states[state] = {
+                "provider": "github",
+                "account_key": key,
+                "username": sess.get("username") or "",
+                "browser": browser,
+                "lang": "th" if req.get("lang") == "th" else "en",
+                "redirect_uri": callback_url,
+                "repo_name": str(req.get("repo_name", "")).strip(),
+                "expires_at": now + 600
+            }
+        query = urllib.parse.urlencode({"client_id": client_id, "redirect_uri": callback_url, "scope": "repo", "state": state})
+        cookie = f"au1_github_oauth={browser}; Path=/api/sync/github; Max-Age=600; HttpOnly; SameSite=Lax{'; Secure' if proto == 'https' else ''}"
+        self._send_json({"success": True, "auth_url": f"https://github.com/login/oauth/authorize?{query}", "callback_url": callback_url}, 200, origin, cookie)
+
+    def _github_oauth_state(self, state, take: bool):
+        with state_lock:
+            record = oauth_states.pop(state, None) if take else oauth_states.get(state)
+        return record if record and record.get("provider") == "github" and record["expires_at"] > time.time() else None
+
+    def _handle_github_callback(self, params: dict, origin) -> None:
+        state, code = params.get("state", [""])[0], params.get("code", [""])[0]
+        record = self._github_oauth_state(state, take=False)
+        if not record or not code:
+            self._send_html("GitHub was not connected", params.get("error", ["This sign-in link is invalid or has expired. Start again from the Sync Center."])[0], 400, origin)
+            return
+        try:
+            cookie = SimpleCookie(self.headers.get("Cookie") or "").get("au1_github_oauth")
+        except CookieError:
+            cookie = None
+        thai = record["lang"] == "th"
+        if not cookie or not hmac.compare_digest(cookie.value.encode(), record["browser"].encode()):
+            account = record["username"] or ("vault ในเครื่องนี้" if thai else "the vault on this computer")
+            ask = json.dumps({"state": state, "code": code}).replace("<", "\\u003c")
+            self._send_html(
+                "เชื่อม GitHub กับบัญชีนี้หรือไม่" if thai else "Connect your GitHub to this account?",
+                f"บัญชี Au1Password “{account}” จะเก็บ vault ไว้ใน GitHub ของคุณ ทำต่อเฉพาะเมื่อนี่คือบัญชีของคุณเอง" if thai
+                else f"The Au1Password account “{account}” will store its vault in your GitHub. Continue only if this is your own account.",
+                200, origin,
+                f"""<button id="go">{'ใช่ เชื่อมต่อ' if thai else 'Yes, connect it'}</button><script>
+document.getElementById("go").onclick = async () => {{
+  const res = await fetch("/api/sync/github/confirm", {{method: "POST", headers: {{"Content-Type": "application/json"}}, body: JSON.stringify({ask})}});
+  const data = await res.json();
+  document.querySelector("h1").textContent = data.title;
+  document.querySelector("p").textContent = data.text;
+  document.getElementById("go").remove();
+}};</script>""")
+            return
+        title, text, result = self._finish_github_oauth(state, code)
+        done = ""
+        if result:
+            message = json.dumps({"type": "au1_github_oauth_success", **result}).replace("<", "\\u003c")
+            done = f"<script>if (window.opener) {{ window.opener.postMessage({message}, window.location.origin); setTimeout(() => window.close(), 800); }}</script>"
+        self._send_html(title, text, 200 if result else 502, origin, done)
+
+    def _confirm_github_oauth(self, req: dict, origin) -> None:
+        title, text, result = self._finish_github_oauth(str(req.get("state") or ""), str(req.get("code") or ""))
+        self._send_json({"success": bool(result), "title": title, "text": text}, 200 if result else 502, origin)
+
+    def _finish_github_oauth(self, state: str, code: str) -> tuple:
+        """Exchange the code and connect the account that started the flow. Returns (title, text, repo info or None)."""
+        record = self._github_oauth_state(state, take=True)
+        if not record:
+            return "GitHub was not connected", "This sign-in link is invalid or has expired. Start again from the Sync Center.", None
+        thai = record["lang"] == "th"
+        client_id, client_secret = self._github_oauth_app()
+        try:
+            req = urllib.request.Request("https://github.com/login/oauth/access_token", method="POST", data=urllib.parse.urlencode({
+                "client_id": client_id, "client_secret": client_secret, "code": code, "redirect_uri": record["redirect_uri"]
+            }).encode("utf-8"))
+            req.add_header("Accept", "application/json")
+            req.add_header("User-Agent", "Au1Password-Vault/1.0")
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                answer = json.loads(resp.read().decode("utf-8"))
+            if not answer.get("access_token"):
+                raise ValueError(answer.get("error_description") or "GitHub did not return an access token")
+            created = github_create_private_repo(answer["access_token"], record["repo_name"])
+            sync_engine.connect_github(record["account_key"], answer["access_token"], created)
+        except Exception as e:
+            return "เชื่อมต่อ GitHub ไม่สำเร็จ" if thai else "GitHub was not connected", str(e), None
+        repo = created["full_name"]
+        return (
+            "เชื่อมต่อ GitHub แล้ว" if thai else "GitHub connected",
+            f"vault จะซิงก์กับ private repo {repo} ปิดหน้านี้ได้เลย" if thai else f"Your vault syncs with the private repo {repo}. You can close this page.",
+            {"repo": repo, "branch": created["default_branch"], "created": created["created"], "login": created["login"]},
+        )
+
     def _org_require_user(self, origin):
         sess = self._get_active_session()
         username = (sess.get("username") or "").strip()
@@ -4462,8 +4776,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             gh_branch = "main"
             gh_token = ""
             if use_github:
-                cfg = load_config()
-                owner_gh_token = str(cfg.get("sync", {}).get("github", {}).get("token", "")).strip()
+                owner_gh_token = sync_engine.settings(account_key(username))["github"]["token"]
                 if owner_gh_token:
                     slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", name.lower()).strip("-")[:32] or org_id
                     repo_name = f"au1password-org-{slug}-{org_id[-4:]}"
@@ -5074,118 +5387,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
 
         # Google OAuth Loopback Callback
         if url.path == "/api/sync/github/callback":
-            code = params.get("code", [None])[0]
-            error = params.get("error", [None])[0]
-            state = params.get("state", [None])[0]
-            if error:
-                self.send_response(400)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self._apply_security_headers(origin)
-                self.end_headers()
-                safe_err = html_escape(str(error), quote=True)
-                self.wfile.write(f"<h2>GitHub OAuth Error: {safe_err}</h2>".encode("utf-8"))
-                return
-
-            now = time.time()
-            with state_lock:
-                expired_oauth = [k for k, v in oauth_states.items() if v.get("expires_at", 0) < now]
-                for k in expired_oauth:
-                    oauth_states.pop(k, None)
-                st_rec = oauth_states.pop(state, None) if state else None
-            if not st_rec or st_rec.get("provider") != "github" or st_rec.get("expires_at", 0) < now:
-                self.send_response(400)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self._apply_security_headers(origin)
-                self.end_headers()
-                self.wfile.write(b"<h2>Invalid or expired GitHub OAuth state</h2>")
-                return
-
-            if not code:
-                self.send_response(400)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self._apply_security_headers(origin)
-                self.end_headers()
-                self.wfile.write(b"<h2>Missing GitHub authorization code</h2>")
-                return
-
-            cfg = load_config()
-            gh_client_id = (os.environ.get("GITHUB_CLIENT_ID") or cfg.get("sync", {}).get("github", {}).get("client_id") or "").strip()
-            gh_client_secret = (os.environ.get("GITHUB_CLIENT_SECRET") or cfg.get("sync", {}).get("github", {}).get("client_secret") or "").strip()
-            if not gh_client_id or not gh_client_secret:
-                self.send_response(500)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self._apply_security_headers(origin)
-                self.end_headers()
-                self.wfile.write(b"<h2>GitHub OAuth App credentials are not configured on this server.</h2>")
-                return
-
-            try:
-                token_payload = urllib.parse.urlencode({
-                    "client_id": gh_client_id,
-                    "client_secret": gh_client_secret,
-                    "code": code,
-                    "redirect_uri": st_rec.get("redirect_uri", "")
-                }).encode("utf-8")
-                t_req = urllib.request.Request("https://github.com/login/oauth/access_token", data=token_payload, method="POST")
-                t_req.add_header("Accept", "application/json")
-                t_req.add_header("User-Agent", "Au1Password-Vault/1.0")
-                with urllib.request.urlopen(t_req, timeout=15) as t_resp:
-                    t_data = json.loads(t_resp.read().decode("utf-8"))
-                access_token = str(t_data.get("access_token") or "").strip()
-                if not access_token:
-                    raise ValueError(t_data.get("error_description") or t_data.get("error") or "No access_token returned by GitHub")
-
-                created = github_create_private_repo(access_token, st_rec.get("repo_name") or "au1password-vault")
-                with _config_lock:
-                    cfg_latest = load_config()
-                    if "sync" not in cfg_latest:
-                        cfg_latest["sync"] = {}
-                    if "github" not in cfg_latest["sync"]:
-                        cfg_latest["sync"]["github"] = {}
-                    gh_cfg = cfg_latest["sync"]["github"]
-                    gh_cfg["enabled"] = True
-                    gh_cfg["target_type"] = "repo"
-                    gh_cfg["token"] = access_token
-                    gh_cfg["repo"] = created["full_name"]
-                    gh_cfg["branch"] = created["default_branch"]
-                    cfg_latest["sync"]["active_provider"] = "github"
-                    save_config(cfg_latest)
-
-                safe_repo = html_escape(created["full_name"], quote=True)
-                payload_json = json.dumps({
-                    "type": "au1_github_oauth_success",
-                    "repo": created["full_name"],
-                    "branch": created["default_branch"],
-                    "created": created["created"],
-                    "login": created.get("login", "")
-                }).replace("<", "\\u003c")
-                html = f"""<!doctype html><html><body style="font-family:sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;">
-                <div style="text-align:center;padding:24px;border:1px solid #334155;border-radius:12px;background:#1e293b;">
-                  <h2>GitHub Connected!</h2>
-                  <p>Private repo ready: <b>{safe_repo}</b></p>
-                  <p style="font-size:12px;color:#94a3b8;">You can close this window.</p>
-                </div>
-                <script>
-                  try {{
-                    if (window.opener) {{
-                      window.opener.postMessage({payload_json}, window.location.origin);
-                    }}
-                  }} catch (e) {{}}
-                  setTimeout(function() {{ window.close(); }}, 800);
-                </script>
-                </body></html>"""
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self._apply_security_headers(origin)
-                self.end_headers()
-                self.wfile.write(html.encode("utf-8"))
-            except Exception as e:
-                self.send_response(500)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self._apply_security_headers(origin)
-                self.end_headers()
-                safe_msg = html_escape(str(e), quote=True)
-                self.wfile.write(f"<h2>GitHub OAuth Failed</h2><p>{safe_msg}</p>".encode("utf-8"))
+            self._handle_github_callback(params, origin)
             return
 
         if url.path == "/oauth/callback":
@@ -5301,6 +5503,10 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
                 return
             cfg = load_config()
+            username = self._get_active_session().get("username")
+            if username:
+                self._send_json(redact_config(self._account_config(cfg, username)), 200, origin)
+                return
             tokens = load_tokens()
             token_scopes = tokens.get("scope", "").split() if tokens else []
             cfg["gdrive"]["connected"] = bool(tokens and tokens.get("access_token"))
@@ -5366,6 +5572,10 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+            if user_count > 0:
+                tokens, token_scopes = None, []
+                cfg["gdrive"].update(account_email=None, last_sync=None)
+
             status = {
                 "exists": exists or (user_count > 0),
                 "user_count": user_count,
@@ -5417,8 +5627,10 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             }, 200, origin)
 
         elif url.path == "/api/gdrive/status":
-            if not self._validate_session_token():
-                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+            if self._validate_session_token() and self._get_active_session().get("username"):
+                self._send_json({"connected": False, "email": None, "last_sync": None, "cloud_file": None}, 200, origin)
+                return
+            if not self._gdrive_session(origin):
                 return
             cfg = load_config()
             vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
@@ -5447,83 +5659,8 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                     res["cloud_error"] = str(e)
             self._send_json(res, 200, origin)
 
-        elif url.path in ("/api/sync/providers", "/api/sync/status"):
-            if not self._validate_session_token():
-                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
-                return
-            cfg = load_config()
-            sync_cfg = cfg.get("sync", {})
-            tokens = load_tokens()
-            gdrive_connected = bool(tokens and tokens.get("access_token"))
-
-            def mask_token(val):
-                if not val:
-                    return ""
-                return "••••••••"
-
-            gh = sync_cfg.get("github", {}).copy()
-            gh_token_clean = gh.get("token", "")
-            gh["has_token"] = bool(gh_token_clean)
-            gh["token"] = mask_token(gh_token_clean)
-
-            gl = sync_cfg.get("gitlab", {}).copy()
-            gl_token_clean = gl.get("token", "")
-            gl["has_token"] = bool(gl_token_clean)
-            gl["token"] = mask_token(gl_token_clean)
-
-            sh = sync_cfg.get("safehost", {}).copy()
-            sh_token_clean = sh.get("auth_token", "") or sh.get("token", "")
-            sh["has_token"] = bool(sh_token_clean)
-            sh["auth_token"] = mask_token(sh_token_clean)
-
-            self._send_json({
-                "active_provider": sync_cfg.get("active_provider", "gdrive"),
-                "sync_mode": sync_cfg.get("sync_mode", "auto"),
-                "conflict_policy": sync_cfg.get("conflict_policy", "prompt"),
-                "providers": {
-                    "gdrive": {
-                        "name": "Google Drive",
-                        "enabled": cfg.get("gdrive", {}).get("enabled", True),
-                        "connected": gdrive_connected,
-                        "email": cfg.get("gdrive", {}).get("account_email"),
-                        "target_folder": cfg.get("gdrive", {}).get("target_folder", "appDataFolder"),
-                        "last_sync": cfg.get("gdrive", {}).get("last_sync")
-                    },
-                    "github": {
-                        "name": "GitHub (Repo / Gist)",
-                        "enabled": gh.get("enabled", False),
-                        "connected": bool(gh_token_clean and (gh.get("repo") or gh.get("gist_id"))),
-                        "target_type": gh.get("target_type", "repo"),
-                        "repo": gh.get("repo", ""),
-                        "branch": gh.get("branch", "main"),
-                        "gist_id": gh.get("gist_id", ""),
-                        "last_sync": gh.get("last_sync"),
-                        "has_token": bool(gh_token_clean),
-                        "token": mask_token(gh_token_clean)
-                    },
-                    "gitlab": {
-                        "name": "GitLab",
-                        "enabled": gl.get("enabled", False),
-                        "connected": bool(gl_token_clean and gl.get("project_id")),
-                        "server_url": gl.get("server_url", "https://gitlab.com"),
-                        "project_id": gl.get("project_id", ""),
-                        "branch": gl.get("branch", "main"),
-                        "last_sync": gl.get("last_sync"),
-                        "has_token": bool(gl_token_clean),
-                        "token": mask_token(gl_token_clean)
-                    },
-                    "safehost": {
-                        "name": "SafeHost (WebDAV / HTTPS)",
-                        "enabled": sh.get("enabled", False),
-                        "connected": bool(sh.get("endpoint_url")),
-                        "endpoint_url": sh.get("endpoint_url", ""),
-                        "auth_type": sh.get("auth_type", "bearer"),
-                        "last_sync": sh.get("last_sync"),
-                        "has_token": bool(sh_token_clean),
-                        "auth_token": mask_token(sh_token_clean)
-                    }
-                }
-            }, 200, origin)
+        elif url.path.startswith("/api/sync/"):
+            self._handle_sync_get(url.path, origin)
 
         elif url.path == "/api/system/network":
             local_ip = get_local_ip()
@@ -5811,6 +5948,15 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             if not self._validate_session_token():
                 self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
                 return
+            username = self._get_active_session().get("username")
+            if username:
+                if set(body) - {"sync"}:
+                    self._send_json({"error": "Server-wide settings cannot be changed from an account"}, 403, origin)
+                    return
+                changes = body.get("sync") if isinstance(body.get("sync"), dict) else {}
+                self._update_sync_settings(account_key(username), changes, origin, {
+                    name: changes[name] for name in ("github", "gitlab", "safehost") if isinstance(changes.get(name), dict)})
+                return
             config_error = None
             with _config_lock:
                 cfg = load_config()
@@ -5834,8 +5980,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             self._send_json({"success": True, "config": redact_config(cfg)}, 200, origin)
 
         elif url.path == "/api/gdrive/auth-url":
-            if not self._validate_session_token():
-                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+            if not self._gdrive_session(origin):
                 return
             cfg = load_config()
             client_id = cfg["gdrive"]["client_id"].strip()
@@ -5868,8 +6013,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             self._send_json({"auth_url": auth_url, "launched": launched, "state": oauth_state}, 200, origin)
 
         elif url.path == "/api/gdrive/disconnect":
-            if not self._validate_session_token():
-                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+            if not self._gdrive_session(origin):
                 return
             if DEFAULT_TOKEN_PATH.exists():
                 DEFAULT_TOKEN_PATH.unlink()
@@ -5880,23 +6024,18 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             self._send_json({"success": True, "message": "Google Drive disconnected"}, 200, origin)
 
         elif url.path == "/api/gdrive/sync":
-            if not self._validate_session_token():
-                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+            if not self._gdrive_session(origin):
                 return
-            sess = self._get_active_session()
             cfg = load_config()
+            vault_path = _local_vault_path()
+            if not vault_path.exists():
+                self._send_json({"error": "Local vault file does not exist yet. Please add an item first."}, 400, origin)
+                return
 
             try:
-                with tempfile.TemporaryDirectory() as tmp_dir:
-                    vault_path = self._prepare_sync_push_path(sess, cfg, tmp_dir)
-                    if not vault_path:
-                        self._send_json({"error": "Local vault file does not exist yet. Please add an item first."}, 400, origin)
-                        return
-                    token = gdrive_get_valid_token(cfg)
-                    target_folder = cfg["gdrive"].get("target_folder", "appDataFolder")
-
-                    # Perform actual Google Drive upload
-                    res_meta, action = gdrive_upload_vault(token, vault_path, target_folder)
+                token = gdrive_get_valid_token(cfg)
+                target_folder = cfg["gdrive"].get("target_folder", "appDataFolder")
+                res_meta, action = gdrive_upload_vault(token, vault_path, target_folder)
 
                 with _config_lock:
                     cfg = load_config()
@@ -5929,21 +6068,18 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": f"Google Drive sync failed: {str(e)}"}, 500, origin)
 
         elif url.path == "/api/gdrive/sync-push":
-            if not self._validate_session_token():
-                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+            if not self._gdrive_session(origin):
                 return
-            sess = self._get_active_session()
             cfg = load_config()
+            vault_path = _local_vault_path()
+            if not vault_path.exists():
+                self._send_json({"error": "Local vault file does not exist yet. Please add an item first."}, 400, origin)
+                return
 
             try:
-                with tempfile.TemporaryDirectory() as tmp_dir:
-                    vault_path = self._prepare_sync_push_path(sess, cfg, tmp_dir)
-                    if not vault_path:
-                        self._send_json({"error": "Local vault file does not exist yet. Please add an item first."}, 400, origin)
-                        return
-                    token = gdrive_get_valid_token(cfg)
-                    target_folder = cfg["gdrive"].get("target_folder", "appDataFolder")
-                    res_meta, action = gdrive_upload_vault(token, vault_path, target_folder)
+                token = gdrive_get_valid_token(cfg)
+                target_folder = cfg["gdrive"].get("target_folder", "appDataFolder")
+                res_meta, action = gdrive_upload_vault(token, vault_path, target_folder)
                 with _config_lock:
                     cfg = load_config()
                     cfg["gdrive"]["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -5960,10 +6096,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": f"Push failed: {str(e)}"}, 500, origin)
 
         elif url.path == "/api/gdrive/sync-pull":
-            if not self._validate_session_token():
-                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+            sess = self._gdrive_session(origin)
+            if not sess:
                 return
-            sess = self._get_active_session()
             cfg = load_config()
             try:
                 token = gdrive_get_valid_token(cfg)
@@ -5973,18 +6108,12 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                     self._send_json({"error": "No vault file (au1password-vault.enc) found on Google Drive. Sync Up first."}, 404, origin)
                     return
                 with tempfile.TemporaryDirectory() as tmp_dir:
-                    dest_path = (
-                        Path(tmp_dir) / "vault.enc"
-                        if sess.get("username")
-                        else Path(os.path.expanduser(cfg["vault"]["file_path"]))
-                    )
-                    downloaded_envelope = gdrive_download_vault(token, cloud_file["id"], dest_path)
+                    downloaded_envelope = gdrive_download_vault(token, cloud_file["id"], Path(tmp_dir) / "vault.enc")
+                items_count = self._apply_pulled_envelope(sess, downloaded_envelope)
                 with _config_lock:
                     cfg = load_config()
                     cfg["gdrive"]["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
                     save_config(cfg)
-
-                unlocked_updated, items_count = self._apply_pulled_envelope(sess, downloaded_envelope)
 
                 self._send_json({
                     "success": True,
@@ -5992,7 +6121,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                     "action": "downloaded",
                     "cloud_modified": cloud_file.get("modifiedTime"),
                     "item_count": items_count,
-                    "unlocked_updated": unlocked_updated,
+                    "unlocked_updated": True,
                     "timestamp": cfg["gdrive"]["last_sync"],
                     "message": f"Successfully pulled vault from Google Drive ({items_count} items)"
                 }, 200, origin)
@@ -6002,254 +6131,11 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         # ----------------------------------------------------------------------
         # MULTI-CLOUD SYNC CONTROLS: GITHUB, GITLAB, SAFEHOST, GDRIVE
         # ----------------------------------------------------------------------
-        elif url.path == "/api/sync/provider/select":
-            if not self._validate_session_token():
-                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
-                return
-            req_data = self._read_json()
-            provider = str(req_data.get("provider", "gdrive")).lower().strip()
-            if provider not in ("gdrive", "github", "gitlab", "safehost"):
-                self._send_json({"error": "Invalid provider. Supported: gdrive, github, gitlab, safehost"}, 400, origin)
-                return
-            with _config_lock:
-                cfg = load_config()
-                if "sync" not in cfg:
-                    cfg["sync"] = {}
-                cfg["sync"]["active_provider"] = provider
-                save_config(cfg)
-            self._send_json({"success": True, "active_provider": provider, "message": f"Active sync provider set to {provider}"}, 200, origin)
-
-        elif url.path == "/api/sync/config":
-            if not self._validate_session_token():
-                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
-                return
-            req_data = self._read_json()
-            config_error = None
-            with _config_lock:
-                cfg = load_config()
-                if "sync" not in cfg:
-                    cfg["sync"] = {}
-
-                provider = req_data.get("provider")
-                if provider in ("github", "gitlab", "safehost"):
-                    if provider not in cfg["sync"]:
-                        cfg["sync"][provider] = {}
-                    p_cfg = _normalize_sync_provider_fields(provider, req_data.get("config", {}))
-                    _deep_merge_config(cfg["sync"][provider], p_cfg, preserve_secrets=True)
-                    if "enabled" in req_data:
-                        cfg["sync"][provider]["enabled"] = bool(req_data["enabled"])
-
-                if "active_provider" in req_data:
-                    ap = str(req_data["active_provider"]).lower().strip()
-                    if ap not in ("gdrive", "github", "gitlab", "safehost"):
-                        config_error = "Invalid active_provider. Supported: gdrive, github, gitlab, safehost"
-                    else:
-                        cfg["sync"]["active_provider"] = ap
-                if "sync_mode" in req_data:
-                    cfg["sync"]["sync_mode"] = req_data["sync_mode"]
-                if "conflict_policy" in req_data:
-                    cfg["sync"]["conflict_policy"] = req_data["conflict_policy"]
-
-                if config_error is None:
-                    try:
-                        _validate_sync_urls_in_config(cfg["sync"])
-                    except ValueError as ve:
-                        config_error = str(ve)
-
-                if config_error is None:
-                    save_config(cfg)
-            if config_error is not None:
-                self._send_json({"error": config_error}, 400, origin)
-                return
-            self._send_json({"success": True, "message": "Cloud sync settings saved successfully"}, 200, origin)
-
-        elif url.path == "/api/sync/push":
-            if not self._validate_session_token():
-                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
-                return
-            sess = self._get_active_session()
-            cfg = load_config()
-            try:
-                with tempfile.TemporaryDirectory() as tmp_dir:
-                    vault_path = self._prepare_sync_push_path(sess, cfg, tmp_dir)
-                    if not vault_path:
-                        self._send_json({"error": "Local vault file does not exist yet. Please create an item first."}, 400, origin)
-                        return
-                    res_meta, provider_name = sync_push_active(cfg, vault_path)
-                self._send_json({
-                    "success": True,
-                    "direction": "push",
-                    "provider": provider_name,
-                    "result": res_meta,
-                    "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-                    "message": f"Successfully pushed Zero-Knowledge vault to {provider_name}"
-                }, 200, origin)
-            except ValueError as e:
-                self._send_json({"error": str(e)}, 400, origin)
-            except Exception as e:
-                self._send_json({"error": f"Push to cloud failed: {str(e)}"}, 500, origin)
-
-        elif url.path == "/api/sync/pull":
-            if not self._validate_session_token():
-                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
-                return
-            sess = self._get_active_session()
-            cfg = load_config()
-            try:
-                with tempfile.TemporaryDirectory() as tmp_dir:
-                    vault_path = (
-                        Path(tmp_dir) / "vault.enc"
-                        if sess.get("username")
-                        else Path(os.path.expanduser(cfg["vault"]["file_path"]))
-                    )
-                    downloaded_envelope, provider_name = sync_pull_active(cfg, vault_path)
-                unlocked_updated, items_count = self._apply_pulled_envelope(sess, downloaded_envelope)
-
-                self._send_json({
-                    "success": True,
-                    "direction": "pull",
-                    "provider": provider_name,
-                    "item_count": items_count,
-                    "unlocked_updated": unlocked_updated,
-                    "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-                    "message": f"Successfully pulled vault from {provider_name} ({items_count} items)"
-                }, 200, origin)
-            except Exception as e:
-                self._send_json({"error": f"Pull from cloud failed: {str(e)}"}, 500, origin)
-
-        elif url.path == "/api/sync/github/auth-url":
-            if not self._validate_session_token():
-                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
-                return
-            req_data = self._read_json()
-            repo_name = str(req_data.get("repo_name", "")).strip() or "au1password-vault"
-            cfg = load_config()
-            gh_client_id = (os.environ.get("GITHUB_CLIENT_ID") or cfg.get("sync", {}).get("github", {}).get("client_id") or "").strip()
-            gh_client_secret = (os.environ.get("GITHUB_CLIENT_SECRET") or cfg.get("sync", {}).get("github", {}).get("client_secret") or "").strip()
-
-            proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
-            host_hdr = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or f"127.0.0.1:{PORT}").split(",")[0].strip()
-            if proto not in ("http", "https"):
-                proto = "http" if host_hdr.startswith(("127.0.0.1", "localhost")) else "https"
-            callback_url = f"{proto}://{host_hdr}/api/sync/github/callback"
-
-            if not gh_client_id or not gh_client_secret:
-                self._send_json({
-                    "success": False,
-                    "needs_oauth_app": True,
-                    "callback_url": callback_url,
-                    "error": f"GitHub OAuth App is not configured yet. Set GITHUB_CLIENT_ID & GITHUB_CLIENT_SECRET on Render (Callback URL: {callback_url})."
-                }, 400, origin)
-                return
-
-            oauth_state = secrets.token_urlsafe(24)
-            now = time.time()
-            with state_lock:
-                expired_oauth = [k for k, v in oauth_states.items() if v.get("expires_at", 0) < now]
-                for k in expired_oauth:
-                    oauth_states.pop(k, None)
-                oauth_states[oauth_state] = {
-                    "provider": "github",
-                    "redirect_uri": callback_url,
-                    "repo_name": repo_name,
-                    "expires_at": now + 600
-                }
-            qs = urllib.parse.urlencode({
-                "client_id": gh_client_id,
-                "redirect_uri": callback_url,
-                "scope": "repo gist",
-                "state": oauth_state
-            })
-            self._send_json({
-                "success": True,
-                "auth_url": f"https://github.com/login/oauth/authorize?{qs}",
-                "callback_url": callback_url
-            }, 200, origin)
+        elif url.path.startswith("/api/sync/"):
+            self._handle_sync_post(url.path, origin)
 
         elif url.path == "/api/users/public-key" or url.path == "/api/orgs" or url.path.startswith("/api/orgs/"):
             self._handle_orgs_post(url, origin)
-
-        elif url.path == "/api/sync/github/create-repo":
-            if not self._validate_session_token():
-                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
-                return
-            req_data = self._read_json()
-            raw_token = str(req_data.get("token", "")).strip()
-            repo_name = str(req_data.get("repo_name", "")).strip() or "au1password-vault"
-            set_active = bool(req_data.get("set_active", True))
-            cfg = load_config()
-            token = raw_token
-            if is_masked_or_empty_secret(token):
-                token = str(cfg.get("sync", {}).get("github", {}).get("token", "")).strip()
-            try:
-                created = github_create_private_repo(token, repo_name)
-                with _config_lock:
-                    cfg_latest = load_config()
-                    if "sync" not in cfg_latest:
-                        cfg_latest["sync"] = {}
-                    if "github" not in cfg_latest["sync"]:
-                        cfg_latest["sync"]["github"] = {}
-                    gh_cfg = cfg_latest["sync"]["github"]
-                    gh_cfg["enabled"] = True
-                    gh_cfg["target_type"] = "repo"
-                    gh_cfg["repo"] = created["full_name"]
-                    gh_cfg["branch"] = created["default_branch"]
-                    if not is_masked_or_empty_secret(raw_token):
-                        gh_cfg["token"] = raw_token
-                    if set_active:
-                        cfg_latest["sync"]["active_provider"] = "github"
-                    save_config(cfg_latest)
-                self._send_json({
-                    "success": True,
-                    "repo": created["full_name"],
-                    "branch": created["default_branch"],
-                    "html_url": created["html_url"],
-                    "created": created["created"],
-                    "already_exists": created["already_exists"],
-                    "active_provider": "github" if set_active else cfg_latest["sync"].get("active_provider"),
-                    "message": (
-                        f"Created private repo {created['full_name']}"
-                        if created["created"]
-                        else f"Connected to existing repo {created['full_name']}"
-                    )
-                }, 200, origin)
-            except Exception as e:
-                self._send_json({"error": str(e)}, 400, origin)
-
-        elif url.path == "/api/sync/test":
-            if not self._validate_session_token():
-                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
-                return
-            req_data = self._read_json()
-            provider = str(req_data.get("provider", "")).lower().strip()
-            token = str(req_data.get("token", "")).strip()
-            # If token is masked or omitted, pull stored token from config
-            cfg = load_config()
-            if is_masked_or_empty_secret(token):
-                token = cfg.get("sync", {}).get(provider, {}).get("token") or cfg.get("sync", {}).get(provider, {}).get("auth_token", "")
-
-            try:
-                if provider == "github":
-                    info = github_test_connection(token)
-                    self._send_json({"success": True, "provider": "GitHub", "message": f"Connected to GitHub as @{info.get('login')}"}, 200, origin)
-                elif provider == "gitlab":
-                    server_url = req_data.get("server_url") or req_data.get("server") or cfg.get("sync", {}).get("gitlab", {}).get("server_url", "https://gitlab.com")
-                    server_url = validate_sync_url(server_url)
-                    info = gitlab_test_connection(server_url, token)
-                    self._send_json({"success": True, "provider": "GitLab", "message": f"Connected to GitLab as @{info.get('username')}"}, 200, origin)
-                elif provider == "safehost":
-                    endpoint_url = req_data.get("endpoint_url") or req_data.get("endpoint") or cfg.get("sync", {}).get("safehost", {}).get("endpoint_url", "")
-                    if not endpoint_url:
-                        raise ValueError("SafeHost endpoint URL is required")
-                    endpoint_url = validate_sync_url(endpoint_url)
-                    self._send_json({"success": True, "provider": "SafeHost", "message": f"SafeHost endpoint ready ({endpoint_url})"}, 200, origin)
-                elif provider == "gdrive":
-                    g_token = gdrive_get_valid_token(cfg)
-                    self._send_json({"success": True, "provider": "Google Drive", "message": f"Connected to Google Drive"}, 200, origin)
-                else:
-                    self._send_json({"error": f"Unknown provider: {provider}"}, 400, origin)
-            except Exception as e:
-                self._send_json({"error": f"Connection test failed: {str(e)}"}, 400, origin)
 
         elif url.path == "/api/vault/import":
             if not self._validate_session_token():
@@ -6945,6 +6831,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                                         else:
                                             conn.execute("DELETE FROM recovery_challenges WHERE account_id = ?", (rotation["account_id"],))
                                             _clear_recovery_failures(conn, rotation["account_id"], ip_hash)
+                                            _forget_old_vault_key(conn, username)
                                             updated = _account_row_by_id(conn, rotation["account_id"])
                                             result_state = _account_state_payload(updated)
                             else:
@@ -6959,6 +6846,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                                         username,
                                     )
                                 )
+                                _forget_old_vault_key(conn, username)
                                 response_payload, response_status = {"success": True}, 200
 
             if response_status is not None and response_status != 200:
@@ -6968,6 +6856,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 return
 
             reset_rate_limit(rl_key)
+            sync_engine.vault_changed(account_key(username))
             new_etag = _compute_envelope_etag(new_envelope)
             success_response = {
                 "success": True,
@@ -7605,6 +7494,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                             "UPDATE users SET salt = ?, envelope = ?, updated_at = ? WHERE LOWER(username) = LOWER(?)",
                             (new_salt, json.dumps(envelope), time.time(), username)
                         )
+                        _forget_old_vault_key(conn, username)
                         conn.commit()
             else:
                 vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
@@ -7628,6 +7518,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 sess["salt"] = new_salt
                 sess["master_password"] = None
                 current_session["master_password"] = None
+            sync_engine.vault_changed(account_key(username))
             self._send_json({"success": True, "message": "Master password changed and vault re-encrypted"}, 200, origin)
 
         else:
@@ -7643,6 +7534,7 @@ class ConcurrentHTTPServer(ThreadingHTTPServer):
     request_queue_size = 128
 
 def run_server(port=DEFAULT_PORT, host=DEFAULT_HOST):
+    sync_engine.start()
     server = ConcurrentHTTPServer((host, port), Au1RequestHandler)
     print(f"[Au1Password] Live multi-threaded server running on http://{host}:{port}")
     server.serve_forever()

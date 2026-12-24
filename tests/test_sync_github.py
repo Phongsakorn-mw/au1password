@@ -8,8 +8,6 @@ import argparse
 import base64
 import json
 import os
-import shutil
-import sqlite3
 import sys
 import tempfile
 import time
@@ -18,29 +16,24 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "support"))
-from client import Checks, Device, Server, encrypt, eventually, item, request
+from client import Device, Server, decrypt, eventually, item, run_checks
 from fake_github import FakeGitHub
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--root", default=str(Path(__file__).resolve().parents[1]))
 ROOT = ap.parse_args().root
 
-gh = FakeGitHub()
-ALICE_GH, BOB_GH = gh.add_user("alice"), gh.add_user("bob")
-servers = []
-
-
-def server(**kw):
-    srv = Server(ROOT, gh.url, **kw)
-    servers.append(srv)
-    return srv
+gh = ALICE_GH = BOB_GH = None
 
 
 def fresh_github():
-    with gh.lock:
-        gh.repos.clear()
-        gh.log.clear()
-        gh.fail_puts.clear()
+    global gh, ALICE_GH, BOB_GH
+    gh = FakeGitHub()
+    ALICE_GH, BOB_GH = gh.add_user("alice"), gh.add_user("bob")
+
+
+def server(**kw):
+    return Server(ROOT, gh.url, **kw)
 
 
 def remote_json(repo, path="vault.enc"):
@@ -261,10 +254,8 @@ def two_machines(policy, mode="manual"):
     a = connected_device(one, "alice", ALICE_GH, [item("base", "Shared item")], mode=mode, policy=policy)
     assert a.push()[0] == 200
     one.stop()
-    copy = Path(tempfile.mkdtemp(prefix="au1_test_"))
-    shutil.copytree(one.data_dir, copy, dirs_exist_ok=True)
+    two = server(copy_of=one)
     one.start()
-    two = server(data_dir=copy)
     b = Device(two, "alice").login()
     return a, b
 
@@ -324,7 +315,6 @@ def s3_local_wins():
 
 
 def assert_recoverable(dev, title):
-    from client import decrypt
     st, res = dev.call("GET", "/api/sync/snapshots")
     assert st == 200 and res["snapshots"], f"no earlier version was kept: {st} {res}"
     st, snap = dev.call("GET", f"/api/sync/snapshots/{res['snapshots'][0]['id']}")
@@ -341,11 +331,9 @@ def s3_clean_machine_fast_forwards():
 
 
 def s3_pull_keeps_unpushed_edit():
-    fresh_github()
-    srv = server()
-    for policy in ("prompt", "local"):
+    for policy in ("prompt", "cloud", "local"):
         fresh_github()
-        alice = connected_device(srv, f"alice_{policy}", ALICE_GH, [item("a1", "First")], policy=policy)
+        alice = connected_device(server(), "alice", ALICE_GH, [item("a1", "First")], policy=policy)
         assert alice.push()[0] == 200
         alice.save([item("a1", "First"), item("a2", "Not pushed yet")])
         alice.pull()
@@ -375,8 +363,7 @@ def s4_large_vault_round_trip():
     assert len(pushed) > 3_000_000, len(pushed)
     st, res = b.pull()
     assert st == 200, f"pull of a {len(pushed)} byte file failed: {st} {res.get('error')}"
-    with sqlite3.connect(b.server.data_dir / "au1password.db") as db:
-        stored = db.execute("SELECT envelope FROM users WHERE username = 'alice'").fetchone()[0].encode()
+    stored = b.server.query("SELECT envelope FROM users WHERE username = 'alice'")[0][0].encode()
     assert stored == pushed, "bytes differ between GitHub and the restored vault"
     assert b.blob()["envelope"] == saved and b.vault() == a.vault()
     a.save([item("big", "Large again", notes="x" * 1_500_000)])
@@ -390,6 +377,7 @@ def s5_bad_files_are_rejected():
     srv = server()
     alice = connected_device(srv, "alice", ALICE_GH, [item("a1", "Alice bank")], policy="cloud")
     bob = Device(srv, "bob").register([item("b1", "Bob mail")])
+    assert alice.push()[0] == 200
     good, bobs = alice.blob()["envelope"], bob.blob()["envelope"]
     flipped = bytearray(base64.b64decode(good["ciphertext_base64"]))
     flipped[len(flipped) // 2] ^= 1
@@ -508,12 +496,4 @@ CHECKS = [
 ]
 
 if __name__ == "__main__":
-    checks = Checks(f"GitHub sync ({ROOT})")
-    try:
-        for name, fn in CHECKS:
-            checks.run(name, fn)
-            while servers:
-                servers.pop().cleanup()
-    finally:
-        gh.close()
-    sys.exit(checks.finish())
+    sys.exit(run_checks(f"GitHub sync ({ROOT})", CHECKS))

@@ -2,9 +2,11 @@
 import base64
 import hashlib
 import json
+import multiprocessing
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -41,12 +43,45 @@ def request(base, method, path, body=None, token=None, headers=None, timeout=30)
 
 
 class Server:
-    def __init__(self, root, github_url, data_dir=None, env=None):
+    running = []
+
+    def __init__(self, root, github_url, data_dir=None, env=None, copy_of=None):
+        """copy_of starts a second machine from a stopped server's data. AU1_TEST_PG=<admin url> uses PostgreSQL."""
         self.root, self.github_url = Path(root), github_url
         self.data_dir = Path(data_dir or tempfile.mkdtemp(prefix="au1_test_"))
         self.extra_env = dict(env or {})
+        self.database_url = None
+        if copy_of:
+            shutil.copytree(copy_of.data_dir, self.data_dir, dirs_exist_ok=True)
+        if os.environ.get("AU1_TEST_PG"):
+            self.database = self.data_dir.name.lower()
+            self.admin(f"CREATE DATABASE {self.database}" + (f" TEMPLATE {copy_of.database}" if copy_of else ""))
+            self.database_url = os.environ["AU1_TEST_PG"].rsplit("/", 1)[0] + "/" + self.database
         self.log_path = self.data_dir.parent / f"{self.data_dir.name}.log"
         self.start()
+        Server.running.append(self)
+
+    @staticmethod
+    def admin(sql):
+        import psycopg2
+        conn = psycopg2.connect(os.environ["AU1_TEST_PG"])
+        conn.autocommit = True
+        conn.cursor().execute(sql)
+        conn.close()
+
+    def query(self, sql):
+        """Read the server's database directly."""
+        if self.database_url:
+            import psycopg2
+            conn = psycopg2.connect(self.database_url)
+        else:
+            conn = sqlite3.connect(self.data_dir / "au1password.db")
+        try:
+            cursor = conn.cursor()
+            cursor.execute(sql)
+            return cursor.fetchall()
+        finally:
+            conn.close()
 
     def start(self):
         with socket.socket() as probe:
@@ -55,6 +90,8 @@ class Server:
         env = {k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET")}
         env.update(AU1_DATA_DIR=str(self.data_dir), AU1_FAKE_GITHUB=self.github_url, PORT=str(self.port),
                    PYTHONUNBUFFERED="1", **self.extra_env)
+        if self.database_url:
+            env["DATABASE_URL"] = self.database_url
         self.log = open(self.log_path, "ab")
         self.proc = subprocess.Popen([sys.executable, str(SUPPORT / "serve.py"), str(self.root)],
                                      env=env, stdout=self.log, stderr=self.log)
@@ -79,6 +116,8 @@ class Server:
     def cleanup(self):
         if self.proc.poll() is None:
             self.stop()
+        if self.database_url:
+            self.admin(f"DROP DATABASE {self.database}")
         shutil.rmtree(self.data_dir, ignore_errors=True)
         self.log_path.unlink(missing_ok=True)
 
@@ -212,23 +251,25 @@ def eventually(check, timeout=8.0, every=0.1):
     return bool(check())
 
 
-class Checks:
-    """Runs named checks and prints one line each. Exits non-zero when any failed."""
+def run_checks(title, checks, jobs=6):
+    """Run (name, function) pairs, each in its own process, and print one line per check. Returns an exit code."""
+    print(f"\n=== {title} ===", flush=True)
+    failed = 0
+    with multiprocessing.get_context("fork").Pool(jobs, maxtasksperchild=1) as pool:
+        for name, error in pool.imap(_run_check, checks):
+            failed += bool(error)
+            print(f"  FAIL  {name}\n        {error}" if error else f"  PASS  {name}", flush=True)
+    print(f"\n{title}: {len(checks) - failed} passed, {failed} failed")
+    return 1 if failed else 0
 
-    def __init__(self, title):
-        self.title, self.results = title, []
-        print(f"\n=== {title} ===")
 
-    def run(self, name, fn, *args):
-        try:
-            fn(*args)
-            self.results.append((name, None))
-            print(f"  PASS  {name}", flush=True)
-        except Exception as err:
-            self.results.append((name, err))
-            print(f"  FAIL  {name}\n        {type(err).__name__}: {str(err)[:400]}", flush=True)
-
-    def finish(self):
-        failed = [n for n, e in self.results if e]
-        print(f"\n{self.title}: {len(self.results) - len(failed)} passed, {len(failed)} failed")
-        return 1 if failed else 0
+def _run_check(check):
+    name, fn = check
+    try:
+        fn()
+        return name, None
+    except Exception as err:
+        return name, f"{type(err).__name__}: {str(err)[:400]}"
+    finally:
+        while Server.running:
+            Server.running.pop().cleanup()

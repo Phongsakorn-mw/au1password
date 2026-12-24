@@ -36,7 +36,7 @@ mkdir -p "$APPDIR/usr/share/applications"
 cp "target/release/otter-cli" "$APPDIR/usr/bin/otter-cli"
 
 # Copy App files
-cp "app/server.py" "$APPDIR/usr/share/otter-vault/app/server.py"
+cp app/*.py "$APPDIR/usr/share/otter-vault/app/"
 cp "app/index.html" "$APPDIR/usr/share/otter-vault/app/index.html"
 
 # Copy Desktop Entry and Icons
