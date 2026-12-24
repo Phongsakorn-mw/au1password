@@ -27,6 +27,7 @@ class FakeGitHub:
         self.tokens = {}      # token -> login
         self.oauth_codes = {}  # code -> login
         self.repos = {}       # "owner/name" -> {"private": bool, "files": {path: bytes}}
+        self.guests = {}      # (full_name, login) -> whether this collaborator can write
         self.log = []         # every authenticated call: {login, method, path, status}
         self.fail_puts = []   # HTTP statuses returned by the next contents PUTs
         self.offline = False
@@ -44,6 +45,10 @@ class FakeGitHub:
     def add_repo(self, full_name: str, private: bool = True):
         with self.lock:
             self.repos.setdefault(full_name, {"private": private, "files": {}})
+
+    def invite(self, full_name: str, login: str, can_write: bool = True):
+        with self.lock:
+            self.guests[full_name, login] = can_write
 
     def read(self, full_name: str, path: str = "vault.enc"):
         with self.lock:
@@ -112,7 +117,7 @@ class FakeGitHub:
                         fake.add_repo(full, bool(req.get("private")))
                     return self.reply(201, self.repo_json(full))
                 m = re.match(r"^/repos/([^/]+/[^/]+)(/.*)?$", url.path)
-                if not m or m[1].split("/")[0] != self.login or m[1] not in fake.repos:
+                if not m or m[1] not in fake.repos or not (self.owns(m[1]) or (m[1], self.login) in fake.guests):
                     return self.reply(404, {"message": "Not Found"})
                 full, rest = m[1], m[2] or ""
                 if not rest:
@@ -125,9 +130,13 @@ class FakeGitHub:
 
             do_GET = do_PUT = do_POST = do_DELETE = do_PATCH = handle_any
 
+            def owns(self, full):
+                return full.split("/")[0] == self.login
+
             def repo_json(self, full):
                 return {"full_name": full, "default_branch": "main", "private": fake.repos[full]["private"],
-                        "html_url": f"https://github.com/{full}"}
+                        "html_url": f"https://github.com/{full}",
+                        "permissions": {"pull": True, "push": self.owns(full) or fake.guests[full, self.login]}}
 
             def wants_raw(self):
                 return "raw" in (self.headers.get("Accept") or "")

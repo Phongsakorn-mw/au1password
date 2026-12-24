@@ -258,6 +258,53 @@ def s1_a_replaced_token_is_forgotten_everywhere():
     assert st == 200 and not stored("gho_alice_renewed"), "the token replaced through the settings is still stored"
 
 
+def team_from_before_accounts_had_a_connection(srv, owner, member, repo):
+    """The original code gave every team the server's one token and kept its files in that GitHub account."""
+    key = {"ct": "x", "epk": "y"}
+    st, res = owner.call("POST", "/api/orgs", {"name": repo, "wrapped_org_key": key})
+    assert st == 201, res
+    org_id = res["org"]["org_id"]
+    assert owner.call("POST", f"/api/orgs/{org_id}/members", {"username": member.username, "role": "member", "wrapped_org_key": key})[0] == 200
+    gh.write(repo, b"old items", "shared-vault.enc")
+    srv.query(f"UPDATE organizations SET github_repo = '{repo}', github_token = '{ALICE_GH}' WHERE org_id = '{org_id}'")
+    return f"/api/orgs/{org_id}"
+
+
+def s1_an_old_team_waits_for_its_owner_instead_of_using_the_shared_token():
+    fresh_github()
+    srv = server()
+    alice, bob = Device(srv, "alice").register([]), Device(srv, "bob").register([])
+    bobs = team_from_before_accounts_had_a_connection(srv, bob, alice, "alice/bobs-team")
+    alices = team_from_before_accounts_had_a_connection(srv, alice, bob, "alice/alices-team")
+    srv.stop()
+    srv.start()
+    gh.log.clear()
+    file = {"encrypted_meta": {"ct": "x"}, "ciphertext": "x", "size_bytes": 1}
+    for team in (bobs, alices):
+        for method, path, body in [("GET", "vault", None), ("PUT", "vault", {"ciphertext": "new items"}), ("POST", "files", file)]:
+            st, res = bob.call(method, f"{team}/{path}", body)
+            assert not gh.log, f"{method} {path} used the old shared token: {gh.log}"
+            assert (st, res.get("code")) == (409, "team_paused"), f"{method} {path} has to say that the team is paused: {st} {res}"
+    assert ALICE_GH not in str(srv.query("SELECT github_token FROM organizations")), "the old shared token is still stored"
+
+    read = lambda team: bob.call("GET", f"{team}/vault")
+    alice.connect(ALICE_GH)
+    assert read(alices)[1].get("ciphertext") == "old items", "alice connected, and her own team did not come back"
+    assert read(bobs)[0] == 409, "alice's connection was lent to a team she does not own"
+    bob.connect(BOB_GH)
+    assert read(bobs)[0] == 409, "bob's GitHub cannot open the repository, but the team is not paused"
+    gh.invite("alice/bobs-team", "bob", can_write=False)
+    bob.connect(BOB_GH)
+    assert read(bobs)[0] == 409, "bob's GitHub cannot write to the repository, so saves would fail"
+    gh.invite("alice/bobs-team", "bob")
+    bob.connect(BOB_GH)
+    gh.log.clear()
+    assert read(bobs)[1].get("ciphertext") == "old items", "bob can open the repository now, and the team did not come back"
+    assert bob.call("PUT", f"{bobs}/vault", {"ciphertext": "new items"})[0] == 200
+    assert gh.read("alice/bobs-team", "shared-vault.enc") == b"new items"
+    assert {call["login"] for call in gh.log} == {"bob"}, f"bob's team used someone else's GitHub: {gh.log}"
+
+
 def s1_disconnect_forgets_every_stored_token():
     fresh_github()
     srv = server()
@@ -744,6 +791,7 @@ CHECKS = [
     ("S1 a vault with another key must name the version it replaces", s1_a_vault_with_another_key_needs_the_version_it_replaces),
     ("S1 disconnecting also ends the team's use of the token", s1_disconnect_also_ends_the_teams_use_of_the_token),
     ("S1 a replaced GitHub token is forgotten, also by the teams", s1_a_replaced_token_is_forgotten_everywhere),
+    ("S1 an old team waits for its owner instead of using the shared token", s1_an_old_team_waits_for_its_owner_instead_of_using_the_shared_token),
     ("S1 disconnecting forgets every stored token", s1_disconnect_forgets_every_stored_token),
     ("S1 two accounts sharing one repository keep separate files", s1_shared_repo_keeps_two_files),
     ("S1 GitHub sign-in connects only the account that started it", s1_oauth_connects_only_the_account_that_started_it),
