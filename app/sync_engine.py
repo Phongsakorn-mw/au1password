@@ -22,7 +22,7 @@ KEEP_SNAPSHOTS = 10
 PUSH_DELAY_SECONDS = 1.0
 SWEEP_SECONDS = 60
 RETRY_SECONDS = (30, 60, 300, 900)
-NEEDS_USER = {"auth_failed", "repo_missing", "remote_foreign", "remote_invalid"}
+NEEDS_USER = {"auth_failed", "repo_missing", "remote_foreign", "remote_invalid", "remote_unreadable"}
 
 ACCOUNT_DEFAULTS = {
     "active_provider": "github",
@@ -70,6 +70,23 @@ def sync_target(settings):
     if provider == "safehost" and cfg.get("endpoint_url"):
         return f"safehost:{cfg['endpoint_url']}"
     return "gdrive" if provider == "gdrive" and cfg.get("connected") else None
+
+
+def _strict_json(raw):
+    """Refuse what two JSON readers can understand differently: a field given twice, and numbers JSON does not have."""
+    def fields(pairs):
+        found = dict(pairs)
+        if len(found) != len(pairs):
+            raise ValueError("A field is given twice")
+        return found
+
+    def no_number(name):
+        raise ValueError(f"{name} is not JSON")
+
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=fields, parse_constant=no_number)
+    except RecursionError as err:
+        raise ValueError("Nested too deeply") from err
 
 
 def _meta(envelope):
@@ -289,8 +306,8 @@ class SyncEngine:
     def pull(self, key, resolution=None, check=None):
         """Fetch the cloud file and decide what to do with it. The stored vault is not touched here.
 
-        check(envelope) raises ValueError for a file that must not be used. The default checks its shape;
-        a session whose key is held by the server passes one that decrypts.
+        check(envelope) raises ValueError when the vault inside does not open. Only a session whose key is held
+        by the server can pass one. Everybody else opens the file and calls commit() or unreadable().
         """
         with self._exclusive(key):
             local = self._load_local(key)
@@ -333,7 +350,9 @@ class SyncEngine:
             if not offer or offer["revision"] != revision:
                 raise SyncError("stale_pull", "This pull is no longer current. Pull again.", 409)
             try:
-                (check or self._validate)(envelope)
+                self._validate(envelope)
+                if check:
+                    check(envelope)
             except ValueError as err:
                 raise SyncError("invalid_envelope", str(err))
             local = self._load_local(key)
@@ -356,20 +375,33 @@ class SyncEngine:
         self.vault_changed(key)
         return {"etag": self._etag(text), "replaced_unpushed": offer["discards"]}
 
+    def unreadable(self, key, revision):
+        """The client could not open the file of the last pull. The server cannot tell, because it has no key."""
+        with self._exclusive(key):
+            offer = self._offers.get(key)
+            if offer and offer["revision"] == revision:
+                del self._offers[key]
+                raise SyncError("remote_unreadable", "The cloud file cannot be opened with this vault's key. Your vault was not changed.", 422)
+
     def _parse(self, raw, check=None):
         try:
-            envelope = json.loads(raw.decode("utf-8"))
-            (check or self._validate)(envelope)
+            envelope = _strict_json(raw)
+            self._validate(envelope)
+            if check:
+                check(envelope)
             return envelope
         except ValueError:
             raise SyncError("remote_invalid", "The cloud file is damaged or is not an Au1Password vault. Your vault was not changed.", 422)
 
     @staticmethod
     def _same_key(remote, local):
-        """Whether both were locked with the same derived key. Damaged files count as the same, for _parse to refuse."""
+        """Whether a master password gives the same key for both. Damaged files count as the same, for _parse to refuse.
+
+        The iteration count matters even when the vault opens: sign-in reads it from the stored file.
+        """
         try:
-            return json.loads(remote)["kdf"]["salt_base64"] == json.loads(local)["kdf"]["salt_base64"]
-        except (ValueError, KeyError, TypeError):
+            return json.loads(remote)["kdf"] == json.loads(local)["kdf"]
+        except (ValueError, KeyError, TypeError, RecursionError):
             return True
 
     @staticmethod

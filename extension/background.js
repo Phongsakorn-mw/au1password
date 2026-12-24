@@ -2549,17 +2549,15 @@ async function fetchWithFallback(serverUrl, primaryPath, fallbackPath, options =
 // The server cannot open the vault, so this device proves that the cloud file opens before it replaces anything.
 async function commitPulledVault(serverUrl, pulled) {
   const session = await ensureUnlockedSession({ refreshTimer: false });
-  try {
-    await Au1Crypto.decryptVaultEnvelope(pulled.envelope, session.key);
-  } catch (_) {
-    throw new Error("The cloud file is damaged. Your vault was not changed.");
-  }
-  const res = await fetchWithTimeout(`${serverUrl}/api/sync/commit`, {
+  const { envelope, expected_etag, revision } = pulled;
+  const opens = await Au1Crypto.decryptVaultEnvelope(envelope, session.key).then(() => true, () => false);
+  const res = await fetchWithTimeout(`${serverUrl}/api/sync/${opens ? "commit" : "unreadable"}`, {
     method: "POST",
     headers: { ...(await getAuthHeaders()), "Content-Type": "application/json" },
-    body: JSON.stringify({ envelope: pulled.envelope, expected_etag: pulled.expected_etag, revision: pulled.revision })
+    body: JSON.stringify(opens ? { envelope, expected_etag, revision } : { revision })
   });
   const data = await readJsonSafe(res);
+  if (!opens) throw new Error(data.error || "The cloud file cannot be opened. Your vault was not changed.");
   if (!res.ok || !data.success) throw new Error(data.error || "Failed to store the pulled vault");
 }
 

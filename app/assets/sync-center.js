@@ -80,7 +80,8 @@ const SyncCenter = (() => {
     try {
       vault = await openEnvelope(envelope);
     } catch (_) {
-      throw new SyncProblem("remote_unreadable", t("sync_err_remote_unreadable"));
+      await api("POST", "/api/sync/unreadable", { revision: pulled.revision });
+      throw new SyncProblem("stale_pull", t("sync_err_stale_pull"));
     }
     if (pulled.mode === "merge") {
       const base = pulled.base && await openEnvelope(pulled.base).catch(() => null);
@@ -178,8 +179,8 @@ const SyncCenter = (() => {
   }
 
   const disconnect = () => run(async () => {
-    await api("POST", "/api/sync/disconnect", {});
-    showToast(t("sync_toast_disconnected"));
+    const { paused_teams: count } = await api("POST", "/api/sync/disconnect", {});
+    showToast(t(count ? "sync_toast_disconnected_teams" : "sync_toast_disconnected", { count }));
   });
 
   const saveOption = (name, value) => run(async () => {

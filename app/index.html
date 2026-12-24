@@ -4281,6 +4281,7 @@
       sync_toast_pulled: "Received from the cloud",
       sync_toast_connected: "GitHub connected",
       sync_toast_disconnected: "Disconnected. The copy on GitHub was not deleted.",
+      sync_toast_disconnected_teams: "Disconnected. Teams you own whose items are on GitHub are unavailable until you connect again: {count}",
       sync_toast_restored: "Earlier version restored",
       sync_toast_brought_in: "Items added: {count}",
       sync_err_offline: "The server cannot be reached.",
@@ -4328,6 +4329,9 @@
       org_role_owner: "Owner",
       org_stored_github: "Stored encrypted in {repo}",
       org_stored_server: "Stored encrypted on the server",
+      org_stored_owner_github: "Stored encrypted in the owner's GitHub",
+      org_paused: "The owner of this team disconnected GitHub, where its items are kept. They come back when the owner connects again.",
+      org_load_failed: "The items of this team could not be loaded. Open the team again to retry.",
       org_copy_user: "Copy username",
       org_copy_password: "Copy password",
       org_items_empty: "Nothing shared yet",
@@ -4836,6 +4840,7 @@
       sync_toast_pulled: "รับจากคลาวด์แล้ว",
       sync_toast_connected: "เชื่อมต่อ GitHub แล้ว",
       sync_toast_disconnected: "ยกเลิกการเชื่อมต่อแล้ว สำเนาบน GitHub ไม่ถูกลบ",
+      sync_toast_disconnected_teams: "ยกเลิกการเชื่อมต่อแล้ว ทีมของคุณที่เก็บรายการไว้บน GitHub จะใช้งานไม่ได้จนกว่าจะเชื่อมต่ออีกครั้ง: {count} ทีม",
       sync_toast_restored: "กู้คืนเวอร์ชันก่อนหน้าแล้ว",
       sync_toast_brought_in: "เพิ่มแล้ว {count} รายการ",
       sync_err_offline: "ติดต่อเซิร์ฟเวอร์ไม่ได้",
@@ -4883,6 +4888,9 @@
       org_role_owner: "เจ้าของ",
       org_stored_github: "เก็บแบบเข้ารหัสใน {repo}",
       org_stored_server: "เก็บแบบเข้ารหัสบนเซิร์ฟเวอร์",
+      org_stored_owner_github: "เก็บแบบเข้ารหัสใน GitHub ของเจ้าของทีม",
+      org_paused: "เจ้าของทีมยกเลิกการเชื่อมต่อ GitHub ซึ่งเป็นที่เก็บรายการของทีม รายการจะกลับมาเมื่อเจ้าของเชื่อมต่ออีกครั้ง",
+      org_load_failed: "โหลดรายการของทีมไม่ได้ เปิดทีมนี้ใหม่เพื่อลองอีกครั้ง",
       org_copy_user: "คัดลอกชื่อผู้ใช้",
       org_copy_password: "คัดลอกรหัสผ่าน",
       org_items_empty: "ยังไม่มีรายการที่แชร์",
@@ -7641,7 +7649,8 @@
 
       document.getElementById("orgWsTitle").textContent = org.name;
       document.getElementById("orgWsRoleBadge").textContent = t(`org_role_${org.role}`);
-      document.getElementById("orgWsStorageBadge").textContent = org.github_repo ? t("org_stored_github", { repo: org.github_repo }) : t("org_stored_server");
+      document.getElementById("orgWsStorageBadge").textContent = org.github_repo ? t("org_stored_github", { repo: org.github_repo })
+        : t(org.storage_backend === "github" ? "org_stored_owner_github" : "org_stored_server");
 
       const canWrite = org.role !== "readonly";
       const canManageMembers = org.role === "owner" || org.role === "admin";
@@ -7659,22 +7668,21 @@
 
   async function loadOrgSharedVault() {
     if (!activeOrg || !activeOrgKey) return;
-    const res = await fetch(`/api/orgs/${encodeURIComponent(activeOrg.org_id)}/vault`, { headers: getAuthHeaders() });
-    const data = await res.json();
-    if (!res.ok || !data.success) return;
-    activeOrgVaultEtag = data.etag || "";
-    if (data.ciphertext) {
-      try {
-        const plain = await orgDecryptBytes(JSON.parse(data.ciphertext), activeOrgKey);
-        const parsed = JSON.parse(new TextDecoder().decode(plain));
-        activeOrgSharedItems = Array.isArray(parsed.items) ? parsed.items : [];
-      } catch (_) {
-        activeOrgSharedItems = [];
-      }
-    } else {
-      activeOrgSharedItems = [];
+    let problem = "org_load_failed";
+    try {
+      const res = await fetch(`/api/orgs/${encodeURIComponent(activeOrg.org_id)}/vault`, { headers: getAuthHeaders() });
+      const data = await res.json();
+      if (data.code === "team_paused") problem = "org_paused";
+      if (!res.ok || !data.success) throw new Error(data.error);
+      const shared = data.ciphertext ? JSON.parse(new TextDecoder().decode(await orgDecryptBytes(JSON.parse(data.ciphertext), activeOrgKey))) : {};
+      activeOrgVaultEtag = data.etag || "";
+      activeOrgSharedItems = Array.isArray(shared.items) ? shared.items : [];
+      renderOrgSharedItems();
+    } catch (_) {
+      // Sharing an item sends the whole list, so it would replace the items that could not be loaded.
+      document.getElementById("orgAddItemBox").style.display = "none";
+      document.getElementById("orgItemsList").innerHTML = emptyState(t(problem));
     }
-    renderOrgSharedItems();
   }
 
   function renderOrgSharedItems() {

@@ -1135,7 +1135,7 @@ def _derive_legacy_auth_material(password: str, kdf_iterations: int) -> tuple:
     k_auth = derive_key(password, auth_salt, kdf_iterations)
     return auth_salt_b64, _build_auth_verifier(k_auth)
 
-def validate_encrypted_envelope(env, allow_legacy_format: bool = False) -> dict:
+def validate_encrypted_envelope(env, allow_legacy_format: bool = False, min_iterations: int = 100_000) -> dict:
     """Validate VaultEnvelope boundary (Spec §3.4): strict au1password-vault-v1, no plaintext keys."""
     if not isinstance(env, dict):
         raise ValueError("Envelope must be a JSON object")
@@ -1159,8 +1159,8 @@ def validate_encrypted_envelope(env, allow_legacy_format: bool = False) -> dict:
     if len(salt_bytes) < 16:
         raise ValueError("Envelope kdf.salt_base64 must decode to at least 16 bytes")
     iters = kdf.get("iterations")
-    if isinstance(iters, bool) or not isinstance(iters, int) or not (100_000 <= iters <= 5_000_000):
-        raise ValueError("Envelope kdf.iterations must be an integer between 100000 and 5000000")
+    if isinstance(iters, bool) or not isinstance(iters, int) or not (min_iterations <= iters <= 5_000_000):
+        raise ValueError(f"Envelope kdf.iterations must be an integer between {min_iterations} and 5000000")
 
     cipher = env.get("cipher")
     if not isinstance(cipher, dict) or cipher.get("algorithm") != "AES-256-GCM":
@@ -1175,6 +1175,21 @@ def validate_encrypted_envelope(env, allow_legacy_format: bool = False) -> dict:
     ct_bytes = _decode_b64_strict(env.get("ciphertext_base64"), "ciphertext_base64")
     if len(ct_bytes) == 0:
         raise ValueError("Envelope ciphertext_base64 must be non-empty")
+    return env
+
+def validate_cloud_envelope(env) -> dict:
+    """Only the ciphertext is authenticated, so nothing may stand around it that this app did not write.
+
+    An old vault can have a low iteration count. The caller compares it with the count of the stored vault.
+    """
+    validate_encrypted_envelope(env, allow_legacy_format=True, min_iterations=1)
+    meta = env.get("meta", {})
+    for part, fields in ((env, {"version", "format", "kdf", "cipher", "ciphertext_base64", "meta"}), (meta, {"last_modified", "item_count"}),
+                         (env["kdf"], {"algorithm", "salt_base64", "iterations"}), (env["cipher"], {"algorithm", "iv_base64", "tag_base64"})):
+        if not isinstance(part, dict) or not part.keys() <= fields:
+            raise ValueError("The envelope has unknown fields")
+    if type(env["version"]) is not int or any(type(value) is not int or not 0 <= value < 2 ** 53 for value in meta.values()):
+        raise ValueError("The envelope has invalid numbers")
     return env
 
 def _compute_envelope_etag(env_or_str) -> str:
@@ -1984,11 +1999,28 @@ def _sync_db():
     return get_db()
 
 
+def _pause_teams(username, token) -> int:
+    """Forget the token of a GitHub connection that ended in the teams this account owns. Returns how many stop."""
+    if not username or not token:
+        return 0
+    with _db_lock, _sync_db() as conn:
+        return conn.execute("UPDATE organizations SET github_token = '' WHERE LOWER(owner_username) = LOWER(?) AND github_token = ?",
+                            (username, token)).rowcount
+
+
+def _resume_teams(username, token, login) -> None:
+    """Teams whose files are in this GitHub account work again."""
+    if username:
+        with _db_lock, _sync_db() as conn:
+            conn.execute("UPDATE organizations SET github_token = ? WHERE LOWER(owner_username) = LOWER(?) AND github_token = '' AND LOWER(github_repo) LIKE ? ESCAPE '!'",
+                         (token, username, login.lower().replace("_", "!_") + "/%"))
+
+
 sync_engine = SyncEngine(
     db=_sync_db,
     transaction=_db_transaction,
     db_lock=_db_lock,
-    validate=lambda envelope: validate_encrypted_envelope(envelope, allow_legacy_format=True),
+    validate=validate_cloud_envelope,
     etag=_compute_envelope_etag,
     load_local=_load_stored_vault,
     store_local=_replace_stored_vault,
@@ -2435,6 +2467,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         """Replace the single-user vault with a pulled one that this session's key opens. Returns the item count."""
         if not sess.get("derived_key"):
             raise ValueError("Unlock the vault again before pulling")
+        validate_cloud_envelope(envelope)
+        if json.loads(_load_stored_vault(LOCAL))["kdf"] != envelope["kdf"]:
+            raise ValueError("The cloud file is locked with a different key")
         vault, _, _ = decrypt_vault(envelope, key=sess["derived_key"])
         write_envelope_atomically(_local_vault_path(), envelope)
         with state_lock:
@@ -4227,19 +4262,23 @@ button{{font:inherit;font-weight:600;padding:10px 18px;border:0;border-radius:9p
             elif path == "/api/sync/commit":
                 done = sync_engine.commit(key, req.get("envelope"), str(req.get("expected_etag") or ""), req.get("revision"))
                 self._send_json({"success": True, **done}, 200, origin)
+            elif path == "/api/sync/unreadable":
+                sync_engine.unreadable(key, req.get("revision"))
+                self._send_json({"success": True}, 200, origin)
             elif path == "/api/sync/snapshots/restore":
                 done = sync_engine.restore(key, str(req.get("id")), str(req.get("expected_etag") or ""))
                 self._send_json({"success": True, **done}, 200, origin)
             elif path == "/api/sync/disconnect":
+                token = sync_engine.settings(key).get("github", {}).get("token")
                 sync_engine.disconnect(key)
-                self._send_json({"success": True}, 200, origin)
+                self._send_json({"success": True, "paused_teams": _pause_teams(sess.get("username"), token)}, 200, origin)
             elif path == "/api/sync/notice/dismiss":
                 sync_engine.dismiss_notice(key)
                 self._send_json({"success": True}, 200, origin)
             elif path == "/api/sync/github/auth-url":
                 self._start_github_oauth(sess, key, req, origin)
             elif path == "/api/sync/github/create-repo":
-                self._connect_github_with_token(key, req, origin)
+                self._connect_github_with_token(sess.get("username"), key, req, origin)
             elif path == "/api/sync/test":
                 self._test_sync_provider(key, req, origin)
             else:
@@ -4332,7 +4371,7 @@ button{{font:inherit;font-weight:600;padding:10px 18px;border:0;border-radius:9p
             return
         self._send_json({"success": True, "provider": SYNC_PROVIDER_NAMES[provider], "message": message}, 200, origin)
 
-    def _connect_github_with_token(self, key: str, req: dict, origin) -> None:
+    def _connect_github_with_token(self, username, key: str, req: dict, origin) -> None:
         token = str(req.get("token", "")).strip()
         if is_masked_or_empty_secret(token):
             token = sync_engine.settings(key)["github"].get("token", "")
@@ -4342,6 +4381,7 @@ button{{font:inherit;font-weight:600;padding:10px 18px;border:0;border-radius:9p
             self._send_json({"error": str(e)}, 400, origin)
             return
         sync_engine.connect_github(key, token, created)
+        _resume_teams(username, token, created["login"])
         self._send_json({
             "success": True,
             "repo": created["full_name"],
@@ -4458,6 +4498,7 @@ document.getElementById("go").onclick = async () => {{
                 raise ValueError(answer.get("error_description") or "GitHub did not return an access token")
             created = github_create_private_repo(answer["access_token"], record["repo_name"])
             sync_engine.connect_github(record["account_key"], answer["access_token"], created)
+            _resume_teams(record["username"], answer["access_token"], created["login"])
         except Exception as e:
             return "เชื่อมต่อ GitHub ไม่สำเร็จ" if thai else "GitHub was not connected", str(e), None
         repo = created["full_name"]
@@ -4624,6 +4665,14 @@ document.getElementById("go").onclick = async () => {{
             "wrapped_org_key_json": row[8],
         }
 
+    def _org_is_paused(self, org_info: dict, origin) -> bool:
+        """The files of this team are in GitHub and nowhere else, so without a sign-in they are unavailable, not empty."""
+        paused = bool(org_info["github_repo"] and not org_info["github_token"])
+        if paused:
+            self._send_json({"error": "The owner of this team disconnected GitHub, where its files are. They come back when the owner connects again.",
+                             "code": "team_paused"}, 409, origin)
+        return paused
+
     def _org_save_blob(self, conn, org_info: dict, blob_key: str, file_path: str, ciphertext_str: str, etag: str, commit_msg: str) -> str:
         """Relay encrypted ciphertext to Owner's GitHub Private Repo when configured, else encrypted org_blobs fallback."""
         if org_info.get("github_repo") and org_info.get("github_token"):
@@ -4721,7 +4770,7 @@ document.getElementById("go").onclick = async () => {{
                     "org_id": r[0],
                     "name": r[1],
                     "owner_username": r[2],
-                    "github_repo": r[3] or "",
+                    "github_repo": (r[3] or "") if r[6] == "owner" else "",
                     "github_branch": r[4] or "main",
                     "storage_backend": "github" if r[3] else "db_fallback",
                     "vault_etag": r[5] or "",
@@ -4754,6 +4803,9 @@ document.getElementById("go").onclick = async () => {{
                 ).fetchall()
                 members = [{"username": r[0], "role": r[1], "added_by": r[2] or "", "created_at": r[3]} for r in m_rows]
                 self._send_json({"success": True, "org_id": org_id, "members": members}, 200, origin)
+                return
+
+            if (sub == "vault" or len(parts) == 5) and self._org_is_paused(org_info, origin):
                 return
 
             if sub == "vault" and len(parts) == 4:
@@ -4851,6 +4903,8 @@ document.getElementById("go").onclick = async () => {{
                 return
             if org_info["role"] == "readonly":
                 self._send_json({"error": "Forbidden: read-only members cannot modify shared vault"}, 403, origin)
+                return
+            if self._org_is_paused(org_info, origin):
                 return
             expected_etag = body.get("if_match")
             if expected_etag and org_info.get("vault_etag") and expected_etag != org_info["vault_etag"]:
@@ -5036,6 +5090,9 @@ document.getElementById("go").onclick = async () => {{
                     (org_id, target_user),
                 )
                 self._send_json({"success": True, "removed": target_user}, 200, origin)
+                return
+
+            if sub == "files" and self._org_is_paused(org_info, origin):
                 return
 
             if sub == "files" and len(parts) == 4:
