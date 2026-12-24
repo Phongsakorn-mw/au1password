@@ -5,7 +5,7 @@ export function inspect(lang, ownText = "") {
   const name = el => `<${el.tagName.toLowerCase()}${el.id ? `#${el.id}` : el.className && typeof el.className === "string" ? `.${el.className.trim().split(/\s+/).join(".")}` : ""}>`;
   const shown = el => el.checkVisibility({ visibilityProperty: true, opacityProperty: true });
   const top = [...document.querySelectorAll(".modal-overlay.active")].filter(shown).sort((a, b) => getComputedStyle(a).zIndex - getComputedStyle(b).zIndex).pop();
-  const drawer = document.querySelector(".sidebar-pane.drawer-open");
+  const drawer = document.querySelector(".sidebar-pane.drawer-open") || [...document.querySelectorAll(".item-edit-drawer")].find(shown);
   const detail = innerWidth <= 840 && document.querySelector(".detail-view-pane.mobile-open");
   const scope = top || drawer || detail || document.body;
 
@@ -47,7 +47,7 @@ export function inspect(lang, ownText = "") {
 
   // A short message floats over the list for a few seconds. It may not hide the phone's navigation.
   const toast = document.getElementById("toastMsg"), nav = document.querySelector(".app-bottom-nav");
-  if (shown(toast) && nav && shown(nav) && toast.getBoundingClientRect().bottom > nav.getBoundingClientRect().top) found.add("the message covers the navigation");
+  if (toast && nav && shown(toast) && shown(nav) && toast.getBoundingClientRect().bottom > nav.getBoundingClientRect().top) found.add("the message covers the navigation");
 
   // Text: readable, translated, and not on top of other text
   const colour = text => { const n = text.match(/[\d.]+/g).map(Number); return [n[0], n[1], n[2], n[3] ?? 1]; };
@@ -66,7 +66,7 @@ export function inspect(lang, ownText = "") {
   const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     const el = node.parentElement, text = node.textContent.trim();
-    if (!text || !shown(el) || el.closest("option, script, style, svg, #toastMsg, #genModalResult")) continue;
+    if (!text || !shown(el) || el.closest("option, script, style, svg, #toastMsg, #genModalResult, .toast")) continue;
     if (/^[a-z]+(_[a-z0-9]+)+$/.test(text) || /undefined|\[object|NaN|\{\w+\}/.test(text)) found.add(`raw text on screen: "${text}"`);
     if (lang === "th" && !ownText.includes(text) && /[a-z]{2,} [a-z]{2,} [a-z]{2,}/i.test(text) && !/[\u0e00-\u0e7f]/.test(text)) found.add(`not translated: "${text}"`);
     const style = getComputedStyle(el), under = behind(el), ink = over(colour(style.color), under);

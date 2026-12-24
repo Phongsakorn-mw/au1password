@@ -126,6 +126,10 @@ class Connection {
 }
 
 export class Browser {
+  static withExtension(dir) {
+    return Browser.launch(["--enable-unsafe-extension-debugging", `--disable-extensions-except=${dir}`, `--load-extension=${dir}`]);
+  }
+
   static async launch(extraArgs = []) {
     const browser = new Browser();
     browser.dir = fs.mkdtempSync(path.join(os.tmpdir(), "au1_chromium_"));
@@ -152,20 +156,28 @@ export class Browser {
     return { open: (url, options) => this.open(url, { ...options, browserContextId }) };
   }
 
+  /** The address of an unpacked extension's page. Chromium derives the id from the folder. Only the first profile has it. */
+  async extensionPage(dir, page) {
+    const id = crypto.createHash("sha256").update(dir).digest("hex").slice(0, 32).replace(/./g, c => String.fromCharCode(97 + parseInt(c, 16)));
+    await until(async () => (await this.conn.send("Target.getTargets")).targetInfos.some(t => t.url.startsWith(`chrome-extension://${id}/`)), `the extension in ${dir}`, 20000);
+    return `chrome-extension://${id}/${page}`;
+  }
+
   async open(url, { browserContextId, width = 1280, height = 800, lang = "en", theme = "slate" } = {}) {
-    const { targetId } = await this.conn.send("Target.createTarget", { url: "about:blank", browserContextId, newWindow: true });
+    const { targetId } = await this.conn.send("Target.createTarget", { url: url.startsWith("chrome-extension:") ? url : "about:blank", browserContextId, newWindow: true });
     const page = new Page();
     page.conn = await Connection.open(`ws://${this.host}/devtools/page/${targetId}`);
     page.requests = [];
     page.problems = [];
     page.conn.listeners.push((method, params) => page.observe(method, params));
     for (const domain of ["Page", "Runtime", "Network", "Log"]) await page.conn.send(`${domain}.enable`);
-    await page.size(width, height);
+    const inExtension = url.startsWith("chrome-extension:"); // a page cannot navigate to an extension by itself
+    await page.size(width, height, inExtension ? false : undefined);
     await page.conn.send("Page.addScriptToEvaluateOnNewDocument", { source: `
       window.open = url => { window.__opened = url; return {}; };
       if (!localStorage.getItem("au1_lang")) { localStorage.setItem("au1_lang", ${JSON.stringify(lang)}); localStorage.setItem("au1_theme", ${JSON.stringify(theme)}); }
     ` });
-    await page.goto(url);
+    await (inExtension ? page.reload() : page.goto(url));
     return page;
   }
 
@@ -212,7 +224,7 @@ export class Page {
     await until(() => this.eval("!window.__before_reload && document.readyState === 'complete'").catch(() => false), "reload");
   }
 
-  size(width, height) { return this.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width < 600 }); }
+  size(width, height, mobile = width < 600) { return this.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile }); }
 
   waitFor(condition, what = condition, timeout) {
     return until(() => this.eval(`Boolean(${condition})`).catch(() => false), what, timeout);
@@ -353,6 +365,7 @@ export async function runChecks(title, checks, { jobs = 6, browserArgs } = {}) {
       const world = {
         browser,
         github: async () => { const gh = await GitHub.start(); cleanups.push(() => gh.stop()); return gh; },
+        after: cleanup => cleanups.push(cleanup),
         server: async options => { const srv = await Server.start(root(), options); cleanups.push(() => srv.cleanup()); return srv; },
       };
       try {
