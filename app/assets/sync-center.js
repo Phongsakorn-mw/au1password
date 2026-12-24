@@ -1,4 +1,3 @@
-// The Sync Center: says where the encrypted vault is stored and how that is going, and moves versions both ways.
 // A version from the cloud is always opened with this vault's key here before the server may store it.
 const SyncCenter = (() => {
   "use strict";
@@ -36,8 +35,6 @@ const SyncCenter = (() => {
   }
 
   const explain = problem => (I18N.en[`sync_err_${problem.code}`] ? t(`sync_err_${problem.code}`) : problem.message);
-
-  // Moving versions
 
   const openEnvelope = async (envelope, secret = activeVaultKey) => (await Au1Crypto.decryptVaultEnvelope(envelope, secret)).vault;
 
@@ -103,7 +100,6 @@ const SyncCenter = (() => {
     adoptVault({ vault: await openEnvelope(envelope), envelope, etag, saved });
   }
 
-  /** Add what another version has and this vault lacks. */
   async function bringIn(vault) {
     const before = buildVaultSnapshot();
     const merged = VaultMerge.mergeVaults({ base: null, mine: before, theirs: vault, copyOf: conflictCopy });
@@ -113,8 +109,6 @@ const SyncCenter = (() => {
     showToast(t("sync_toast_brought_in", { count: added }));
     return added;
   }
-
-  // What the buttons do
 
   /** One action after the other. The screen is refreshed from the server afterwards, whatever happened. */
   function run(work) {
@@ -225,8 +219,6 @@ const SyncCenter = (() => {
     showToast(t("sync_toast_restored"));
   });
 
-  // Keeping the screen true
-
   async function refresh() {
     if (!activeSessionToken) return;
     try {
@@ -284,8 +276,6 @@ const SyncCenter = (() => {
     fastPolls = 0;
     if (!busy) refresh();
   }
-
-  // Drawing
 
   const isOpen = () => el("syncHubModal").classList.contains("active");
 

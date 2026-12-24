@@ -33,8 +33,6 @@ const QuickUnlock = (() => {
     return data;
   }
 
-  // Keys
-
   const encode = bytes => Au1Crypto.bytesToBase64(new Uint8Array(bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   const decode = text => Au1Crypto.base64ToBytes(text.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(text.length / 4) * 4, "="));
 
@@ -99,9 +97,6 @@ const QuickUnlock = (() => {
     return store.accounts[store.last] && { id: store.last, ...store.accounts[store.last] };
   }
 
-  // Passkeys
-
-  /** Why passkeys cannot work here, or null when they can. */
   function passkeyObstacle() {
     const isAddress = /^[\d.]+$|:/.test(location.hostname.replace(/^\[|\]$/g, ""));
     if (isAddress) return /^127\./.test(location.hostname) ? "loopback" : "address";
@@ -148,8 +143,6 @@ const QuickUnlock = (() => {
     if (!secret) throw new UnlockProblem("passkey_no_prf");
     return { credential, secret };
   }
-
-  // Unlocking
 
   async function enter(session, rawKey) {
     activeSessionToken = session.token;
@@ -222,8 +215,6 @@ const QuickUnlock = (() => {
     });
   }
 
-  // The lock screen
-
   function showQuickError(text) {
     el("quickUnlockError").textContent = text;
     el("quickUnlockError").style.display = text ? "flex" : "none";
@@ -240,7 +231,6 @@ const QuickUnlock = (() => {
     focusUnlockField();
   }
 
-  /** Offer the quickest way in that this browser has for the account used last. */
   function showLockScreen() {
     const account = lastAccount(), obstacle = passkeyObstacle();
     if (!account || !(account.pin || account.passkey)) return showPassword();
@@ -255,8 +245,6 @@ const QuickUnlock = (() => {
     el("quickPinInput").value = "";
     focusUnlockField();
   }
-
-  // Settings
 
   function deviceLabel() {
     const agent = navigator.userAgent;
@@ -281,7 +269,7 @@ const QuickUnlock = (() => {
     showBannerMsg("quickSetupError", text);
   }
 
-  /** The proof the server asks for before it lets anybody add a way in: the master password, and 2FA when it is on. */
+  /** Adding a way in needs the master password again, and 2FA when it is on. */
   async function ownerProof() {
     const password = el("quickSetupPassword").value;
     if (!password) throw new UnlockProblem("password_missing");

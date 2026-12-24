@@ -13,7 +13,7 @@ import json
 import secrets
 import time
 
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 
@@ -86,8 +86,6 @@ def _add(conn, account_id, **columns):
     conn.execute(f"INSERT INTO quick_unlock ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})", tuple(columns.values()))
 
 
-# PIN
-
 def _proof_hash(proof):
     return hashlib.sha256(b"au1-pin-proof\0" + proof).hexdigest()
 
@@ -119,8 +117,6 @@ def try_pin(conn, pin_id, pin_proof):
         conn.execute("DELETE FROM quick_unlock WHERE id = ?", (pin_id,))
     return None, MAX_PIN_FAILURES - failures
 
-
-# Passkey
 
 def _check_client(client_data, expected_type, challenge, origin):
     try:
@@ -160,7 +156,7 @@ def register_passkey(conn, account_id, answer, challenge, origin, rp_id):
 def _load_key(der):
     try:
         key = serialization.load_der_public_key(der)
-    except ValueError:
+    except (ValueError, UnsupportedAlgorithm):
         key = None
     if isinstance(key, ec.EllipticCurvePublicKey) and isinstance(key.curve, ec.SECP256R1):
         return key

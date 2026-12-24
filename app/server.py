@@ -1880,7 +1880,6 @@ SYNC_PROVIDER_NAMES = {"github": "GitHub", "gitlab": "GitLab", "safehost": "Safe
 
 
 def sync_pull_active(cfg: dict, vault_path: Path) -> tuple:
-    """Download the active provider's vault file to vault_path, byte for byte."""
     settings = cfg["sync"]
     provider = settings.get("active_provider")
     if not sync_target(settings):
@@ -1941,7 +1940,6 @@ def _local_vault_path() -> Path:
 
 
 def _load_stored_vault(key: str):
-    """The stored envelope text of an account, or of the single-user vault file."""
     if key == LOCAL:
         vault_path = _local_vault_path()
         return vault_path.read_text(encoding="utf-8") if vault_path.exists() else None
@@ -4112,7 +4110,6 @@ button{{font:inherit;font-weight:600;padding:10px 18px;border:0;border-radius:9p
     # ------------------------------------------------------------------
     # Zero-Knowledge Organization Sharing (Owner GitHub Relay + ECDH Keys)
     # ------------------------------------------------------------------
-    # Cloud sync
 
     def _sync_account(self, origin):
         if not self._validate_session_token():
@@ -4271,7 +4268,7 @@ button{{font:inherit;font-weight:600;padding:10px 18px;border:0;border-radius:9p
         }, 200, origin)
 
     def _sync_pull(self, sess: dict, key: str, req: dict, origin) -> None:
-        """Hand the cloud file to the client that holds the key. Only a session whose key lives here is applied here."""
+        """A zero-knowledge session gets the file to open itself. Only an old session, whose key is held here, is applied here."""
         resolution = self._sync_resolution(req)
         provider = SYNC_PROVIDER_NAMES.get(sync_engine.settings(key)["active_provider"])
         if not sess.get("derived_key"):
@@ -4469,8 +4466,6 @@ document.getElementById("go").onclick = async () => {{
             f"vault จะซิงก์กับ private repo {repo} ปิดหน้านี้ได้เลย" if thai else f"Your vault syncs with the private repo {repo}. You can close this page.",
             {"repo": repo, "branch": created["default_branch"], "created": created["created"], "login": created["login"]},
         )
-
-    # PIN and passkey unlock
 
     def _quick_unlock_session(self, origin):
         sess = self._get_active_session()

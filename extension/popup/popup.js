@@ -1919,7 +1919,6 @@ function refreshGenOutput(randomize = false) {
   }
 }
 
-// SYNC TAB
 const SYNC_LOOK = { synced: ["online", "unlocked"], syncing: ["busy", ""], pending: ["busy", ""], behind: ["busy", ""], conflict: ["warn", "warn"], error: ["error", "error"], disconnected: ["", ""] };
 
 let receivedOnOpen = false;

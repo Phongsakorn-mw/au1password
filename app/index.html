@@ -205,7 +205,6 @@
       stroke-linejoin: round;
     }
 
-    /* App frame */
     .app-window {
       display: flex;
       flex-direction: column;
@@ -282,7 +281,6 @@
     }
     .user-badge span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-    /* Buttons */
     .btn-primary, .btn-secondary {
       display: inline-flex;
       align-items: center;
@@ -345,7 +343,6 @@
     .btn-action-sm.btn-primary { color: var(--accent-ink); border-color: transparent; }
     .btn-responsive-action { white-space: nowrap; }
 
-    /* Sidebar */
     .app-main {
       flex: 1;
       display: flex;
@@ -415,7 +412,6 @@
     }
     .drawer-backdrop.active { display: block; }
 
-    /* Item list */
     .item-list-pane {
       flex: 0 0 340px;
       min-width: 0;
@@ -544,7 +540,6 @@
     .empty-title { margin-bottom: 4px; font-size: var(--fs-md); font-weight: 700; color: var(--text-main); }
     .empty-state .button-row { justify-content: center; margin-top: 16px; }
 
-    /* Item details */
     .detail-view-pane {
       flex: 1;
       min-width: 0;
@@ -627,7 +622,6 @@
     .list-card-main { overflow-wrap: anywhere; }
     .attachment-size { font-size: var(--fs-xs); color: var(--text-dim); }
 
-    /* Notices */
     .banner, .field-audit-alert, .trash-banner, .auth-error-banner {
       padding: 10px 12px;
       border: 1px solid var(--accent-line);
@@ -646,7 +640,6 @@
     .banner.split, .trash-banner { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
     .list-banner { margin: 12px 12px 0; }
 
-    /* Dialogs */
     .modal-overlay {
       position: fixed;
       inset: 0;
@@ -761,7 +754,6 @@
     .segmented button:hover { color: var(--text-main); }
     .segmented button.active { background: var(--bg-surface); border-color: var(--surface-border); color: var(--text-main); }
 
-    /* A dialog made of sections: Sync Center and Settings */
     .section { display: flex; flex-direction: column; gap: 12px; }
     .section + .section:not([hidden]) { padding-top: 20px; border-top: 1px solid var(--surface-border); }
     .section-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
@@ -790,7 +782,6 @@
     .sync-status h2 { font-size: var(--fs-xl); }
     .conflict-sides { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px 16px; }
 
-    /* Generator and health check */
     .gen-result-display { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 14px; border-radius: var(--radius-sm); background: var(--bg-base); border: 1px solid var(--surface-border); }
     .gen-code-text { font: 700 18px/1.4 var(--font-mono); color: var(--accent-text); overflow-wrap: anywhere; }
     .mnemonic-token-pills { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -808,7 +799,6 @@
     .dropzone { padding: 16px; border: 1px dashed var(--input-border); border-radius: var(--radius-sm); text-align: center; cursor: pointer; }
     .dropzone.dragging { background: var(--accent-soft); border-color: var(--accent-text); }
 
-    /* Lock screen */
     body.vault-locked .app-window { visibility: hidden; pointer-events: none !important; }
     body.vault-locked .modal-overlay:not(#unlockModal) { display: none !important; }
     #unlockModal {
@@ -845,7 +835,6 @@
       pointer-events: none;
     }
 
-    /* Bottom bar on phones */
     .app-bottom-nav {
       display: none;
       flex: 0 0 auto;
@@ -5138,7 +5127,6 @@
     }
   }
 
-  /** Show one of the views of the lock screen and hide the others. */
   function showAuthView(id) {
     document.querySelectorAll("#unlockModal .auth-view").forEach(view => {
       view.style.display = view.id === id ? "flex" : "none";
@@ -5890,7 +5878,6 @@
       </div>`;
   }
 
-  /** Other accounts with the same password or username, a few of them as links. */
   function relatedAccounts(others, title, tone, extra = "") {
     const more = others.length - 6;
     return `
@@ -6049,7 +6036,7 @@
     `;
   }
 
-  /** Category names are saved in English; show them in the current language. */
+  /** Category names are stored in English and translated for display. */
   function categoryName(category) {
     const option = [...document.getElementById("itemCategorySelect").options].find(o => o.value === category);
     return option ? option.textContent : category;
@@ -7184,7 +7171,6 @@
     };
   }
 
-  /** Put a decrypted vault on the screen. */
   function showVault(vault) {
     vaultExtraProps = extractVaultExtraProps(vault);
     vaultItems = Array.isArray(vault.items) ? vault.items : [];
@@ -7572,7 +7558,6 @@
     `).join("") || `<li class="sidebar-note">${escapeHtml(t("orgs_empty_hint"))}</li>`;
   }
 
-  /** One line in a team's lists: a name, a detail and its buttons. */
   function orgListRow(name, detail, buttons) {
     const row = document.createElement("div"), text = document.createElement("div");
     const title = document.createElement("strong"), sub = document.createElement("div");

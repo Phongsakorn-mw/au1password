@@ -54,7 +54,6 @@ def file_revision(raw):
 
 
 def sync_target(settings):
-    """Which remote file these settings point at, or None when the provider is not connected."""
     provider = settings.get("active_provider")
     cfg = settings.get(provider) or {}
     if provider == "github" and cfg.get("token"):
@@ -111,8 +110,6 @@ class SyncEngine:
         self._guard = threading.Lock()
         self._account_locks, self._busy_keys, self._offers = {}, set(), {}
         self._wake, self._due = threading.Condition(), {}
-
-    # Settings and state
 
     def settings(self, key):
         if key == LOCAL:
@@ -219,8 +216,6 @@ class SyncEngine:
         shown = {k: state.get(k) for k in ("last_sync_at", "last_push_at", "last_pull_at", "last_error", "conflict", "notice", "other_file")}
         return {"state": name, "interval_minutes": max(1, round(self._interval / 60)), **shown}
 
-    # Push
-
     def push(self, key, resolution=None):
         with self._exclusive(key):
             for last_try in (False, True):
@@ -285,8 +280,6 @@ class SyncEngine:
         self.update_settings(key, lambda changed: changed[changed["active_provider"]].update(file_path=own))
         self._update_state(key, other_file=provider["file_path"])
         return self._fetch(key, local)
-
-    # Pull
 
     def pull(self, key, resolution=None, check=None):
         """Fetch the cloud file and decide what to do with it. The stored vault is not touched here.
@@ -358,8 +351,6 @@ class SyncEngine:
         self.vault_changed(key)
         return {"etag": self._etag(text), "replaced_unpushed": offer["discards"]}
 
-    # Comparing two versions
-
     def _parse(self, raw, check=None):
         try:
             envelope = json.loads(raw.decode("utf-8"))
@@ -391,8 +382,6 @@ class SyncEngine:
     def _conflict(self, settings, envelope, local):
         details = {"cloud": _meta(envelope), "device": _meta(json.loads(local)), "policy": settings["conflict_policy"]}
         return SyncError("sync_conflict", "This device and the cloud both changed since the last sync.", 409, **details)
-
-    # Earlier versions
 
     def _snapshot(self, key, text, source):
         snapshot_id = self._etag(text)
@@ -448,8 +437,6 @@ class SyncEngine:
             raise _provider_error(err) from err
         return self._parse(raw) if raw is not None else None
 
-    # Running one operation at a time per account, and recording how it went
-
     @contextmanager
     def _exclusive(self, key):
         with self._guard:
@@ -473,8 +460,6 @@ class SyncEngine:
         elif err.code in NEEDS_USER or err.status >= 500:
             count = ((self._state(key).get("last_error") or {}).get("count") or 0) + 1
             self._update_state(key, last_error={"code": err.code, "message": str(err), "at": time.time(), "count": count})
-
-    # Background pushes
 
     def start(self):
         threading.Thread(target=self._run, name="sync-worker", daemon=True).start()
