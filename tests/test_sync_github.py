@@ -160,6 +160,25 @@ def s1_visitor_gets_no_machine_vault():
     assert not gh.log, f"the old shared token was used: {gh.log}"
 
 
+def s1_a_session_from_before_the_first_account_ends_with_it():
+    fresh_github()
+    data = Path(tempfile.mkdtemp(prefix="au1_test_"))
+    (data / "config.json").write_text(json.dumps({"sync": {"active_provider": "github", "sync_mode": "manual", "github": {
+        "enabled": True, "token": ALICE_GH, "target_type": "repo", "repo": "alice/vault", "branch": "main"}}}))
+    gh.add_repo("alice/vault")
+    srv = server(data_dir=data)
+    st, res = request(srv.url, "POST", "/api/auth/zk/local-session", {}, headers={"Origin": "chrome-extension://" + "a" * 32})
+    assert st == 200, res
+    early = res["token"]
+    assert request(srv.url, "GET", "/api/sync/status", token=early)[0] == 200
+    Device(srv, "alice").register([item("a1", "Alice bank")])
+    for method, path, body in (("GET", "/api/sync/status", None), ("POST", "/api/sync/test", {"provider": "github"}),
+                               ("POST", "/api/sync/github/create-repo", {"repo_name": "made-by-visitor"})):
+        st, res = request(srv.url, method, path, body, token=early)
+        assert st == 401, f"a session nobody signed in to still has the machine's GitHub connection: {method} {path} {st}"
+    assert not gh.log, f"the old shared token was used: {gh.log}"
+
+
 def s1_machine_vault_cannot_be_replaced_by_a_stranger():
     fresh_github()
     srv = server()
@@ -183,20 +202,22 @@ def s1_a_vault_with_another_key_needs_the_version_it_replaces():
     assert request(srv.url, "POST", "/api/vault/lock", {}, bob.token)[0] == 200 and bob.login().titles() == ["Bob mail"]
 
 
+def shared_team(owner, member, name="Family"):
+    key = {"ct": "x", "epk": "y"}
+    st, res = owner.call("POST", "/api/orgs", {"name": name, "wrapped_org_key": key})
+    assert st == 201, res
+    team, repo = f"/api/orgs/{res['org']['org_id']}", res["org"]["github_repo"]
+    st, res = owner.call("POST", f"{team}/members", {"username": member.username, "role": "member", "wrapped_org_key": key})
+    assert st == 200, res
+    return team, repo
+
+
 def s1_disconnect_also_ends_the_teams_use_of_the_token():
     fresh_github()
     srv = server()
     alice = connected_device(srv, "alice", ALICE_GH, [item("a1", "Alice bank")])
     bob = Device(srv, "bob").register([item("b1", "Bob mail")])
-    key = {"ct": "x", "epk": "y"}
-    st, res = alice.call("POST", "/api/orgs", {"name": "Family", "wrapped_org_key": key})
-    assert st == 201, res
-    team, repo = f"/api/orgs/{res['org']['org_id']}", res["org"]["github_repo"]
-    for name in ("alice", "bob"):
-        assert request(srv.url, "POST", "/api/users/public-key", {"public_key_jwk": {"kty": "EC", "crv": "P-256", "x": "x", "y": "y"}},
-                       token={"alice": alice, "bob": bob}[name].token)[0] == 200
-    st, res = alice.call("POST", f"{team}/members", {"username": "bob", "role": "member", "wrapped_org_key": key})
-    assert st == 200, res
+    team, repo = shared_team(alice, bob)
     save = lambda dev, text: dev.call("PUT", f"{team}/vault", {"ciphertext": text})
     assert save(bob, "first")[0] == 200 and gh.read(repo, "shared-vault.enc") == b"first"
     assert repo not in json.dumps(bob.call("GET", "/api/orgs")[1]), "a member can read the name of the owner's repository"
@@ -210,6 +231,44 @@ def s1_disconnect_also_ends_the_teams_use_of_the_token():
     assert bob.call("GET", f"{team}/vault")[0] == 409, "the team vault looks empty instead of unavailable"
     alice.connect(ALICE_GH)
     assert bob.call("GET", f"{team}/vault")[1].get("ciphertext") == "first", "reconnecting did not bring the team vault back"
+
+
+def s1_a_replaced_token_is_forgotten_everywhere():
+    fresh_github()
+    srv = server()
+    alice = connected_device(srv, "alice", ALICE_GH, [item("a1", "Alice bank")])
+    bob = Device(srv, "bob").register([item("b1", "Bob mail")])
+    team, _ = shared_team(alice, bob)
+    read = lambda: bob.call("GET", f"{team}/vault")
+    assert bob.call("PUT", f"{team}/vault", {"ciphertext": "first"})[0] == 200
+    stored = lambda token: token in str(srv.query("SELECT config_json FROM sync_accounts") + srv.query("SELECT github_token FROM organizations"))
+
+    gh.tokens["gho_alice_renewed"] = gh.tokens.pop(ALICE_GH)
+    alice.connect("gho_alice_renewed")
+    assert read()[1].get("ciphertext") == "first", f"the team still uses the token from before alice signed in to GitHub again: {read()}"
+    assert not stored(ALICE_GH), "the replaced token is still stored"
+
+    alice.connect(gh.add_user("alice-work"))
+    assert not stored("gho_alice_renewed"), "the token of the GitHub account alice left is still stored"
+    assert read()[0] == 409, f"the team has to say that it is unavailable: {read()}"
+
+    alice.connect("gho_alice_renewed")
+    assert read()[1].get("ciphertext") == "first", "going back to the first GitHub account did not bring the team back"
+    st, res = alice.call("POST", "/api/sync/config", {"provider": "github", "config": {"token": BOB_GH, "repo": "bob/vault"}})
+    assert st == 200 and not stored("gho_alice_renewed"), "the token replaced through the settings is still stored"
+
+
+def s1_disconnect_forgets_every_stored_token():
+    fresh_github()
+    srv = server()
+    alice = connected_device(srv, "alice", ALICE_GH, [item("a1", "Alice bank")])
+    assert alice.call("POST", "/api/sync/provider/select", {"provider": "gitlab"})[0] == 200
+    assert alice.call("POST", "/api/sync/disconnect", {})[0] == 200
+    assert alice.status()["state"] == "disconnected"
+    assert ALICE_GH not in str(srv.query("SELECT config_json FROM sync_accounts")), "shown as disconnected, but the GitHub token is still stored"
+    calls = len(gh.log)
+    alice.call("POST", "/api/orgs", {"name": "Family", "wrapped_org_key": {"ct": "x", "epk": "y"}})
+    assert len(gh.log) == calls, "the GitHub token was used after disconnecting"
 
 
 def s1_shared_repo_keeps_two_files():
@@ -676,9 +735,12 @@ CHECKS = [
     ("S1 the old server-wide token is not given to any account", s1_old_shared_token_is_not_handed_out),
     ("S1 a lookalike user name is another account", s1_lookalike_name_is_another_account),
     ("S1 a visitor without an account gets no machine vault or token", s1_visitor_gets_no_machine_vault),
+    ("S1 a session from before the first account ends with it", s1_a_session_from_before_the_first_account_ends_with_it),
     ("S1 a stranger cannot replace the vault of this machine", s1_machine_vault_cannot_be_replaced_by_a_stranger),
     ("S1 a vault with another key must name the version it replaces", s1_a_vault_with_another_key_needs_the_version_it_replaces),
     ("S1 disconnecting also ends the team's use of the token", s1_disconnect_also_ends_the_teams_use_of_the_token),
+    ("S1 a replaced GitHub token is forgotten, also by the teams", s1_a_replaced_token_is_forgotten_everywhere),
+    ("S1 disconnecting forgets every stored token", s1_disconnect_forgets_every_stored_token),
     ("S1 two accounts sharing one repository keep separate files", s1_shared_repo_keeps_two_files),
     ("S1 GitHub sign-in connects only the account that started it", s1_oauth_connects_only_the_account_that_started_it),
     ("S1 a sign-in link cannot capture another person's GitHub", s1_oauth_link_cannot_capture_someone_elses_github),

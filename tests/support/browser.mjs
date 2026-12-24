@@ -362,6 +362,22 @@ export class Page {
     await this.waitVisible("#syncHubModal");
   }
 
+  /** The next call of owner[name] in the page waits until release(). */
+  hold(owner, name) {
+    return this.eval(`(() => {
+      const owner = ${owner}, real = owner.${name};
+      window.__holding = false;
+      owner.${name} = async (...args) => {
+        owner.${name} = real;
+        window.__holding = true;
+        await new Promise(go => { window.__release = go; });
+        return real.apply(owner, args);
+      };
+    })()`);
+  }
+
+  release() { return this.eval("window.__release()"); }
+
   async openSettings() {
     await this.click("[onclick^='openSettingsModal']");
     await this.waitVisible("#settingsModal");

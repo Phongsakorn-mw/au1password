@@ -48,19 +48,6 @@ async function diverged(world, policy) {
   return { github: a.github, pageA, pageB };
 }
 
-/** The page's next call of this crypto function waits until release(page). */
-const hold = (page, name) => page.eval(`(() => {
-  const real = Au1Crypto.${name};
-  window.__holding = false;
-  Au1Crypto.${name} = async (...args) => {
-    Au1Crypto.${name} = real;
-    window.__holding = true;
-    await new Promise(go => { window.__release = go; });
-    return real(...args);
-  };
-})()`);
-const release = page => page.eval("window.__release()");
-
 async function signOut(page) {
   await page.click("#btnLogoutUser");
   await page.waitVisible("#unlockModal");
@@ -80,9 +67,10 @@ async function bobElsewhere(world, server) {
 
 const CHECKS = [
   ["S1 signing out leaves nothing of the account in the page for the next person", async world => {
-    const { page } = await connected(world, { items: ["Alice's item"] });
+    const { page } = await connected(world, { mode: "manual", policy: "local", items: ["Alice's item"] });
     await page.click(PUSH);
     await page.waitText(PILL, /synced/i);
+    await page.waitFor(`document.getElementById("syncConflictSelect").value === "local"`);
     await page.click("#syncVersions summary");
     await page.eval(`document.getElementById("syncRepoInput").value = "alice-private-repo"`);
     const traces = () => page.eval(`(() => {
@@ -94,6 +82,7 @@ const CHECKS = [
     await signOut(page);
     assert.deepEqual(await traces(), [], "still in the page after signing out");
     assert.equal(await page.eval(`document.querySelector("${PILL}").dataset.state`), "disconnected");
+    assert.deepEqual(await page.eval(`["syncModeSelect", "syncConflictSelect"].map(id => document.getElementById(id).value)`), ["auto", "prompt"], "her sync settings are still in the page");
     await page.register("bob");
     await page.openSync();
     await page.waitText(PILL, /not connected/i);
@@ -125,13 +114,13 @@ const CHECKS = [
     await page.register("alice");
     await page.connectGitHub(profile, github, "alice");
     await page.fill("#syncOtherPassword", "another long password");
-    await hold(page, "decryptVaultEnvelope");
+    await page.hold("Au1Crypto", "decryptVaultEnvelope");
     await page.click("#btnSyncOtherOpen");
     await page.waitFor("window.__holding", "the file to be opened");
     await closeSync(page);
     await signOut(page);
     await page.signIn("bob");
-    await release(page);
+    await page.release();
     await new Promise(r => setTimeout(r, 2500));
     assert.deepEqual(await page.titles(), ["Bob's item"], "the file was brought into the next person's page");
     assert.deepEqual(await bobsTitles(), ["Bob's item"], "the file was saved into the next person's vault");
@@ -145,12 +134,12 @@ const CHECKS = [
     await page.eval("openNewItemModal('login')");
     await page.fill("#itemTitleInput", "Alice's second item");
     await page.fill("#itemPasswordInput", "Item-pass-1!");
-    await hold(page, "encryptVaultEnvelope");
+    await page.hold("Au1Crypto", "encryptVaultEnvelope");
     await page.click("#btnSaveItemModal");
     await page.waitFor("window.__holding", "the save to start");
     await page.eval("lockVault()");
     await page.signIn("bob");
-    await release(page);
+    await page.release();
     await new Promise(r => setTimeout(r, 1500));
     assert.deepEqual(await page.titles(), ["Bob's item"], "the items of one person are on the next person's screen");
     assert.deepEqual(await bobsTitles(), ["Bob's item"], "the next person's vault was replaced");

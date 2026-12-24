@@ -115,8 +115,11 @@ const checks = [
     await openTab(popup, "sync");
     await popup.waitText("#syncTargetFolder", new RegExp(REPO));
     await popup.waitText("#syncStatusBadge", /^Synced$/);
+    await popup.click("#btnSyncPush");
+    await popup.waitVisible("#syncFeedbackBox");
     await popup.click("#btnQuickLock");
     await popup.waitVisible("#lockedView");
+    assert.equal(await popup.eval(`document.getElementById("syncFeedbackBox").style.display`), "none", "the result of the last person's sync is still there");
     const left = await popup.eval(`["syncTargetFolder", "syncStatusBadge", "headerSyncText", "syncLastTimestamp", "syncModeVal"].map(id => document.getElementById(id).textContent)`);
     assert.deepEqual(left, ["–", "Not connected", "Not connected", "Never", "–"]);
   }],

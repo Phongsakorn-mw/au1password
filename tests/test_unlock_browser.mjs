@@ -200,6 +200,50 @@ const CHECKS = [
     assert.deepEqual(kept, [], "one person's PIN now opens the next person's vault key");
   }],
 
+  ["S1 a PIN that is still being checked does not open over the next person's vault", async world => {
+    const { server, page } = await withPin(world);
+    const bob = await (await world.browser.profile()).open(server.url);
+    await bob.register("bob");
+    await bob.addItem("Bob's item");
+    await lock(page);
+    await page.hold("crypto.subtle", "deriveBits");
+    await enterPin(page, PIN);
+    await page.waitFor("window.__holding", "the PIN to be checked");
+    await page.click("#btnQuickUsePassword");
+    await page.signIn("bob");
+    await page.release();
+    await new Promise(r => setTimeout(r, 2500));
+    assert.deepEqual([await page.eval("currentUsername"), await page.titles()], ["bob", ["Bob's item"]], "the vault on screen was replaced");
+  }],
+
+  ["S1 a password sign-in that finishes late does not open over the next person's vault", async world => {
+    const { server, page } = await withPin(world);
+    const bob = await (await world.browser.profile()).open(server.url);
+    await bob.register("bob");
+    await bob.addItem("Bob's item");
+    await lock(page);
+    await page.click("#btnQuickUsePassword");
+    await page.hold("Au1Crypto", "decryptVaultEnvelope");
+    await page.fill("#authUsernameInput", "bob");
+    await page.fill("#masterPasswordInput", PASSWORD);
+    await page.press("Enter");
+    await page.waitFor("window.__holding", "bob's vault to be opened");
+    await page.click("#btnUsePin");
+    await enterPin(page, PIN);
+    await unlocked(page, "alice's PIN");
+    await page.release();
+    await new Promise(r => setTimeout(r, 1500));
+    assert.equal(await page.eval("isVaultLocked()"), false, "alice was signed out by it");
+    assert.deepEqual([await page.eval("currentUsername"), await page.titles()], ["alice", ["Bank"]], "the vault on screen was replaced");
+  }],
+
+  ["S1 signing out empties the list of sign-in methods", async world => {
+    const { page } = await withPin(world);
+    await page.click("#btnLogoutUser");
+    await page.waitVisible("#unlockModal");
+    assert.equal(await page.eval(`document.getElementById("quickUnlockList").textContent`), "");
+  }],
+
   ["U5 changing the master password ends the PIN and the passkey", async world => {
     const { page } = await withPin(world);
     await page.addAuthenticator();
