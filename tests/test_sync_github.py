@@ -317,6 +317,10 @@ def s1_oauth_connects_only_the_account_that_started_it():
     gh.oauth_codes["code-alice"] = "alice"
     st, page = oauth_open(f"{srv.url}/api/sync/github/callback?code=code-alice&state={state}", cookie)
     assert st == 200, f"callback failed: {st} {page[:200]}"
+    assert not alice.status()["providers"]["github"]["connected"], "connected without asking: the next person at this browser would connect their GitHub to alice"
+    assert "alice" in page, "the question does not name the account"
+    st, res = request(srv.url, "POST", "/api/sync/github/confirm", {"state": state, "code": "code-alice"})
+    assert st == 200, f"confirm failed: {st} {res}"
     assert alice.status()["providers"]["github"]["repo"] == "alice/au1password-vault", "alice is not connected"
     assert bob.status()["providers"]["github"]["connected"] is False, "alice's sign-in connected bob too"
 
