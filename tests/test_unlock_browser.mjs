@@ -277,6 +277,17 @@ const CHECKS = [
     await page.waitVisible("#quickUnlockList [data-method-kind='pin']", 20000);
     assert.deepEqual(await methods(), ["pin"]);
   }],
+
+  ["U6 a page from before 2FA was turned on is signed out instead of setting a PIN", async world => {
+    const { server, page } = await vault(world);
+    const elsewhere = await (await world.browser.profile()).open(server.url);
+    await elsewhere.signIn("alice");
+    await elsewhere.enable2fa();
+    await setPin(page);
+    await page.waitVisible("#masterPasswordInput", 20000);
+    assert.equal(await page.eval("isVaultLocked()"), true);
+    assert.deepEqual(await elsewhere.eval(`fetch("/api/unlock/methods", { headers: getAuthHeaders() }).then(r => r.json()).then(r => r.methods)`), []);
+  }],
 ];
 
 await runChecks("PIN and passkey in Chromium", CHECKS);
