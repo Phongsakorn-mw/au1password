@@ -50,6 +50,8 @@ try:
         validate_uuid,
         verify_p256_signature,
     )
+    from . import quick_unlock
+    from .quick_unlock import UnlockError
     from .sync_engine import LOCAL, MODES, POLICIES, SyncEngine, SyncError, account_key, file_revision, sync_target
 except ImportError:
     from recovery import (
@@ -68,6 +70,8 @@ except ImportError:
         validate_uuid,
         verify_p256_signature,
     )
+    import quick_unlock
+    from quick_unlock import UnlockError
     from sync_engine import LOCAL, MODES, POLICIES, SyncEngine, SyncError, account_key, file_revision, sync_target
 
 # Paths
@@ -184,30 +188,32 @@ class PersistentSessionDict(dict):
         username = sess.get("username")
         account_id = sess.get("account_id")
         zk_only = 1 if sess.get("zk_only") else 0
+        auth_method = sess.get("auth_method")
         try:
             init_db()
             with get_db() as conn:
                 if conn.is_pg:
                     conn.execute(
                         """
-                        INSERT INTO user_sessions (token_hash, username, account_id, zk_only, created_at, expires_at)
-                        VALUES (?, ?, ?, ?, ?, ?)
+                        INSERT INTO user_sessions (token_hash, username, account_id, zk_only, created_at, expires_at, auth_method)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT (token_hash) DO UPDATE SET
                             username = EXCLUDED.username,
                             account_id = EXCLUDED.account_id,
                             zk_only = EXCLUDED.zk_only,
                             created_at = EXCLUDED.created_at,
-                            expires_at = EXCLUDED.expires_at
+                            expires_at = EXCLUDED.expires_at,
+                            auth_method = EXCLUDED.auth_method
                         """,
-                        (token_hash, username, account_id, zk_only, created_at, expires_at),
+                        (token_hash, username, account_id, zk_only, created_at, expires_at, auth_method),
                     )
                 else:
                     conn.execute(
                         """
-                        INSERT OR REPLACE INTO user_sessions (token_hash, username, account_id, zk_only, created_at, expires_at)
-                        VALUES (?, ?, ?, ?, ?, ?)
+                        INSERT OR REPLACE INTO user_sessions (token_hash, username, account_id, zk_only, created_at, expires_at, auth_method)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (token_hash, username, account_id, zk_only, created_at, expires_at),
+                        (token_hash, username, account_id, zk_only, created_at, expires_at, auth_method),
                     )
         except Exception:
             pass
@@ -221,13 +227,13 @@ class PersistentSessionDict(dict):
             init_db()
             with get_db() as conn:
                 cursor = conn.execute(
-                    "SELECT username, account_id, zk_only, created_at, expires_at FROM user_sessions WHERE token_hash = ?",
+                    "SELECT username, account_id, zk_only, created_at, expires_at, auth_method FROM user_sessions WHERE token_hash = ?",
                     (token_hash,),
                 )
                 row = cursor.fetchone()
                 if not row:
                     return None
-                username, account_id, zk_only, created_at, expires_at = row
+                username, account_id, zk_only, created_at, expires_at, auth_method = row
                 if expires_at is not None and now > float(expires_at):
                     conn.execute("DELETE FROM user_sessions WHERE token_hash = ?", (token_hash,))
                     return None
@@ -236,6 +242,7 @@ class PersistentSessionDict(dict):
                     "username": username,
                     "account_id": account_id,
                     "zk_only": bool(zk_only),
+                    "auth_method": auth_method,
                     "derived_key": None,
                     "salt": None,
                     "vault": None,
@@ -328,6 +335,7 @@ temp_2fa_sessions = {}
 temp_2fa_setups = {}
 oauth_states = {}
 recovery_sessions = {}
+passkey_challenges = {}
 
 def verify_totp(secret: str, code: str, window: int = 1) -> bool:
     """Verify standard RFC 6238 TOTP 6-digit code with +/- window steps."""
@@ -490,6 +498,7 @@ def init_db(force=False):
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS backup_generation INTEGER NOT NULL DEFAULT 0",
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS backup_active_set_id TEXT",
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS sharing_public_key_jwk TEXT",
+                    "ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS auth_method TEXT",
                 ):
                     try:
                         conn.execute(ddl)
@@ -511,6 +520,8 @@ def init_db(force=False):
                     "CREATE INDEX IF NOT EXISTS org_files_org_idx ON org_files (org_id, created_at)",
                     "CREATE TABLE IF NOT EXISTS org_blobs (blob_key VARCHAR(160) PRIMARY KEY, org_id VARCHAR(64) NOT NULL, ciphertext TEXT NOT NULL, etag VARCHAR(64), updated_at DOUBLE PRECISION NOT NULL)",
                     "CREATE TABLE IF NOT EXISTS sync_accounts (account_key TEXT PRIMARY KEY, config_json TEXT, state_json TEXT, updated_at DOUBLE PRECISION NOT NULL)",
+                    quick_unlock.TABLE.format(real="DOUBLE PRECISION"),
+                    "CREATE INDEX IF NOT EXISTS quick_unlock_account_idx ON quick_unlock (account_id)",
                     "CREATE TABLE IF NOT EXISTS vault_snapshots (account_key TEXT NOT NULL, id TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL, source TEXT NOT NULL, item_count INTEGER, envelope TEXT NOT NULL, PRIMARY KEY (account_key, id))",
                 ):
                     conn.execute(ddl)
@@ -570,6 +581,7 @@ def init_db(force=False):
                     "ALTER TABLE users ADD COLUMN backup_generation INTEGER NOT NULL DEFAULT 0",
                     "ALTER TABLE users ADD COLUMN backup_active_set_id TEXT",
                     "ALTER TABLE users ADD COLUMN sharing_public_key_jwk TEXT",
+                    "ALTER TABLE user_sessions ADD COLUMN auth_method TEXT",
                 ):
                     try:
                         conn.execute(ddl)
@@ -591,6 +603,8 @@ def init_db(force=False):
                     "CREATE INDEX IF NOT EXISTS org_files_org_idx ON org_files (org_id, created_at)",
                     "CREATE TABLE IF NOT EXISTS org_blobs (blob_key TEXT PRIMARY KEY, org_id TEXT NOT NULL, ciphertext TEXT NOT NULL, etag TEXT, updated_at REAL NOT NULL)",
                     "CREATE TABLE IF NOT EXISTS sync_accounts (account_key TEXT PRIMARY KEY, config_json TEXT, state_json TEXT, updated_at REAL NOT NULL)",
+                    quick_unlock.TABLE.format(real="REAL"),
+                    "CREATE INDEX IF NOT EXISTS quick_unlock_account_idx ON quick_unlock (account_id)",
                     "CREATE TABLE IF NOT EXISTS vault_snapshots (account_key TEXT NOT NULL, id TEXT NOT NULL, created_at REAL NOT NULL, source TEXT NOT NULL, item_count INTEGER, envelope TEXT NOT NULL, PRIMARY KEY (account_key, id))",
                 ):
                     conn.execute(ddl)
@@ -1206,6 +1220,7 @@ def _db_transaction(conn):
 def _forget_old_vault_key(conn, username):
     """Call in the transaction that changes an account's vault key: nothing the old key opens may stay usable."""
     conn.execute("DELETE FROM vault_snapshots WHERE account_key = ?", (account_key(username),))
+    conn.execute("DELETE FROM quick_unlock WHERE account_id = (SELECT account_id FROM users WHERE LOWER(username) = LOWER(?))", (username,))
 
 def _valid_expected_version(value):
     return not isinstance(value, bool) and isinstance(value, int) and value > 0
@@ -2545,6 +2560,8 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                             "UPDATE users SET salt = ?, envelope = ?, updated_at = ? WHERE LOWER(username) = LOWER(?)",
                             (envelope["kdf"]["salt_base64"], json.dumps(envelope), now, username)
                         )
+                        if row[0] and json.loads(row[0])["kdf"]["salt_base64"] != envelope["kdf"]["salt_base64"]:
+                            _forget_old_vault_key(conn, username)
                         conn.commit()
 
             if conflict_etag is not None:
@@ -2822,7 +2839,8 @@ button{{font:inherit;font-weight:600;padding:10px 18px;border:0;border-radius:9p
         if not is_pending and not session.get("unlocked"):
             self._send_recovery_error(401, origin)
             return None, False
-        if require_fresh and not is_pending and time.time() - session.get("token_created_at", 0) > 300:
+        quick = session.get("auth_method") in ("pin", "passkey")
+        if require_fresh and not is_pending and (quick or time.time() - session.get("token_created_at", 0) > 300):
             self._send_recovery_error(401, origin)
             return None, False
         return session, is_pending
@@ -4443,6 +4461,132 @@ document.getElementById("go").onclick = async () => {{
             {"repo": repo, "branch": created["default_branch"], "created": created["created"], "login": created["login"]},
         )
 
+    # PIN and passkey unlock
+
+    def _quick_unlock_session(self, origin):
+        sess = self._get_active_session()
+        if not sess.get("unlocked"):
+            self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
+            return None
+        if not sess.get("zk_only") or not sess.get("account_id"):
+            self._send_json({"error": "PIN and passkey unlock need a zero-knowledge account", "code": "not_available"}, 403, origin)
+            return None
+        init_db()
+        return sess
+
+    def _confirm_owner(self, sess: dict, body: dict) -> None:
+        """Ask again for the master password proof, and for the second factor when the account has one."""
+        login_key, totp_key = (f"{kind}:{sess['username'].lower()}" for kind in ("user", "2fa"))
+        for key in (login_key, totp_key):
+            wait = check_rate_limit(key)
+            if wait:
+                raise UnlockError("rate_limited", f"Too many attempts. Try again in {wait}s.", 429, retry_after=wait)
+        with get_db() as conn:
+            verifier, totp_secret, totp_enabled = conn.execute(
+                "SELECT auth_verifier, totp_secret, totp_enabled FROM users WHERE account_id = ?", (sess["account_id"],)).fetchone()
+        proof = quick_unlock.decode(str(body.get("auth_proof") or "").replace("+", "-").replace("/", "_").rstrip("="), "auth_proof", 32)
+        if not _verify_auth_proof(proof, verifier):
+            record_failed_attempt(login_key)
+            raise UnlockError("wrong_password", "The master password is not correct.", 403)
+        if totp_enabled and totp_secret:
+            code = str(body.get("totp_code") or "").strip()
+            if not code:
+                raise UnlockError("totp_required", "Enter the code from your authenticator app.", 403)
+            if not verify_totp(totp_secret, code):
+                record_failed_attempt(totp_key)
+                raise UnlockError("wrong_totp", "The authenticator code is not correct.", 403)
+            reset_rate_limit(totp_key)
+        reset_rate_limit(login_key)
+
+    def _passkey_site(self) -> tuple:
+        """(relying party id, origin) of the page that talks to this request's host."""
+        name, proto = self._normalize_host_header(), (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        scheme = "http" if name == "localhost" and proto != "https" else "https"
+        return name, f"{scheme}://{self.headers.get('Host', '').strip().lower()}"
+
+    @staticmethod
+    def _new_passkey_challenge(purpose: str, account_id=None) -> str:
+        challenge, now = quick_unlock.encode(secrets.token_bytes(32)), time.time()
+        with state_lock:
+            for old in [k for k, v in passkey_challenges.items() if v["expires_at"] < now]:
+                del passkey_challenges[old]
+            if len(passkey_challenges) >= 10_000:
+                raise UnlockError("busy", "Too many sign-ins at once. Try again shortly.", 503)
+            passkey_challenges[challenge] = {"purpose": purpose, "account_id": account_id, "expires_at": now + quick_unlock.CHALLENGE_SECONDS}
+        return challenge
+
+    @staticmethod
+    def _take_passkey_challenge(challenge, purpose: str, account_id=None) -> bytes:
+        with state_lock:
+            record = passkey_challenges.pop(challenge, None) if isinstance(challenge, str) else None
+        if not record or (record["purpose"], record["account_id"]) != (purpose, account_id) or record["expires_at"] < time.time():
+            raise UnlockError("challenge_expired", "This passkey request has expired. Try again.", 409)
+        return quick_unlock.decode(challenge, "challenge")
+
+    def _open_quick_session(self, account_id: str, method: str) -> dict:
+        with get_db() as conn:
+            username, = conn.execute("SELECT username FROM users WHERE account_id = ?", (account_id,)).fetchone()
+        token = secrets.token_hex(32)
+        with state_lock:
+            active_sessions[token] = {
+                "username": username, "account_id": account_id, "unlocked": True, "zk_only": True, "auth_method": method,
+                "derived_key": None, "salt": None, "vault": None, "session_token": token, "token_created_at": time.time(),
+                "master_password": None,
+            }
+        return {"success": True, "token": token, "username": username, "account_id": account_id}
+
+    def _handle_unlock_post(self, path: str, body: dict, origin) -> None:
+        init_db()
+        if path == "/api/unlock/pin":
+            with _db_lock, get_db() as conn, _db_transaction(conn):
+                account_id, share = quick_unlock.try_pin(conn, body.get("id"), body.get("pin_proof"))
+            if account_id is None:
+                if share == 0:
+                    raise UnlockError("pin_disabled", "This PIN no longer works. Use your master password.", 410, attempts_left=0)
+                raise UnlockError("wrong_pin", "Wrong PIN.", 403, attempts_left=share)
+            self._send_json({**self._open_quick_session(account_id, "pin"), "server_share": share}, 200, origin)
+            return
+        if path == "/api/unlock/passkey/options":
+            self._send_json({"challenge": self._new_passkey_challenge("unlock"), "rp_id": self._passkey_site()[0]}, 200, origin)
+            return
+        if path == "/api/unlock/passkey":
+            challenge = self._take_passkey_challenge(body.get("challenge"), "unlock")
+            rp_id, page_origin = self._passkey_site()
+            with _db_lock, get_db() as conn, _db_transaction(conn):
+                account_id, wrapped_key = quick_unlock.use_passkey(conn, body, challenge, page_origin, rp_id)
+            self._send_json({**self._open_quick_session(account_id, "passkey"), "wrapped_key": wrapped_key}, 200, origin)
+            return
+
+        sess = self._quick_unlock_session(origin)
+        if not sess:
+            return
+        account_id = sess["account_id"]
+        if path == "/api/unlock/pin/enroll":
+            self._confirm_owner(sess, body)
+            with _db_lock, get_db() as conn, _db_transaction(conn):
+                enrolled = quick_unlock.enroll_pin(conn, account_id, body.get("pin_proof"), body.get("label"))
+            self._send_json({"success": True, **enrolled}, 200, origin)
+        elif path == "/api/unlock/passkey/register-options":
+            self._confirm_owner(sess, body)
+            with get_db() as conn:
+                existing = [m["id"] for m in quick_unlock.methods(conn, account_id) if m["kind"] == "passkey"]
+            self._send_json({
+                "challenge": self._new_passkey_challenge("register", account_id), "rp_id": self._passkey_site()[0],
+                "user_id": quick_unlock.encode(uuid.UUID(account_id).bytes), "username": sess["username"], "existing": existing,
+            }, 200, origin)
+        elif path == "/api/unlock/passkey/register":
+            challenge = self._take_passkey_challenge(body.get("challenge"), "register", account_id)
+            rp_id, page_origin = self._passkey_site()
+            with _db_lock, get_db() as conn, _db_transaction(conn):
+                added = quick_unlock.register_passkey(conn, account_id, body, challenge, page_origin, rp_id)
+            self._send_json({"success": True, **added}, 200, origin)
+        elif path == "/api/unlock/remove":
+            with _db_lock, get_db() as conn, _db_transaction(conn):
+                removed = quick_unlock.remove(conn, account_id, str(body.get("id")))
+            self._send_json({"success": removed}, 200 if removed else 404, origin)
+        else:
+            self._send_json({"error": "Not found"}, 404, origin)
+
     def _org_require_user(self, origin):
         sess = self._get_active_session()
         username = (sess.get("username") or "").strip()
@@ -5662,6 +5806,12 @@ document.getElementById("go").onclick = async () => {{
         elif url.path.startswith("/api/sync/"):
             self._handle_sync_get(url.path, origin)
 
+        elif url.path == "/api/unlock/methods":
+            sess = self._quick_unlock_session(origin)
+            if sess:
+                with get_db() as conn:
+                    self._send_json({"methods": quick_unlock.methods(conn, sess["account_id"])}, 200, origin)
+
         elif url.path == "/api/system/network":
             local_ip = get_local_ip()
             self._send_json({
@@ -6133,6 +6283,12 @@ document.getElementById("go").onclick = async () => {{
         # ----------------------------------------------------------------------
         elif url.path.startswith("/api/sync/"):
             self._handle_sync_post(url.path, origin)
+
+        elif url.path.startswith("/api/unlock/"):
+            try:
+                self._handle_unlock_post(url.path, body, origin)
+            except UnlockError as err:
+                self._send_json(err.payload(), err.status, origin)
 
         elif url.path == "/api/users/public-key" or url.path == "/api/orgs" or url.path.startswith("/api/orgs/"):
             self._handle_orgs_post(url, origin)
@@ -7036,6 +7192,8 @@ document.getElementById("go").onclick = async () => {{
                         "UPDATE users SET totp_secret = ?, totp_enabled = 1, updated_at = ? WHERE LOWER(username) = LOWER(?)",
                         (secret, now, username)
                     )
+                    if sess.get("account_id"):
+                        quick_unlock.remove_all(conn, sess["account_id"])
 
             with state_lock:
                 temp_2fa_setups.pop(username, None)
