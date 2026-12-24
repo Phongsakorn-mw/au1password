@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "support"))
-from client import Device, Server, decrypt, eventually, item, run_checks
+from client import Device, Server, decrypt, eventually, item, request, run_checks
 from fake_github import FakeGitHub
 
 ap = argparse.ArgumentParser()
@@ -124,6 +124,50 @@ def s1_old_shared_token_is_not_handed_out():
         assert dev.status()["providers"]["github"]["connected"] is False, f"{name} inherited the old shared connection"
         dev.push()
     assert not gh.log, f"the old shared token was used: {gh.log}"
+
+
+def s1_lookalike_name_is_another_account():
+    fresh_github()
+    srv = server()
+    mike = connected_device(srv, "mike", ALICE_GH, [item("m1", "Mike bank")])
+    ok = mike.push()
+    assert ok[0] == 200, ok
+    before, lookalike = mike.blob(), "mi\u212ae"  # Python lowers the Kelvin sign to "k", SQLite does not
+    st, res = request(srv.url, "POST", "/api/vault/init", {"username": lookalike, "password": "stranger password"})
+    assert st == 400, f"a name that looks like another account's was accepted: {st} {res}"
+    if srv.database_url:
+        return
+    Device(srv, "stranger").register([item("s1", "Stranger item")])
+    srv.query(f"UPDATE users SET username = '{lookalike}' WHERE username = 'stranger'")
+    stranger = Device(srv, lookalike).login()
+    assert stranger.status()["providers"]["github"]["connected"] is False, "an old account with a lookalike name shares mike's connection"
+    stranger.connect(BOB_GH)
+    stranger.push(resolution="local")
+    assert decrypt(remote_json("bob/vault"), stranger.key)["items"][0]["title"] == "Stranger item", "mike's vault went to the stranger's GitHub"
+    assert mike.blob() == before and mike.status()["providers"]["github"]["repo"] == "alice/vault", "the stranger changed mike's vault or connection"
+
+
+def s1_visitor_gets_no_machine_vault():
+    fresh_github()
+    data = Path(tempfile.mkdtemp(prefix="au1_test_"))
+    (data / "config.json").write_text(json.dumps({"sync": {"active_provider": "github", "sync_mode": "auto", "github": {
+        "enabled": True, "token": ALICE_GH, "target_type": "repo", "repo": "alice/vault", "branch": "main"}}}))
+    gh.add_repo("alice/vault")
+    srv = server(data_dir=data)
+    Device(srv, "alice").register([item("a1", "Alice bank")])
+    st, res = request(srv.url, "POST", "/api/vault/init", {"password": "visitor password"})
+    assert st == 403 and "token" not in res, f"a visitor without an account got the machine's vault and its GitHub connection: {st}"
+    assert not gh.log, f"the old shared token was used: {gh.log}"
+
+
+def s1_machine_vault_cannot_be_replaced_by_a_stranger():
+    fresh_github()
+    srv = server()
+    init = lambda password: request(srv.url, "POST", "/api/vault/init", {"password": password})
+    assert init("owner password")[0] == 200
+    st, res = init("stranger password")
+    assert st == 409, f"a second set-up replaced the vault of this machine: {st} {res}"
+    assert request(srv.url, "POST", "/api/vault/unlock", {"password": "owner password"})[0] == 200, "the owner cannot open the vault any more"
 
 
 def s1_shared_repo_keeps_two_files():
@@ -488,6 +532,9 @@ CHECKS = [
     ("S1 no request of one account uses another account's token", s1_no_borrowed_token),
     ("S1 settings of one account do not change another account", s1_settings_do_not_cross),
     ("S1 the old server-wide token is not given to any account", s1_old_shared_token_is_not_handed_out),
+    ("S1 a lookalike user name is another account", s1_lookalike_name_is_another_account),
+    ("S1 a visitor without an account gets no machine vault or token", s1_visitor_gets_no_machine_vault),
+    ("S1 a stranger cannot replace the vault of this machine", s1_machine_vault_cannot_be_replaced_by_a_stranger),
     ("S1 two accounts sharing one repository keep separate files", s1_shared_repo_keeps_two_files),
     ("S1 GitHub sign-in connects only the account that started it", s1_oauth_connects_only_the_account_that_started_it),
     ("S1 a sign-in link cannot capture another person's GitHub", s1_oauth_link_cannot_capture_someone_elses_github),

@@ -1,6 +1,7 @@
 // Runs inside the page: what a person looking at this screen would call broken.
 // Returns a list of findings, empty when nothing overflows, overlaps, is cut off, unreadable or untranslated.
 export function inspect(lang, ownText = "") {
+  for (const moving of document.getAnimations()) if (Number.isFinite(moving.effect.getComputedTiming().endTime)) moving.finish();
   const found = new Set();
   const name = el => `<${el.tagName.toLowerCase()}${el.id ? `#${el.id}` : el.className && typeof el.className === "string" ? `.${el.className.trim().split(/\s+/).join(".")}` : ""}>`;
   const shown = el => el.checkVisibility({ visibilityProperty: true, opacityProperty: true });

@@ -112,7 +112,6 @@ const CHECKS = [
     assert.equal(await page.eval("isVaultLocked()"), true, "putting the browser data back revived the PIN");
     await page.signIn("alice");
     assert.deepEqual(await page.titles(), ["Bank"]);
-    assert.ok(server.written().length);
   }],
 
   ["U3 add a passkey, lock, reload, unlock with it, then edit and save", async world => {

@@ -95,10 +95,17 @@ export class Server {
     await gone;
   }
 
-  /** Everything the server wrote to disk: database, journals and log. */
+  /** Everything the server wrote to disk: database, journals and log. SQLite may remove a journal while this reads. */
   written() {
-    const files = fs.readdirSync(this.dir, { recursive: true }).map(f => path.join(this.dir, f)).filter(f => fs.statSync(f).isFile());
-    return [...files, this.log].map(f => ({ file: path.relative(this.dir, f), text: fs.readFileSync(f).toString("latin1") }));
+    const read = file => {
+      try {
+        return [{ file: path.relative(this.dir, file), text: fs.readFileSync(file).toString("latin1") }];
+      } catch (err) {
+        if (["ENOENT", "EISDIR"].includes(err.code)) return [];
+        throw err;
+      }
+    };
+    return [...fs.readdirSync(this.dir, { recursive: true }).map(f => path.join(this.dir, f)), this.log].flatMap(read);
   }
 
   async cleanup() {

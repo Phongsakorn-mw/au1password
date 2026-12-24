@@ -84,7 +84,8 @@ class Server:
         try:
             cursor = conn.cursor()
             cursor.execute(sql)
-            return cursor.fetchall()
+            conn.commit()
+            return cursor.fetchall() if cursor.description else []
         finally:
             conn.close()
 
