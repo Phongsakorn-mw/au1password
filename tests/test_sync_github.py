@@ -305,6 +305,49 @@ def s1_an_old_team_waits_for_its_owner_instead_of_using_the_shared_token():
     assert {call["login"] for call in gh.log} == {"bob"}, f"bob's team used someone else's GitHub: {gh.log}"
 
 
+def s1_an_old_team_comes_back_however_its_owner_connects():
+    fresh_github()
+    srv = server()
+    alice, bob = Device(srv, "alice").register([]), Device(srv, "bob").register([])
+    team = team_from_before_accounts_had_a_connection(srv, bob, alice, "alice/bobs-team")
+    srv.stop()
+    srv.start()
+    gh.invite("alice/bobs-team", "bob")
+    gh.add_repo("bob/vault")
+    github = {"token": BOB_GH, "repo": "bob/vault", "enabled": True}
+    for path, body in [("/api/sync/config", {"provider": "github", "config": github}), ("/api/config", {"sync": {"github": github}})]:
+        bob.call("POST", "/api/sync/disconnect", {})
+        assert alice.call("GET", f"{team}/vault")[0] == 409, f"before {path}: the team is not paused"
+        assert bob.call("POST", path, body)[0] == 200
+        assert alice.call("GET", f"{team}/vault")[1].get("ciphertext") == "old items", f"{path}: bob connected, and his team did not come back"
+
+
+def s1_disconnecting_wins_over_github_requests_under_way():
+    fresh_github()
+    srv = server()
+    alice = connected_device(srv, "alice", ALICE_GH, [item("a1", "Alice bank")])
+    bob = Device(srv, "bob").register([])
+
+    def disconnect_during_the_next_request():
+        gh.during["POST", "/user/repos"] = lambda: alice.call("POST", "/api/sync/disconnect", {})
+
+    disconnect_during_the_next_request()
+    st, res = alice.call("POST", "/api/sync/github/create-repo", {"token": "", "repo_name": "vault"})
+    assert alice.status()["providers"]["github"]["connected"] is False, "choosing a repository with the stored token undid the disconnect"
+    assert st == 409, f"alice is told that the repository is connected: {st} {res}"
+    assert ALICE_GH not in str(srv.query("SELECT config_json FROM sync_accounts")), "alice's token is stored again"
+
+    alice.connect(ALICE_GH)
+    disconnect_during_the_next_request()
+    team, repo = shared_team(alice, bob)
+    gh.log.clear()
+    st, res = bob.call("PUT", f"{team}/vault", {"ciphertext": "x"})
+    assert not gh.log, f"the new team uses the token alice removed while it was made: {gh.log}"
+    assert (st, res.get("code")) == (409, "team_paused"), f"{st} {res}"
+    alice.connect(ALICE_GH)
+    assert bob.call("PUT", f"{team}/vault", {"ciphertext": "x"})[0] == 200 and gh.read(repo, "shared-vault.enc") == b"x"
+
+
 def s1_disconnect_forgets_every_stored_token():
     fresh_github()
     srv = server()
@@ -792,6 +835,8 @@ CHECKS = [
     ("S1 disconnecting also ends the team's use of the token", s1_disconnect_also_ends_the_teams_use_of_the_token),
     ("S1 a replaced GitHub token is forgotten, also by the teams", s1_a_replaced_token_is_forgotten_everywhere),
     ("S1 an old team waits for its owner instead of using the shared token", s1_an_old_team_waits_for_its_owner_instead_of_using_the_shared_token),
+    ("S1 an old team comes back however its owner connects", s1_an_old_team_comes_back_however_its_owner_connects),
+    ("S1 disconnecting wins over GitHub requests that are under way", s1_disconnecting_wins_over_github_requests_under_way),
     ("S1 disconnecting forgets every stored token", s1_disconnect_forgets_every_stored_token),
     ("S1 two accounts sharing one repository keep separate files", s1_shared_repo_keeps_two_files),
     ("S1 GitHub sign-in connects only the account that started it", s1_oauth_connects_only_the_account_that_started_it),

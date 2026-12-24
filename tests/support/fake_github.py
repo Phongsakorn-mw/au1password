@@ -31,6 +31,7 @@ class FakeGitHub:
         self.log = []         # every authenticated call: {login, method, path, status}
         self.fail_puts = []   # HTTP statuses returned by the next contents PUTs
         self.offline = False
+        self.during = {}      # (method, path) -> function run once while that request is being answered
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self.httpd.daemon_threads = True
         self.url = f"http://127.0.0.1:{self.httpd.server_port}"
@@ -105,6 +106,7 @@ class FakeGitHub:
                 self.login = fake.tokens.get(token)
                 if not self.login:
                     return self.reply(401, {"message": "Bad credentials"})
+                fake.during.pop((self.command, url.path), lambda: None)()
                 if url.path == "/user":
                     return self.reply(200, {"login": self.login, "id": 1, "name": self.login})
                 if url.path == "/user/repos" and self.command == "POST":
