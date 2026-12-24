@@ -147,8 +147,9 @@ const checks = [
     await web.waitFor("!isVaultLocked()", "unlock with the passkey", 20000);
   }],
 
-  ["I2 popup: unlock, open an item, change it and save with the keyboard only", async world => {
-    const { popup } = await person(world, { signIn: false, items: ITEMS });
+  ["I2 popup: unlock, change an item, save and send it with the keyboard only", async world => {
+    const { github, popup, connect } = await person(world, { signIn: false, items: ITEMS });
+    await connect("manual");
     await popup.tabTo("#popupUsername");
     await popup.type("alice");
     await popup.tabTo("#popupMasterPass");
@@ -164,6 +165,13 @@ const checks = [
     await popup.press("Enter");
     await popup.waitGone("#itemEditDrawer");
     await popup.waitVisible(".item-card");
+    await popup.tabTo('.tab-btn[data-tab="sync"]');
+    await popup.press("Enter");
+    await popup.waitText("#syncStatusBadge", /^Not sent yet$/);
+    await popup.tabTo("#btnSyncPush");
+    await popup.press("Enter");
+    await popup.waitText("#syncStatusBadge", /^Synced$/);
+    assert.equal(await github.pushes(), 1);
     assert.deepEqual(popup.problems, []);
   }],
 ];
