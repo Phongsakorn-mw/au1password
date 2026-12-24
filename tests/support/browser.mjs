@@ -361,7 +361,7 @@ export async function runChecks(title, checks, { jobs = 6, browserArgs } = {}) {
         check.error = err;
       }
       for (const cleanup of cleanups.reverse()) await cleanup();
-      console.log(check.error ? `  FAIL  ${check.name}\n        ${String(check.error.message).split("\n").slice(0, 4).join("\n        ")}` : `  PASS  ${check.name}`);
+      console.log(check.error ? `  FAIL  ${check.name}\n        ${String(check.error.message).split("\n").slice(0, 60).join("\n        ")}` : `  PASS  ${check.name}`);
     }
   }));
   await browser.close();
