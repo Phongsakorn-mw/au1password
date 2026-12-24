@@ -1944,7 +1944,7 @@ def _load_stored_vault(key: str):
         vault_path = _local_vault_path()
         return vault_path.read_text(encoding="utf-8") if vault_path.exists() else None
     with get_db() as conn:
-        row = conn.execute("SELECT envelope FROM users WHERE LOWER(username) = ?", (key.removeprefix("user:"),)).fetchone()
+        row = conn.execute("SELECT envelope FROM users WHERE LOWER(username) = LOWER(?)", (key.removeprefix("user:"),)).fetchone()
     return row[0] if row and row[0] else None
 
 
@@ -1960,10 +1960,10 @@ def _replace_stored_vault(key: str, text: str, expected_etag: str) -> bool:
     username = key.removeprefix("user:")
     with _db_lock, get_db() as conn, _db_transaction(conn):
         lock = " FOR UPDATE" if conn.is_pg else ""
-        row = conn.execute(f"SELECT envelope FROM users WHERE LOWER(username) = ?{lock}", (username,)).fetchone()
+        row = conn.execute(f"SELECT envelope FROM users WHERE LOWER(username) = LOWER(?){lock}", (username,)).fetchone()
         if not row or (_compute_envelope_etag(row[0]) if row[0] else "") != expected_etag:
             return False
-        conn.execute("UPDATE users SET envelope = ?, updated_at = ? WHERE LOWER(username) = ?", (text, time.time(), username))
+        conn.execute("UPDATE users SET envelope = ?, updated_at = ? WHERE LOWER(username) = LOWER(?)", (text, time.time(), username))
         return True
 
 
@@ -7304,6 +7304,9 @@ document.getElementById("go").onclick = async () => {{
                 self._send_json({"error": "Master password must be a string"}, 400, origin)
                 return
             if username:
+                if not USERNAME_RE.match(username):
+                    self._send_json({"error": "Username must be 3-32 characters (letters, numbers, _, -, .)"}, 400, origin)
+                    return
                 if not master_pass or len(master_pass) < 4:
                     self._send_json({"error": "Master password must be at least 4 characters"}, 400, origin)
                     return
@@ -7351,6 +7354,12 @@ document.getElementById("go").onclick = async () => {{
             if not master_pass:
                 self._send_json({"error": "Master password is required"}, 400, origin)
                 return
+            init_db()
+            with get_db() as conn:
+                has_accounts = conn.execute("SELECT 1 FROM users LIMIT 1").fetchone()
+            if has_accounts:
+                self._send_json({"error": "This server has user accounts. Register an account instead."}, 403, origin)
+                return
             cfg = load_config()
             vault_path = Path(os.path.expanduser(cfg["vault"]["file_path"]))
             empty_vault = {
@@ -7361,8 +7370,14 @@ document.getElementById("go").onclick = async () => {{
                 "updated_at": int(time.time())
             }
             envelope, key, salt = encrypt_vault(empty_vault, password=master_pass, iterations=cfg["security"]["kdf_iterations"])
-            write_envelope_atomically(vault_path, envelope)
-            
+            with state_lock:
+                taken = vault_path.exists()
+                if not taken:
+                    write_envelope_atomically(vault_path, envelope)
+            if taken:
+                self._send_json({"error": "This machine already has a vault. Unlock it with its master password."}, 409, origin)
+                return
+
             session_token = secrets.token_hex(32)
             sess = {
                 "username": None,

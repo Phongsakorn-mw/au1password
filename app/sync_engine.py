@@ -7,6 +7,7 @@ pulled from the cloud only replaces the stored vault after its owner's key has o
 import copy
 import hashlib
 import json
+import string
 import sys
 import threading
 import time
@@ -44,8 +45,12 @@ class SyncError(Exception):
         return {"error": str(self), "code": self.code, **self.details}
 
 
+ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+
 def account_key(username):
-    return f"user:{username.lower()}" if username else LOCAL
+    """Folds only A-Z, like the users table. str.lower() would give a lookalike such as "mi\u212ae" the key of "mike"."""
+    return f"user:{username.translate(ASCII_LOWER)}" if username else LOCAL
 
 
 def file_revision(raw):
