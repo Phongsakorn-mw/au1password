@@ -268,8 +268,11 @@
     });
   }
 
+  // This extension cannot give a site a secret of its own (PRF), and a site that asks for one cannot do without it.
+  const needsOwnSecret = (options) => Boolean(options.publicKey.extensions?.prf);
+
   credsContainer.create = async function au1CredentialsCreate(options) {
-    if (!options || !options.publicKey) {
+    if (!options || !options.publicKey || needsOwnSecret(options)) {
       return origCreate(options);
     }
     try {
@@ -298,7 +301,7 @@
   };
 
   credsContainer.get = async function au1CredentialsGet(options) {
-    if (!options || !options.publicKey) {
+    if (!options || !options.publicKey || needsOwnSecret(options)) {
       return origGet(options);
     }
     // Conditional mediation (passkey autofill) falls back silently unless user explicitly invokes modal

@@ -8,7 +8,7 @@
     window.location.protocol === "chrome-extension:" ||
     document.querySelector(".popup-container") ||
     document.querySelector(".vault-container") ||
-    document.querySelector("#sidebarNav")
+    document.querySelector("#unlockModal #masterPasswordInput")
   ) {
     return;
   }

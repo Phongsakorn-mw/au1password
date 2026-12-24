@@ -114,7 +114,6 @@ const EXT_I18N = {
     mask: "Mask",
     copy: "Copy",
     copy_all: "Copy All",
-    copied: "Copied!",
     copy_otp: "Copy OTP",
     copy_note: "Copy Note",
     passkey: "Passkey",
@@ -122,10 +121,9 @@ const EXT_I18N = {
     reused: "Reused",
     vault_tab: "Vault",
     gen_tab: "Generator",
-    sync_tab: "Auto-Sync",
+    sync_tab: "Sync",
     health_tab: "Settings",
     unlock_title: "Unlock",
-    create_zk_title: "Create",
     unlock_btn: "Unlock",
     unlocking_btn: "Unlocking…",
     verifying_btn: "Verifying…",
@@ -168,14 +166,13 @@ const EXT_I18N = {
     new_vault_item: "New Vault Item",
     edit_vault_item: "Edit Vault Item",
     save: "Save",
-    save_sync: "Save & Auto-Sync",
+    save_sync: "Save",
     saving: "Saving…",
     save_failed_retry: "Save failed ({err}). Your edits are preserved—please retry.",
-    saved_synced: "Saved & Auto-Synced to Cloud!",
-    delete_item: "Delete Item",
+    saved_synced: "Saved",
     confirm_delete_twice: "Click again to confirm delete",
     deleting: "Deleting…",
-    deleted_synced: "Item deleted & Auto-Synced!",
+    deleted_synced: "Moved to the trash",
     rec_section_title: "Recovery Key & Backup Codes",
     rec_key_label: "Account Recovery Key",
     enroll_key: "Enroll Key",
@@ -206,10 +203,7 @@ const EXT_I18N = {
     cat_note: "Notes",
     cat_fav: "Starred",
     site_not_approved: "This item is not approved for the active website",
-    reused_title: "Reused password across accounts",
-    passkey_title: "Use Passkey",
     fill_title: "Fill credentials on page",
-    copy_note_title: "Copy Note",
     copy_pw_title: "Copy Password",
     edit_item_title: "Edit item",
     no_value_copy: "No {label} to copy",
@@ -241,34 +235,15 @@ const EXT_I18N = {
     err_invalid_url: "Invalid URL",
     gen_thai_pw_toast: "Generated Thai Mnemonic Password!",
     sync_card_title: "Cloud Auto-Sync",
-    sync_checking_sub: "Checking cloud status…",
-    sync_checking_badge: "Checking",
-    sync_target_label: "Cloud Target:",
-    sync_last_label: "Last Synced:",
-    sync_auto_push_label: "Auto-Push on Save:",
-    sync_auto_pull_label: "Auto-Pull on Open:",
-    sync_enabled_auto: "Enabled (Automatic)",
-    sync_push_btn: "Push Local → Cloud",
-    sync_pull_btn: "Pull Cloud → Local",
-    sync_pushing: "Pushing…",
-    sync_pulling: "Pulling…",
-    sync_pushed_toast: "Vault pushed to cloud!",
-    sync_pushed_detail: "Pushed successfully ({ts}).",
-    sync_push_failed: "Push failed: {err}",
-    sync_pulled_toast: "Vault pulled: {count} items updated!",
-    sync_pulled_detail: "Pulled successfully ({count} items updated). Last sync: {ts}",
-    sync_pull_failed: "Pull failed: {err}",
+    sync_target_label: "Saved to",
+    sync_last_label: "Last synced",
+    sync_push_btn: "Send to cloud",
+    sync_pull_btn: "Receive from cloud",
+    sync_pushing: "Sending…",
+    sync_pulling: "Receiving…",
+    sync_pushed_toast: "Sent to the cloud",
+    sync_pulled_toast: "Received {count} items",
     sync_connected_badge: "Connected ({provider})",
-    sync_active_provider: "Active Cloud Provider: {provider}",
-    sync_just_now: "Just now",
-    sync_offline_badge: "Offline / Local",
-    sync_provider_offline: "Provider: {provider} (Configure in App)",
-    sync_local_only: "Local only",
-    sync_local: "Local",
-    sync_ready: "Ready",
-    sync_local_enc: "Local encryption active",
-    sync_multi_cloud_badge: "Connected (Multi-Cloud)",
-    sync_multi_cloud_sub: "Connected: Google Drive / GitHub / GitLab",
     vault_locked_toast: "Vault locked",
     err_pw_missing: "Master password missing. Please unlock again.",
     err_enter_backup: "Please enter an unused 2FA backup code",
@@ -312,7 +287,7 @@ const EXT_I18N = {
     metric_total: "Total Items",
     metric_2fa: "2FA Enabled",
     metric_passkeys: "Passkeys",
-    metric_weak: "Weak / Reused",
+    metric_weak: "Weak or reused",
     settings_server_title: "Server Connection",
     settings_server_url: "Vault Server URL",
     settings_save: "Save",
@@ -376,7 +351,72 @@ const EXT_I18N = {
     never_save_empty: "No suppressed sites",
     never_save_remove: "Remove",
     never_save_removed_toast: "Removed suppressed site",
-    never_save_cleared_toast: "Cleared all suppressed sites"
+    never_save_cleared_toast: "Cleared all suppressed sites",
+    sync_state_disconnected: "Not connected",
+    sync_state_syncing: "Syncing…",
+    sync_state_conflict: "Choose a version",
+    sync_state_error: "Sync failed",
+    sync_state_behind: "Newer version in the cloud",
+    sync_state_synced: "Synced",
+    sync_state_pending: "Not sent yet",
+    sync_mode_auto: "After every save",
+    sync_mode_periodic: "On a schedule",
+    sync_mode_manual: "Only when I press Send",
+    sync_err_auth_failed: "GitHub no longer accepts this sign-in. Connect again.",
+    sync_err_rate_limited: "GitHub asked to wait. It will be tried again.",
+    sync_err_repo_missing: "The GitHub repository was not found. Connect again.",
+    sync_err_remote_foreign: "The file on GitHub belongs to another account. Nothing was changed.",
+    sync_err_remote_invalid: "The file on GitHub is damaged or is not an Au1Password vault. This vault was not changed.",
+    sync_err_remote_unreadable: "The file on GitHub cannot be opened with this vault's key. This vault was not changed.",
+    sync_err_remote_unavailable: "GitHub is having problems. It will be tried again.",
+    sync_err_remote_unreachable: "GitHub cannot be reached. It will be tried again.",
+    gen_thai_help: "Easy to remember, but built from the current date and hour, so it is easier to guess. Use Random for important accounts.",
+    gen_day: "Day",
+    gen_date: "Date",
+    gen_month: "Month",
+    gen_year: "Year (B.E.)",
+    gen_color: "Day colour",
+    gen_hour: "Hour",
+    gen_length: "Length",
+    theme_label: "Theme",
+    theme_light: "Light",
+    sync_err_other: "The last sync did not work.",
+    sync_help_disconnected: "This vault is on the server only. Connect GitHub in the web vault.",
+    sync_help_pending: "The latest changes are not in the cloud yet.",
+    sync_help_behind: "Receive it to see the changes here.",
+    sync_help_conflict: "This vault and the cloud both changed. Open the web vault to merge them.",
+    sync_help_synced: "The cloud has the latest version.",
+    sync_help_syncing: "Changes are being sent or received.",
+    sync_mode_label: "When to send",
+    sync_never: "Never",
+    sync_open_center: "Open the web vault",
+    sync_not_done: "Not finished. The status above shows why.",
+    gen_mode_thai: "Thai mnemonic",
+    gen_mode_std: "Random",
+    gen_mode_pin: "PIN",
+    gen_thai_random: "Use a random date",
+    gen_again: "New one",
+    gen_use: "Use in a new item",
+    gen_note_thai: "Easy to guess",
+    gen_note_std: "{count} random characters",
+    gen_note_pin: "{count} random digits",
+    switch_language: "Change language",
+    language_label: "Language",
+    settings_display_title: "Display",
+    theme_system: "Same as the device",
+    theme_dark: "Dark",
+    switch_account: "Switch account",
+    confirm_master_ph: "Repeat the master password",
+    new_master_ph: "New master password (at least 12 characters)",
+    rec_new_key_title: "New Recovery Key (shown only once)",
+    rec_need_both: "Enter the username and Recovery Key",
+    bak_stage_title: "Save these codes now. They are shown only once.",
+    bak_verify_ph: "Paste one code to turn them on",
+    back: "Back",
+    show_hide: "Show or hide",
+    untitled: "Untitled",
+    no_username: "No username",
+    site_none: "No website open"
   },
   th: {
     locked: "ล็อกอยู่",
@@ -386,18 +426,16 @@ const EXT_I18N = {
     mask: "ซ่อน",
     copy: "คัดลอก",
     copy_all: "คัดลอกทั้งหมด",
-    copied: "คัดลอกแล้ว!",
     copy_otp: "คัดลอก OTP",
     copy_note: "คัดลอกบันทึก",
     passkey: "พาสคีย์",
     fill: "กรอก",
     reused: "ซ้ำ",
-    vault_tab: "คลังข้อมูล",
-    gen_tab: "สุ่มรหัสผ่าน",
-    sync_tab: "ซิงค์คลาวด์",
+    vault_tab: "คลัง",
+    gen_tab: "สร้างรหัส",
+    sync_tab: "ซิงค์",
     health_tab: "ตั้งค่า",
     unlock_title: "ปลดล็อก",
-    create_zk_title: "สร้างบัญชี",
     unlock_btn: "ปลดล็อก",
     unlocking_btn: "กำลังปลดล็อก…",
     verifying_btn: "กำลังตรวจสอบ…",
@@ -440,14 +478,13 @@ const EXT_I18N = {
     new_vault_item: "เพิ่มรายการในคลัง",
     edit_vault_item: "แก้ไขรายการในคลัง",
     save: "บันทึก",
-    save_sync: "บันทึกและซิงค์",
+    save_sync: "บันทึก",
     saving: "กำลังบันทึก…",
     save_failed_retry: "บันทึกไม่สำเร็จ ({err}) ข้อมูลที่แก้ไขยังคงอยู่ กรุณาลองใหม่",
-    saved_synced: "บันทึกและซิงค์ขึ้นคลาวด์แล้ว!",
-    delete_item: "ลบรายการ",
+    saved_synced: "บันทึกแล้ว",
     confirm_delete_twice: "คลิกอีกครั้งเพื่อยืนยันการลบ",
     deleting: "กำลังลบ…",
-    deleted_synced: "ลบรายการและซิงค์แล้ว!",
+    deleted_synced: "ย้ายไปถังขยะแล้ว",
     rec_section_title: "กุญแจกู้คืนบัญชี & รหัสสำรอง 2FA",
     rec_key_label: "กุญแจกู้คืนบัญชี (Recovery Key)",
     enroll_key: "สร้าง Recovery Key",
@@ -478,10 +515,7 @@ const EXT_I18N = {
     cat_note: "บันทึก",
     cat_fav: "ติดดาว",
     site_not_approved: "รายการนี้ไม่ได้รับอนุญาตสำหรับเว็บไซต์ที่กำลังเปิดอยู่",
-    reused_title: "รหัสผ่านซ้ำกับบัญชีอื่น",
-    passkey_title: "ใช้พาสคีย์",
     fill_title: "กรอกข้อมูลลงในหน้าเว็บ",
-    copy_note_title: "คัดลอกบันทึก",
     copy_pw_title: "คัดลอกรหัสผ่าน",
     edit_item_title: "แก้ไขรายการ",
     no_value_copy: "ไม่มี{label}ให้คัดลอก",
@@ -513,34 +547,15 @@ const EXT_I18N = {
     err_invalid_url: "URL ไม่ถูกต้อง",
     gen_thai_pw_toast: "สุ่มรหัสผ่านช่วยจำภาษาไทยแล้ว!",
     sync_card_title: "ซิงค์ข้อมูลขึ้นคลาวด์อัตโนมัติ",
-    sync_checking_sub: "กำลังตรวจสอบสถานะคลาวด์…",
-    sync_checking_badge: "กำลังตรวจสอบ",
-    sync_target_label: "ปลายทางคลาวด์:",
-    sync_last_label: "ซิงค์ล่าสุด:",
-    sync_auto_push_label: "ส่งขึ้นอัตโนมัติเมื่อบันทึก:",
-    sync_auto_pull_label: "ดึงอัตโนมัติเมื่อเปิด:",
-    sync_enabled_auto: "เปิดใช้งาน (อัตโนมัติ)",
-    sync_push_btn: "ส่งข้อมูลขึ้นคลาวด์",
-    sync_pull_btn: "ดึงข้อมูลจากคลาวด์",
-    sync_pushing: "กำลังส่งขึ้นคลาวด์…",
-    sync_pulling: "กำลังดึงข้อมูล…",
-    sync_pushed_toast: "ส่งคลังข้อมูลขึ้นคลาวด์แล้ว!",
-    sync_pushed_detail: "ส่งขึ้นคลาวด์สำเร็จ ({ts})",
-    sync_push_failed: "ส่งขึ้นคลาวด์ไม่สำเร็จ: {err}",
-    sync_pulled_toast: "ดึงข้อมูลแล้ว: อัปเดต {count} รายการ!",
-    sync_pulled_detail: "ดึงข้อมูลสำเร็จ (อัปเดต {count} รายการ) ซิงค์ล่าสุด: {ts}",
-    sync_pull_failed: "ดึงข้อมูลไม่สำเร็จ: {err}",
+    sync_target_label: "เก็บที่",
+    sync_last_label: "ซิงค์ล่าสุด",
+    sync_push_btn: "ส่งขึ้นคลาวด์",
+    sync_pull_btn: "รับจากคลาวด์",
+    sync_pushing: "กำลังส่ง…",
+    sync_pulling: "กำลังรับ…",
+    sync_pushed_toast: "ส่งขึ้นคลาวด์แล้ว",
+    sync_pulled_toast: "รับ {count} รายการแล้ว",
     sync_connected_badge: "เชื่อมต่อแล้ว ({provider})",
-    sync_active_provider: "ผู้ให้บริการคลาวด์: {provider}",
-    sync_just_now: "เมื่อสักครู่",
-    sync_offline_badge: "ออฟไลน์ / ในเครื่อง",
-    sync_provider_offline: "ผู้ให้บริการ: {provider} (ตั้งค่าในเว็บแอป)",
-    sync_local_only: "ในเครื่องเท่านั้น",
-    sync_local: "ในเครื่อง",
-    sync_ready: "พร้อมใช้งาน",
-    sync_local_enc: "เปิดใช้งานการเข้ารหัสในเครื่อง",
-    sync_multi_cloud_badge: "เชื่อมต่อแล้ว (Multi-Cloud)",
-    sync_multi_cloud_sub: "เชื่อมต่อ: Google Drive / GitHub / GitLab",
     vault_locked_toast: "ล็อกคลังแล้ว",
     err_pw_missing: "ไม่พบรหัสผ่านหลัก กรุณาปลดล็อกใหม่อีกครั้ง",
     err_enter_backup: "กรุณากรอกรหัสสำรอง 2FA ที่ยังไม่เคยใช้งาน",
@@ -584,7 +599,7 @@ const EXT_I18N = {
     metric_total: "รายการทั้งหมด",
     metric_2fa: "เปิดใช้ 2FA",
     metric_passkeys: "พาสคีย์",
-    metric_weak: "รหัสอ่อน / ซ้ำ",
+    metric_weak: "รหัสอ่อนหรือซ้ำ",
     settings_server_title: "การเชื่อมต่อเซิร์ฟเวอร์",
     settings_server_url: "URL เซิร์ฟเวอร์คลัง",
     settings_save: "บันทึก",
@@ -648,7 +663,72 @@ const EXT_I18N = {
     never_save_empty: "ไม่มีเว็บไซต์ที่ถูกละเว้น",
     never_save_remove: "ลบ",
     never_save_removed_toast: "ลบเว็บไซต์ที่ละเว้นแล้ว",
-    never_save_cleared_toast: "ล้างรายการเว็บไซต์ที่ละเว้นทั้งหมดแล้ว"
+    never_save_cleared_toast: "ล้างรายการเว็บไซต์ที่ละเว้นทั้งหมดแล้ว",
+    sync_state_disconnected: "ยังไม่เชื่อมต่อ",
+    sync_state_syncing: "กำลังซิงค์…",
+    sync_state_conflict: "ต้องเลือกเวอร์ชัน",
+    sync_state_error: "ซิงค์ไม่สำเร็จ",
+    sync_state_behind: "บนคลาวด์มีเวอร์ชันใหม่กว่า",
+    sync_state_synced: "ซิงค์แล้ว",
+    sync_state_pending: "ยังไม่ได้ส่ง",
+    sync_mode_auto: "ทุกครั้งที่บันทึก",
+    sync_mode_periodic: "ตามรอบเวลา",
+    sync_mode_manual: "เฉพาะเมื่อกดส่ง",
+    sync_err_auth_failed: "GitHub ไม่ยอมรับการเข้าสู่ระบบนี้แล้ว ให้เชื่อมต่ออีกครั้ง",
+    sync_err_rate_limited: "GitHub ขอให้รอ ระบบจะลองใหม่ให้",
+    sync_err_repo_missing: "ไม่พบ repository บน GitHub ให้เชื่อมต่ออีกครั้ง",
+    sync_err_remote_foreign: "ไฟล์บน GitHub เป็นของบัญชีอื่น ไม่มีการเปลี่ยนแปลงใด ๆ",
+    sync_err_remote_invalid: "ไฟล์บน GitHub เสียหายหรือไม่ใช่คลังของ Au1Password คลังนี้ไม่ถูกเปลี่ยน",
+    sync_err_remote_unreadable: "เปิดไฟล์บน GitHub ด้วยกุญแจของคลังนี้ไม่ได้ คลังนี้ไม่ถูกเปลี่ยน",
+    sync_err_remote_unavailable: "GitHub ขัดข้อง ระบบจะลองใหม่ให้",
+    sync_err_remote_unreachable: "ติดต่อ GitHub ไม่ได้ ระบบจะลองใหม่ให้",
+    gen_thai_help: "จำง่าย แต่สร้างจากวันและเวลาปัจจุบัน จึงเดาง่ายกว่า บัญชีสำคัญควรใช้แบบสุ่ม",
+    gen_day: "วัน",
+    gen_date: "วันที่",
+    gen_month: "เดือน",
+    gen_year: "ปี พ.ศ.",
+    gen_color: "สีประจำวัน",
+    gen_hour: "เวลา",
+    gen_length: "ความยาว",
+    theme_label: "ธีม",
+    theme_light: "สว่าง",
+    sync_err_other: "ซิงค์ครั้งล่าสุดไม่สำเร็จ",
+    sync_help_disconnected: "คลังนี้อยู่บนเซิร์ฟเวอร์เท่านั้น เชื่อมต่อ GitHub ได้ในเว็บ",
+    sync_help_pending: "การแก้ไขล่าสุดยังไม่อยู่บนคลาวด์",
+    sync_help_behind: "กดรับเพื่อดูการแก้ไขที่นี่",
+    sync_help_conflict: "คลังนี้และบนคลาวด์ต่างมีการแก้ไข เปิดเว็บเพื่อรวมทั้งสองเวอร์ชัน",
+    sync_help_synced: "บนคลาวด์เป็นเวอร์ชันล่าสุดแล้ว",
+    sync_help_syncing: "กำลังส่งหรือรับการแก้ไข",
+    sync_mode_label: "ส่งเมื่อใด",
+    sync_never: "ยังไม่เคย",
+    sync_open_center: "เปิดเว็บ Au1Password",
+    sync_not_done: "ยังไม่สำเร็จ ดูสาเหตุที่สถานะด้านบน",
+    gen_mode_thai: "จำง่ายภาษาไทย",
+    gen_mode_std: "แบบสุ่ม",
+    gen_mode_pin: "PIN",
+    gen_thai_random: "ใช้วันที่แบบสุ่ม",
+    gen_again: "สร้างใหม่",
+    gen_use: "ใช้ในรายการใหม่",
+    gen_note_thai: "เดาง่าย",
+    gen_note_std: "อักขระแบบสุ่ม {count} ตัว",
+    gen_note_pin: "ตัวเลขแบบสุ่ม {count} หลัก",
+    switch_language: "เปลี่ยนภาษา",
+    language_label: "ภาษา",
+    settings_display_title: "การแสดงผล",
+    theme_system: "ตามอุปกรณ์",
+    theme_dark: "มืด",
+    switch_account: "เปลี่ยนบัญชี",
+    confirm_master_ph: "กรอกรหัสผ่านหลักอีกครั้ง",
+    new_master_ph: "รหัสผ่านหลักใหม่ (อย่างน้อย 12 ตัวอักษร)",
+    rec_new_key_title: "Recovery Key ใหม่ (แสดงเพียงครั้งเดียว)",
+    rec_need_both: "กรอกชื่อผู้ใช้และ Recovery Key",
+    bak_stage_title: "บันทึกรหัสเหล่านี้ตอนนี้ เพราะจะแสดงเพียงครั้งเดียว",
+    bak_verify_ph: "วางรหัสหนึ่งรหัสเพื่อเปิดใช้",
+    back: "กลับ",
+    show_hide: "แสดงหรือซ่อน",
+    untitled: "ไม่มีชื่อ",
+    no_username: "ไม่มีชื่อผู้ใช้",
+    site_none: "ไม่ได้เปิดเว็บไซต์"
   }
 };
 
@@ -661,13 +741,20 @@ function extT(key, vars = {}) {
   return s;
 }
 
+const icon = (name) => `<svg class="icon"><use href="#i-${name}"/></svg>`;
+
 function applyPopupI18n() {
   if (document.documentElement) document.documentElement.lang = currentPopupLang;
+  document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = extT(el.dataset.i18n); });
+  document.querySelectorAll("[data-i18n-label]").forEach(el => { el.ariaLabel = extT(el.dataset.i18nLabel); });
+  document.querySelectorAll("[data-i18n-placeholder]").forEach(el => { el.placeholder = extT(el.dataset.i18nPlaceholder); });
   const setTxt = (id, key) => { const el = document.getElementById(id); if (el) el.textContent = extT(key); };
+  setTxt("unlockHeading", authMode === "register" ? "create_btn" : "unlock_title");
+  if (!currentHost) setTxt("activeSiteHost", "site_none");
   const langBtn = document.getElementById("btnPopupLangToggle");
-  if (langBtn) langBtn.textContent = currentPopupLang.toUpperCase();
+  if (langBtn) langBtn.textContent = currentPopupLang === "th" ? "EN" : "ไทย";
   const lockedLangBtn = document.getElementById("btnLockedLangToggle");
-  if (lockedLangBtn) lockedLangBtn.textContent = currentPopupLang === "th" ? "EN / ไทย" : "TH / EN";
+  if (lockedLangBtn) lockedLangBtn.textContent = currentPopupLang === "th" ? "English" : "ไทย";
   const langSel = document.getElementById("settingLangSelect");
   if (langSel) langSel.value = currentPopupLang;
   const searchEl = document.getElementById("searchInput");
@@ -710,27 +797,16 @@ function applyPopupI18n() {
   if (drawerTopSave && !isSaving) drawerTopSave.textContent = extT("save");
 
   setTxt("matchedSiteTitle", "suggested_site");
-  const catMap = { all: "cat_all", login: "cat_login", passkey: "cat_passkey", totp: "cat_totp", card: "cat_card", note: "cat_note" };
+  const catMap = { all: "cat_all", login: "cat_login", passkey: "cat_passkey", totp: "cat_totp", card: "cat_card", note: "cat_note", fav: "cat_fav" };
   document.querySelectorAll("#categoryPills .pill-btn").forEach(btn => {
-    const cat = btn.dataset.category;
-    if (catMap[cat]) {
-      btn.textContent = extT(catMap[cat]);
-    } else if (cat === "fav") {
-      btn.innerHTML = `<svg width="11" height="11" viewBox="0 0 24 24" fill="#eab308" stroke="#eab308" style="vertical-align:-1px; margin-right:4px;"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>${escapeHtml(extT("cat_fav"))}`;
-    }
+    btn.textContent = extT(catMap[btn.dataset.category]);
   });
 
   setTxt("syncCardTitle", "sync_card_title");
   setTxt("syncMetaTargetLabel", "sync_target_label");
   setTxt("syncMetaLastLabel", "sync_last_label");
-  setTxt("syncMetaPushLabel", "sync_auto_push_label");
-  setTxt("syncMetaPullLabel", "sync_auto_pull_label");
-  setTxt("syncAutoPushVal", "sync_enabled_auto");
-  setTxt("syncAutoPullVal", "sync_enabled_auto");
-  const syncPushSpan = document.querySelector("#btnSyncPush span");
-  if (syncPushSpan) syncPushSpan.textContent = extT("sync_push_btn");
-  const syncPullSpan = document.querySelector("#btnSyncPull span");
-  if (syncPullSpan) syncPullSpan.textContent = extT("sync_pull_btn");
+  setTxt("btnSyncPush", "sync_push_btn");
+  setTxt("btnSyncPull", "sync_pull_btn");
 
   setTxt("settingsHealthTitle", "settings_health_title");
   setTxt("metricTotalLabel", "metric_total");
@@ -845,10 +921,8 @@ function applyPopupI18n() {
   setTxt("editFolderLabel", "drawer_folder");
   setTxt("editStarredText", "drawer_starred");
   setTxt("editNotesLabel", "drawer_notes");
-  const drawerSaveSpan = document.querySelector("#btnDrawerSave span");
-  if (drawerSaveSpan && !isSaving) drawerSaveSpan.textContent = extT("save_sync");
-  const drawerDelSpan = document.querySelector("#btnDrawerDelete span");
-  if (drawerDelSpan) drawerDelSpan.textContent = extT("drawer_delete");
+  if (!isSaving) setTxt("btnDrawerSave", "save_sync");
+  setTxt("btnDrawerDelete", "drawer_delete");
 
   const badge = document.getElementById("vaultStatusBadge");
   if (badge) badge.textContent = popupVaultLocked ? extT("locked") : extT("unlocked");
@@ -984,12 +1058,12 @@ function generateThaiMnemonicCode(addSuffix = false, randomize = false) {
   let code = `${dayAbbr}${dateStr}${monthAbbr}${yearBE}${colorStr}${hourStr}`;
   if (addSuffix) code += "#";
   const breakdown = [
-    { lbl: "วัน", val: `${dayAbbr} (${THAI_DAY_FULL[dayOfWeek]})` },
-    { lbl: "วันที่", val: dateStr },
-    { lbl: "เดือน", val: `${monthAbbr} (${THAI_MONTH_FULL[monthIndex]})` },
-    { lbl: "ปี พ.ศ.", val: `${yearBE} (25${yearBE})` },
-    { lbl: "สีประจำวัน", val: colorStr },
-    { lbl: "เวลา/ชม.", val: `${hourStr}:00` }
+    { lbl: "gen_day", val: `${dayAbbr} (${THAI_DAY_FULL[dayOfWeek]})` },
+    { lbl: "gen_date", val: dateStr },
+    { lbl: "gen_month", val: `${monthAbbr} (${THAI_MONTH_FULL[monthIndex]})` },
+    { lbl: "gen_year", val: `${yearBE} (25${yearBE})` },
+    { lbl: "gen_color", val: colorStr },
+    { lbl: "gen_hour", val: `${hourStr}:00` }
   ];
   return { code, breakdown };
 }
@@ -1271,8 +1345,8 @@ async function createItemCard(it, isSuggested = false, reusedSet = null) {
         <div class="totp-row">
           <span class="totp-code">${dispCode}</span>
           <span class="totp-timer">${secondsLeft}s</span>
-          <button type="button" class="btn-sm btn-toggle-totp" style="margin-left: auto;">${escapeHtml(extT(isRevealed ? "mask" : "reveal"))}</button>
-          <button type="button" class="btn-sm btn-copy-totp">${escapeHtml(extT("copy_otp"))}</button>
+          <button type="button" class="btn-secondary btn-toggle-totp">${escapeHtml(extT(isRevealed ? "mask" : "reveal"))}</button>
+          <button type="button" class="btn-secondary btn-copy-totp">${escapeHtml(extT("copy_otp"))}</button>
         </div>
       `;
     }
@@ -1280,71 +1354,44 @@ async function createItemCard(it, isSuggested = false, reusedSet = null) {
 
   let sub = it.username || it.user || it.rpId || "";
   if (it.type === "note") {
-    sub = it.notes ? (it.notes.slice(0, 32) + (it.notes.length > 32 ? "…" : "")) : "Secure Note";
+    sub = it.notes ? (it.notes.slice(0, 32) + (it.notes.length > 32 ? "…" : "")) : extT("type_note");
   } else if (it.type === "card") {
-    sub = it.cardNumber ? ("•••• " + it.cardNumber.slice(-4)) : "Payment Card";
+    sub = it.cardNumber ? ("•••• " + it.cardNumber.slice(-4)) : extT("type_card");
   } else if (!sub) {
-    sub = "No username";
+    sub = extT("no_username");
   }
 
-  const favStar = it.favorite ? `<svg width="11" height="11" viewBox="0 0 24 24" fill="#eab308" stroke="#eab308" style="vertical-align:-1px; margin-right:4px;"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>` : "";
-
-  // Category Icon SVG
-  let iconSvg = `<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>`;
-  if (it.type === "passkey") {
-    iconSvg = `<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><circle cx="12" cy="11" r="3"/>`;
-  } else if (it.type === "totp") {
-    iconSvg = `<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>`;
-  } else if (it.type === "card") {
-    iconSvg = `<rect x="1" y="4" width="22" height="16" rx="2" ry="2"/><line x1="1" y1="10" x2="23" y2="10"/>`;
-  } else if (it.type === "note") {
-    iconSvg = `<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>`;
-  }
-
+  const favStar = it.favorite ? icon("star") : "";
+  const typeIcon = { passkey: "passkey", totp: "clock", card: "card", note: "note" }[it.type] || "lock";
   const isReused = it.password && reusedSet && reusedSet.has(it.password);
-  const reusedBadge = isReused ? `<span style="display:inline-flex; align-items:center; gap:2px; color:#f59e0b; font-size:10px; background:rgba(245,158,11,0.15); padding:1px 5px; border-radius:3px; margin-left:4px;" title="${escapeHtml(extT("reused_title"))}"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>${escapeHtml(extT("reused"))}</span>` : "";
+  const reusedText = isReused ? `<span class="item-reused">${escapeHtml(extT("reused"))}</span> · ` : "";
 
-  // Action buttons
   let actionButtonsHtml = "";
   if (it.type === "note") {
     actionButtonsHtml = `
-      <button class="btn-sm btn-copy-note" title="${escapeHtml(extT("copy_note_title"))}">
-        <span class="btn-text">${escapeHtml(extT("copy_note"))}</span>
-      </button>
+      <button type="button" class="btn-secondary btn-copy-note">${escapeHtml(extT("copy_note"))}</button>
     `;
   } else if (it.type === "passkey") {
     actionButtonsHtml = `
-      <button class="btn-sm btn-fill" title="${escapeHtml(extT("passkey_title"))}">
-        <span class="btn-text">${escapeHtml(extT("passkey"))}</span>
-      </button>
+      <button type="button" class="btn-secondary btn-fill">${escapeHtml(extT("passkey"))}</button>
     `;
   } else {
     actionButtonsHtml = `
-      <button class="btn-sm btn-fill" title="${escapeHtml(extT("fill_title"))}" aria-label="${escapeHtml(extT("fill"))}">
-        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>
-        <span class="btn-text">${escapeHtml(extT("fill"))}</span>
-      </button>
-      <button class="btn-sm btn-copy-pass" title="${escapeHtml(extT("copy_pw_title"))}" aria-label="${escapeHtml(extT("copy_pw_title"))}">
-        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-        <span class="btn-text">${escapeHtml(extT("copy"))}</span>
-      </button>
+      <button type="button" class="btn-primary btn-fill" title="${escapeHtml(extT("fill_title"))}">${escapeHtml(extT("fill"))}</button>
+      <button type="button" class="btn-icon btn-copy-pass" title="${escapeHtml(extT("copy_pw_title"))}" aria-label="${escapeHtml(extT("copy_pw_title"))}">${icon("copy")}</button>
     `;
   }
 
   card.innerHTML = `
     <div class="item-top-row">
-      <div class="item-type-avatar">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">${iconSvg}</svg>
-      </div>
+      ${icon(typeIcon)}
       <div class="item-info">
-        <div class="item-title">${favStar}${escapeHtml(it.title || "Untitled")}${reusedBadge}</div>
-        <div class="item-sub">${escapeHtml(sub)}</div>
+        <div class="item-title">${favStar}${escapeHtml(it.title || extT("untitled"))}</div>
+        <div class="item-sub">${reusedText}${escapeHtml(sub)}</div>
       </div>
       <div class="item-actions">
         ${actionButtonsHtml}
-        <button class="btn-sm btn-edit-item" title="${escapeHtml(extT("edit_item_title"))}" aria-label="${escapeHtml(extT("edit_item_title"))}">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
-        </button>
+        <button type="button" class="btn-icon btn-edit-item" title="${escapeHtml(extT("edit_item_title"))}" aria-label="${escapeHtml(extT("edit_item_title"))}">${icon("edit")}</button>
       </div>
     </div>
     ${totpHtml}
@@ -1534,28 +1581,23 @@ async function renderAllItems(query = "") {
     const hasAnyActive = allItems.some(it => !it.trashed && !it.archived);
     const hasFilter = Boolean(q) || activeCategory !== "all";
     const emptyEl = document.createElement("div");
-    emptyEl.style.textAlign = "center";
-    emptyEl.style.color = "var(--muted)";
-    emptyEl.style.padding = "24px 10px";
-    emptyEl.style.fontSize = "12px";
+    emptyEl.className = "empty-state";
 
     if (!hasAnyActive && !q && activeCategory === "all") {
       emptyEl.dataset.emptyState = "empty-vault";
-      emptyEl.innerHTML = `<div style="font-weight:700;color:#fff;margin-bottom:4px;">${escapeHtml(extT("empty_vault_title"))}</div><div style="font-size:11px;margin-bottom:10px;">${escapeHtml(extT("empty_vault_body"))}</div>`;
+      emptyEl.innerHTML = `<div class="empty-title">${escapeHtml(extT("empty_vault_title"))}</div><div>${escapeHtml(extT("empty_vault_body"))}</div>`;
       const addBtn = document.createElement("button");
       addBtn.type = "button";
-      addBtn.className = "btn-sm btn-primary";
-      addBtn.style.margin = "0 auto";
+      addBtn.className = "btn-primary";
       addBtn.textContent = extT("empty_add_first");
       addBtn.addEventListener("click", () => openItemEditor(null));
       emptyEl.appendChild(addBtn);
     } else if (hasFilter) {
       emptyEl.dataset.emptyState = "no-results";
-      emptyEl.innerHTML = `<div style="font-weight:700;color:#fff;margin-bottom:4px;">${escapeHtml(extT("empty_search_title"))}</div><div style="font-size:11px;margin-bottom:10px;">${escapeHtml(extT("empty_search_body"))}</div>`;
+      emptyEl.innerHTML = `<div class="empty-title">${escapeHtml(extT("empty_search_title"))}</div><div>${escapeHtml(extT("empty_search_body"))}</div>`;
       const clrBtn = document.createElement("button");
       clrBtn.type = "button";
-      clrBtn.className = "btn-sm btn-secondary";
-      clrBtn.style.margin = "0 auto";
+      clrBtn.className = "btn-secondary";
       clrBtn.textContent = extT("clear_filters");
       clrBtn.addEventListener("click", () => {
         const sInp = document.getElementById("searchInput");
@@ -1657,10 +1699,7 @@ function resetDeleteBtnState() {
   if (btn) {
     delete btn.dataset.confirming;
     btn.disabled = false;
-    btn.textContent = extT("delete_item");
-    btn.style.background = "";
-    btn.style.color = "";
-    btn.style.borderColor = "";
+    btn.textContent = extT("drawer_delete");
   }
   if (deleteConfirmTimer) {
     clearTimeout(deleteConfirmTimer);
@@ -1762,7 +1801,7 @@ function handleSaveItem(e) {
   const isPreview = isPreviewMode();
 
   const restoreSaveButtons = () => {
-    btnSave.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg> ${escapeHtml(extT("save_sync"))}`;
+    btnSave.textContent = extT("save_sync");
     btnSave.disabled = false;
     if (btnSaveTop) { btnSaveTop.textContent = extT("save"); btnSaveTop.disabled = false; }
     isSaving = false;
@@ -1810,9 +1849,6 @@ function handleDeleteItem() {
   if (!btn.dataset.confirming) {
     btn.dataset.confirming = "true";
     btn.textContent = extT("confirm_delete_twice");
-    btn.style.background = "rgba(239, 68, 68, 0.2)";
-    btn.style.color = "#ef4444";
-    btn.style.borderColor = "#ef4444";
     if (deleteConfirmTimer) clearTimeout(deleteConfirmTimer);
     deleteConfirmTimer = setTimeout(resetDeleteBtnState, 3500);
     return;
@@ -1864,11 +1900,10 @@ function refreshGenOutput(randomize = false) {
     thaiBreakdown.innerHTML = res.breakdown.map(b => `
       <div class="breakdown-chip">
         <span class="breakdown-chip-val">${b.val}</span>
-        <span class="breakdown-chip-lbl">${b.lbl}</span>
+        <span class="breakdown-chip-lbl">${escapeHtml(extT(b.lbl))}</span>
       </div>
     `).join("");
-    strengthText.textContent = "Chrono-Mnemonic (Thai Pattern)";
-    strengthText.style.color = "var(--amber)";
+    strengthText.textContent = extT("gen_note_thai");
   } else if (genCurrentMode === "std") {
     const len = parseInt(document.getElementById("stdLengthSlider").value, 10);
     const u = document.getElementById("chkUpper").checked;
@@ -1876,142 +1911,86 @@ function refreshGenOutput(randomize = false) {
     const n = document.getElementById("chkNumbers").checked;
     const s = document.getElementById("chkSymbols").checked;
     outputEl.value = generateStandardPassword(len, u, l, n, s);
-    strengthText.textContent = len >= 16 ? "Very Strong (256-bit entropy)" : "Good";
-    strengthText.style.color = "var(--accent)";
+    strengthText.textContent = extT("gen_note_std", { count: len });
   } else if (genCurrentMode === "pin") {
     const len = parseInt(document.getElementById("pinLengthSlider").value, 10);
     outputEl.value = generatePin(len);
-    strengthText.textContent = `Numeric PIN (${len} digits)`;
-    strengthText.style.color = "var(--primary)";
+    strengthText.textContent = extT("gen_note_pin", { count: len });
   }
 }
 
-// SYNC STATUS & CONTROLS (Multi-Cloud: Google Drive, GitHub, GitLab, SafeHost)
-function loadSyncStatus(autoPullIfConfigured = false) {
-  const badge = document.getElementById("syncStatusBadge");
-  const subtitle = document.getElementById("syncStatusSubtitle");
-  const timestampEl = document.getElementById("syncLastTimestamp");
-  const targetFolderEl = document.getElementById("syncTargetFolder");
-  const headerIndicator = document.getElementById("headerSyncIndicator");
+// SYNC TAB
+const SYNC_LOOK = { synced: ["online", "unlocked"], syncing: ["busy", ""], pending: ["busy", ""], behind: ["busy", ""], conflict: ["warn", "warn"], error: ["error", "error"], disconnected: ["", ""] };
 
-  if (window.chrome?.runtime?.sendMessage) {
-    chrome.runtime.sendMessage({ action: "getSyncStatus" }, (res) => {
-      if (res && res.success && res.data) {
-        const d = res.data;
-        const activeProvider = d.active_provider || "gdrive";
-        const providerData = (d.providers && d.providers[activeProvider]) ? d.providers[activeProvider] : d;
-        const providerName = providerData?.name || (activeProvider.toUpperCase());
+let receivedOnOpen = false;
 
-        if (providerData?.connected) {
-          badge.textContent = extT("sync_connected_badge", { provider: providerName });
-          badge.className = "badge unlocked";
-          subtitle.textContent = extT("sync_active_provider", { provider: providerName });
-          timestampEl.textContent = providerData.last_sync || extT("sync_just_now");
-          if (targetFolderEl) targetFolderEl.textContent = providerData.target_folder || providerData.repo || providerData.project_id || providerData.endpoint_url || "Cloud";
-          if (headerIndicator) {
-            const dot = headerIndicator.querySelector(".dot");
-            const syncTxt = headerIndicator.querySelector(".sync-text");
-            if (dot) dot.className = "dot online";
-            if (syncTxt) syncTxt.textContent = extT("sync_tab");
-          }
+function showSyncStatus(status) {
+  const target = status.providers?.[status.active_provider] || {};
+  const state = status.state || (target.connected ? "" : "disconnected");
+  const [dot, badge] = SYNC_LOOK[state] || ["online", "unlocked"];
+  const setText = (id, text) => { document.getElementById(id).textContent = text; };
+  const name = state ? extT(`sync_state_${state}`) : extT("sync_connected_badge", { provider: target.name || "" });
 
-          if (autoPullIfConfigured && !window._hasAutoPulled) {
-            window._hasAutoPulled = true;
-            triggerSyncPull(true);
-          }
-        } else {
-          badge.textContent = extT("sync_offline_badge");
-          badge.className = "badge";
-          subtitle.textContent = extT("sync_provider_offline", { provider: providerName });
-          timestampEl.textContent = providerData?.last_sync || extT("sync_local_only");
-          if (headerIndicator) {
-            const dot = headerIndicator.querySelector(".dot");
-            const syncTxt = headerIndicator.querySelector(".sync-text");
-            if (dot) dot.className = "dot";
-            if (syncTxt) syncTxt.textContent = extT("sync_local");
-          }
-        }
-      } else {
-        if (badge) {
-          badge.textContent = extT("sync_ready");
-          badge.className = "badge";
-        }
-        if (subtitle) subtitle.textContent = extT("sync_local_enc");
-      }
-    });
-  } else {
-    badge.textContent = extT("sync_multi_cloud_badge");
-    badge.className = "badge unlocked";
-    subtitle.textContent = extT("sync_multi_cloud_sub");
-    timestampEl.textContent = new Date().toLocaleString();
-  }
+  document.getElementById("headerSyncDot").className = `dot ${dot}`;
+  setText("headerSyncText", name);
+  setText("syncStatusBadge", name);
+  document.getElementById("syncStatusBadge").className = `badge ${badge}`;
+
+  const failure = `sync_err_${status.last_error?.code}`;
+  const help = state === "error" ? (failure in EXT_I18N.en ? failure : "sync_err_other") : `sync_help_${state}`;
+  setText("syncStatusSubtitle", state ? extT(help) : "");
+  setText("syncTargetFolder", target.repo || target.project_id || target.endpoint_url || target.target_folder || "–");
+  setText("syncLastTimestamp", status.last_sync_at ? new Date(status.last_sync_at * 1000).toLocaleString(currentPopupLang === "th" ? "th-TH" : "en-GB", { dateStyle: "medium", timeStyle: "short" }) : target.last_sync || extT("sync_never"));
+  setText("syncModeVal", status.sync_mode ? extT(`sync_mode_${status.sync_mode}`) : "–");
+  document.getElementById("syncActionButtons").style.display = ["disconnected", "conflict"].includes(state) ? "none" : "flex";
+}
+
+function loadSyncStatus(receiveNewer = false) {
+  if (!window.chrome?.runtime?.sendMessage) return;
+  chrome.runtime.sendMessage({ action: "getSyncStatus" }, (res) => {
+    if (!res?.success || !res.data) return;
+    showSyncStatus(res.data);
+    if (receiveNewer && !receivedOnOpen && res.data.state === "behind" && res.data.sync_mode !== "manual") {
+      receivedOnOpen = true;
+      triggerSyncPull(true);
+    }
+  });
+}
+
+function showSyncFeedback(text, isError = false) {
+  const feedback = document.getElementById("syncFeedbackBox");
+  feedback.className = isError ? "notice error" : "notice ok";
+  feedback.style.display = "flex";
+  feedback.textContent = text;
 }
 
 function triggerSyncPush() {
   const btn = document.getElementById("btnSyncPush");
-  const feedback = document.getElementById("syncFeedbackBox");
   btn.textContent = extT("sync_pushing");
   btn.disabled = true;
-
-  if (window.chrome?.runtime?.sendMessage) {
-    chrome.runtime.sendMessage({ action: "syncPush" }, (res) => {
-      btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 11 12 6 7 11"/><line x1="12" y1="6" x2="12" y2="18"/></svg> <span>${escapeHtml(extT("sync_push_btn"))}</span>`;
-      btn.disabled = false;
-      if (res && res.success) {
-        showToast(extT("sync_pushed_toast"));
-        feedback.style.display = "block";
-        feedback.textContent = extT("sync_pushed_detail", { ts: res.data?.timestamp || extT("sync_just_now") });
-        loadSyncStatus();
-      } else {
-        showToast(extT("sync_push_failed", { err: res?.error || "Error" }));
-      }
-    });
-  } else {
-    setTimeout(() => {
-      btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 11 12 6 7 11"/><line x1="12" y1="6" x2="12" y2="18"/></svg> <span>${escapeHtml(extT("sync_push_btn"))}</span>`;
-      btn.disabled = false;
-      feedback.style.display = "block";
-      feedback.textContent = extT("sync_pushed_detail", { ts: new Date().toLocaleTimeString() });
-      showToast(extT("sync_pushed_toast"));
-    }, 500);
-  }
+  chrome.runtime.sendMessage({ action: "syncPush" }, (res) => {
+    btn.textContent = extT("sync_push_btn");
+    btn.disabled = false;
+    showSyncFeedback(extT(res?.success ? "sync_pushed_toast" : "sync_not_done"), !res?.success);
+    loadSyncStatus();
+  });
 }
 
 function triggerSyncPull(isSilent = false) {
   const btn = document.getElementById("btnSyncPull");
-  const feedback = document.getElementById("syncFeedbackBox");
-  if (!isSilent) {
-    btn.textContent = extT("sync_pulling");
-    btn.disabled = true;
-  }
-
-  if (window.chrome?.runtime?.sendMessage) {
-    chrome.runtime.sendMessage({ action: "syncPull" }, (res) => {
-      if (!isSilent) {
-        btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="7 13 12 18 17 13"/><line x1="12" y1="18" x2="12" y2="6"/></svg> <span>${escapeHtml(extT("sync_pull_btn"))}</span>`;
-        btn.disabled = false;
-      }
-      if (res && res.success) {
-        const cnt = res.data?.item_count || 0;
-        if (!isSilent) showToast(extT("sync_pulled_toast", { count: cnt }));
-        feedback.style.display = "block";
-        feedback.textContent = extT("sync_pulled_detail", { count: cnt, ts: res.data?.timestamp || extT("sync_just_now") });
-        loadVaultData();
-      } else if (!isSilent) {
-        showToast(extT("sync_pull_failed", { err: res?.error || "Error" }));
-      }
-    });
-  } else {
-    setTimeout(() => {
-      if (!isSilent) {
-        btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="7 13 12 18 17 13"/><line x1="12" y1="18" x2="12" y2="6"/></svg> <span>${escapeHtml(extT("sync_pull_btn"))}</span>`;
-        btn.disabled = false;
-        feedback.style.display = "block";
-        feedback.textContent = extT("sync_pulled_detail", { count: allItems.length, ts: extT("sync_just_now") });
-        showToast(extT("sync_pulled_toast", { count: allItems.length }));
-      }
-    }, 500);
-  }
+  btn.textContent = extT("sync_pulling");
+  btn.disabled = true;
+  chrome.runtime.sendMessage({ action: "syncPull" }, (res) => {
+    btn.textContent = extT("sync_pull_btn");
+    btn.disabled = false;
+    if (res?.success) {
+      if (!isSilent) showSyncFeedback(extT("sync_pulled_toast", { count: res.data?.item_count || 0 }));
+      loadVaultData();
+    } else {
+      if (!isSilent) showSyncFeedback(extT("sync_not_done"), true);
+      loadSyncStatus();
+    }
+  });
 }
 
 // HEALTH METRICS & SETTINGS
@@ -2027,17 +2006,9 @@ function updateHealthMetrics() {
       passMap[it.password] = (passMap[it.password] || 0) + 1;
     }
   });
-  const reusedCount = valid.filter(it => it.password && passMap[it.password] > 1).length;
-  const weakCount = valid.filter(it => {
-    const p = it.password || "";
-    return p.length > 0 && p.length < 10;
-  }).length;
+  const atRisk = valid.filter(it => it.password && (it.password.length < 10 || passMap[it.password] > 1)).length;
 
-  const elWeak = document.getElementById("metricWeakCount");
-  if (elWeak) {
-    elWeak.textContent = `${reusedCount} R / ${weakCount} W`;
-    elWeak.title = `${reusedCount} accounts reuse passwords, ${weakCount} weak passwords`;
-  }
+  document.getElementById("metricWeakCount").textContent = atRisk;
 }
 
 // LOCK VAULT CONTROLLER & HANDLERS
@@ -2142,14 +2113,12 @@ function setPopupBootBanner(mode, msg = "") {
   }
   banner.style.display = "flex";
   if (mode === "error") {
-    banner.style.background = "rgba(244,63,94,0.12)";
-    banner.style.borderColor = "rgba(244,63,94,0.35)";
+    banner.className = "notice error";
     if (txt) txt.textContent = msg;
     if (retryBtn) { retryBtn.textContent = extT("retry"); retryBtn.style.display = "inline-flex"; }
     if (switchBtn) { switchBtn.textContent = extT("switch_server_btn"); switchBtn.style.display = "inline-flex"; }
   } else {
-    banner.style.background = "rgba(59,130,246,0.12)";
-    banner.style.borderColor = "rgba(59,130,246,0.3)";
+    banner.className = "notice";
     if (txt) txt.textContent = msg || extT("server_connecting");
     if (retryBtn) retryBtn.style.display = "none";
     if (switchBtn) switchBtn.style.display = "none";
@@ -2208,7 +2177,7 @@ function resetUnlockFormChrome() {
   const migrateRow = document.getElementById("popupMigrateLegacyRow");
   const btnUnlock = document.getElementById("btnPopupUnlock");
   const btnToggle = document.getElementById("btnToggleAuthMode");
-  if (heading) heading.innerHTML = `${escapeHtml(extT("unlock_title"))} <span style="color:#3B82F6;">Au1</span>Password`;
+  if (heading) heading.textContent = extT("unlock_title");
   if (confirmWrap) confirmWrap.style.display = "none";
   if (policyBox) policyBox.style.display = "none";
   if (regRecBox) regRecBox.style.display = "none";
@@ -2241,7 +2210,7 @@ function setAuthMode(mode) {
     const unlockForm = document.getElementById("popupUnlockForm");
     if (pinBox) pinBox.style.display = "none";
     if (unlockForm) unlockForm.style.display = "block";
-    if (heading) heading.innerHTML = `${escapeHtml(extT("create_zk_title"))} <span style="color:#3B82F6;">ZK</span> Account`;
+    if (heading) heading.textContent = extT("create_btn");
     if (subTitle) subTitle.textContent = extT("unlock_sub_register");
     if (confirmWrap) confirmWrap.style.display = "block";
     if (policyBox) policyBox.style.display = "block";
@@ -2489,7 +2458,7 @@ function renderNeverSaveOriginsList() {
     span.title = origin;
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "btn-sm btn-secondary btn-remove-suppressed";
+    btn.className = "btn-text-link";
     btn.textContent = extT("never_save_remove");
     btn.setAttribute("aria-label", `${extT("never_save_remove")} ${origin}`);
     btn.addEventListener("click", () => {
@@ -3150,16 +3119,12 @@ function renderPopupBackupCodesList() {
   if (!popupStagedBackup || !Array.isArray(popupStagedBackup.codes)) return;
   popupStagedBackup.codes.forEach((c, idx) => {
     const row = document.createElement("div");
-    row.style.display = "flex";
-    row.style.justifyContent = "space-between";
-    row.style.gap = "6px";
+    row.className = "backup-row";
     const span = document.createElement("span");
     span.textContent = `${idx + 1}. ${popupBackupRevealed ? c.codeString : "au1bc1_••••••••••••"}`;
     const cpBtn = document.createElement("button");
     cpBtn.type = "button";
-    cpBtn.className = "btn-sm btn-secondary";
-    cpBtn.style.fontSize = "9.5px";
-    cpBtn.style.padding = "1px 5px";
+    cpBtn.className = "btn-text-link";
     cpBtn.textContent = extT("copy");
     cpBtn.addEventListener("click", () => copyToClipboard(c.codeString, `Backup #${idx + 1}`));
     row.appendChild(span);
@@ -3383,6 +3348,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const handleLangFlip = () => setPopupLanguage(currentPopupLang === "en" ? "th" : "en");
   document.getElementById("btnPopupLangToggle")?.addEventListener("click", handleLangFlip);
   document.getElementById("btnLockedLangToggle")?.addEventListener("click", handleLangFlip);
+  document.getElementById("headerSyncIndicator")?.addEventListener("click", () => switchTab("sync"));
   document.getElementById("settingLangSelect")?.addEventListener("change", (e) => setPopupLanguage(e.target.value));
   document.getElementById("btnRetryPopupStatus")?.addEventListener("click", () => {
     setPopupBootBanner("connecting", extT("server_connecting"));
@@ -3469,7 +3435,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const rkey = (document.getElementById("popupRecKeyInput")?.value || "").trim();
     const btn = document.getElementById("btnPopupRecVerify");
     if (!uname || !rkey) {
-      if (errEl) { errEl.textContent = "Enter username and Recovery Key"; errEl.style.display = "block"; }
+      if (errEl) { errEl.textContent = extT("rec_need_both"); errEl.style.display = "block"; }
       return;
     }
     btn.disabled = true;
@@ -3669,6 +3635,8 @@ document.addEventListener("DOMContentLoaded", () => {
     if (lockedInp) lockedInp.value = sUrl;
     const linkApp = document.getElementById("linkOpenApp");
     if (linkApp && isSafeHttpUrl(sUrl)) linkApp.href = sUrl;
+    const linkSync = document.getElementById("linkSyncCenter");
+    if (linkSync && isSafeHttpUrl(sUrl)) linkSync.href = sUrl;
     const linkSettings = document.getElementById("linkOpenAppSettings");
     if (linkSettings && isSafeHttpUrl(sUrl)) linkSettings.href = sUrl;
     const migrateHref = buildMigrateLegacyUrl(sUrl);
@@ -4088,18 +4056,10 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   function applyActiveTabUrl(rawUrl) {
-    if (!rawUrl) {
-      document.getElementById("activeSiteHost").textContent = "Desktop";
-      return;
-    }
-    try {
-      currentFullUrl = rawUrl;
-      const u = new URL(rawUrl);
-      currentHost = u.hostname.toLowerCase();
-      document.getElementById("activeSiteHost").textContent = currentHost;
-    } catch (e) {
-      document.getElementById("activeSiteHost").textContent = "Local / System Page";
-    }
+    if (!isSafeHttpUrl(rawUrl)) return;
+    currentFullUrl = rawUrl;
+    currentHost = new URL(rawUrl).hostname.toLowerCase();
+    document.getElementById("activeSiteHost").textContent = currentHost;
   }
 
   // Query active tab URL & Host (supports ?from=dropdown&tabId= when opened in auxiliary popup window)
@@ -4108,11 +4068,7 @@ document.addEventListener("DOMContentLoaded", () => {
   if (fromDropdown && Number.isInteger(tabIdParam) && tabIdParam > 0 && window.chrome?.tabs?.get) {
     targetAutofillTabId = tabIdParam;
     chrome.tabs.get(tabIdParam, (tab) => {
-      if (!chrome.runtime?.lastError && tab?.url) {
-        applyActiveTabUrl(tab.url);
-      } else {
-        document.getElementById("activeSiteHost").textContent = "Local / System Page";
-      }
+      if (!chrome.runtime?.lastError) applyActiveTabUrl(tab?.url);
       loadVaultData();
     });
   } else if (window.chrome?.tabs?.query) {
