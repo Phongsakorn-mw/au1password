@@ -1578,7 +1578,7 @@ def _github_api(token: str, path: str, method: str = "GET", payload: dict = None
 
 def github_can_write(token: str, repo: str) -> bool:
     try:
-        return bool(json.loads(_github_api(token, f"/repos/{repo}")).get("permissions", {}).get("push"))
+        return bool((json.loads(_github_api(token, f"/repos/{repo}")).get("permissions") or {}).get("push"))
     except (OSError, ValueError, HTTPException):
         return False
 
@@ -2040,16 +2040,17 @@ def _paused_teams(username) -> int:
                             (username or "",)).fetchone()[0]
 
 
-def _resume_teams(username, token) -> None:
-    """Teams of this owner work again when this GitHub account can write to their repository."""
-    if not username:
+def _resume_teams(key) -> None:
+    """Teams of this account work again when its GitHub can write to their repository."""
+    username, token = key.partition(":")[2], sync_engine.settings(key)["github"].get("token")
+    if not username or not token:
         return
     with _sync_db() as conn:
         paused = conn.execute("SELECT org_id, github_repo FROM organizations WHERE LOWER(owner_username) = LOWER(?) AND github_repo <> '' AND github_token = ''",
                               (username,)).fetchall()
     writable = [org_id for org_id, repo in paused if github_can_write(token, repo)]
     with _db_lock, _sync_db() as conn:
-        if sync_engine.settings(account_key(username))["github"]["token"] == token:
+        if sync_engine.settings(key)["github"]["token"] == token:
             for org_id in writable:
                 conn.execute("UPDATE organizations SET github_token = ? WHERE org_id = ?", (token, org_id))
 
@@ -4267,6 +4268,8 @@ button{{font:inherit;font-weight:600;padding:10px 18px;border:0;border-radius:9p
         except ValueError as err:
             self._send_json({"error": str(err)}, 400, origin)
             return
+        if "github" in provider_changes:
+            _resume_teams(key)
         self._send_json({"success": True, "active_provider": settings["active_provider"], "message": "Cloud sync settings saved"}, 200, origin)
 
     def _handle_sync_get(self, path: str, origin) -> None:
@@ -4331,7 +4334,7 @@ button{{font:inherit;font-weight:600;padding:10px 18px;border:0;border-radius:9p
             elif path == "/api/sync/github/auth-url":
                 self._start_github_oauth(sess, key, req, origin)
             elif path == "/api/sync/github/create-repo":
-                self._connect_github_with_token(sess.get("username"), key, req, origin)
+                self._connect_github_with_token(key, req, origin)
             elif path == "/api/sync/test":
                 self._test_sync_provider(key, req, origin)
             else:
@@ -4427,17 +4430,18 @@ button{{font:inherit;font-weight:600;padding:10px 18px;border:0;border-radius:9p
             return
         self._send_json({"success": True, "provider": SYNC_PROVIDER_NAMES[provider], "message": message}, 200, origin)
 
-    def _connect_github_with_token(self, username, key: str, req: dict, origin) -> None:
+    def _connect_github_with_token(self, key: str, req: dict, origin) -> None:
         token = str(req.get("token", "")).strip()
-        if is_masked_or_empty_secret(token):
+        stored = is_masked_or_empty_secret(token)
+        if stored:
             token = sync_engine.settings(key)["github"].get("token", "")
         try:
             created = github_create_private_repo(token, str(req.get("repo_name", "")).strip())
         except Exception as e:
             self._send_json({"error": str(e)}, 400, origin)
             return
-        sync_engine.connect_github(key, token, created)
-        _resume_teams(username, token)
+        sync_engine.connect_github(key, token, created, token_was_stored=stored)
+        _resume_teams(key)
         self._send_json({
             "success": True,
             "repo": created["full_name"],
@@ -4549,7 +4553,7 @@ document.getElementById("go").onclick = async () => {{
             if not self._session_of(record["session_token"]).get("unlocked"):
                 raise ValueError("ออกจากระบบ Au1Password ไปแล้ว ให้เริ่มใหม่จาก Sync Center" if thai else "You signed out of Au1Password in the meantime. Start again from the Sync Center.")
             sync_engine.connect_github(record["account_key"], answer["access_token"], created)
-            _resume_teams(record["username"], answer["access_token"])
+            _resume_teams(record["account_key"])
         except Exception as e:
             return "เชื่อมต่อ GitHub ไม่สำเร็จ" if thai else "GitHub was not connected", str(e), False
         repo = created["full_name"]
@@ -5056,7 +5060,9 @@ document.getElementById("go").onclick = async () => {{
                     except Exception as e:
                         print(f"[Org] GitHub repo auto-create skipped, falling back to encrypted DB: {e}")
 
-            with get_db() as conn:
+            with _db_lock, get_db() as conn:
+                if gh_token and sync_engine.settings(account_key(username))["github"]["token"] != gh_token:
+                    gh_token = ""
                 conn.execute(
                     """
                     INSERT INTO organizations (org_id, name, owner_username, github_repo, github_branch, github_token, vault_etag, created_at, updated_at)

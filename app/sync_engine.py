@@ -145,12 +145,12 @@ class SyncEngine:
 
     def update_settings(self, key, change):
         """Apply change(settings) atomically. Raising inside `change` stores nothing."""
-        before = self.settings(key)
         if key == LOCAL:
+            before = self.settings(key)
             self._update_local_settings(change)
         else:
             with self._db_lock:
-                settings = self.settings(key)
+                before, settings = self.settings(key), self.settings(key)
                 change(settings)
                 self._write_row(key, config_json=settings)
         settings = self.settings(key)
@@ -165,8 +165,10 @@ class SyncEngine:
         self.vault_changed(key)
         return settings
 
-    def connect_github(self, key, token, repository):
+    def connect_github(self, key, token, repository, *, token_was_stored=False):
         def change(settings):
+            if token_was_stored and settings["github"].get("token") != token:
+                raise SyncError("not_connected", "GitHub was disconnected in the meantime. Connect again.", 409)
             settings["active_provider"] = "github"
             settings.setdefault("github", {}).update(
                 enabled=True, target_type="repo", token=token, repo=repository["full_name"], branch=repository["default_branch"],
