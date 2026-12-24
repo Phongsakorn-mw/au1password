@@ -22,13 +22,14 @@ const QuickUnlock = (() => {
   }
 
   async function post(path, body = {}) {
+    const same = sessionGuard();
     let res;
     try {
       res = await fetch(path, { method: "POST", headers: getAuthHeaders(), body: JSON.stringify(body) });
     } catch (_) {
       throw new UnlockProblem("offline");
     }
-    const data = await res.json().catch(() => ({}));
+    const data = same(await res.json().catch(() => ({})));
     if (!res.ok) throw new UnlockProblem(data.code, { ...data, left: data.attempts_left, seconds: data.retry_after });
     return data;
   }
@@ -56,10 +57,10 @@ const QuickUnlock = (() => {
   const pinProof = async secret => encode(await derive(secret, "au1-pin-auth-v1"));
   const pinWrapKey = (secret, serverShare) => derive(join(secret, decode(serverShare)), "au1-pin-wrap-v1");
 
-  async function wrapVaultKey(wrapKey) {
+  async function wrapVaultKey(vaultKey, wrapKey) {
     const iv = Au1Crypto.randomBytes(12);
     const key = await crypto.subtle.importKey("raw", wrapKey, "AES-GCM", false, ["encrypt"]);
-    const sealed = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, Au1Crypto.base64ToBytes(activeVaultKeyB64));
+    const sealed = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, Au1Crypto.base64ToBytes(vaultKey));
     return encode(join(iv, new Uint8Array(sealed)));
   }
 
@@ -167,6 +168,7 @@ const QuickUnlock = (() => {
     try {
       await work();
     } catch (err) {
+      if (err instanceof SessionEnded) return;
       if (!(err instanceof UnlockProblem)) console.warn("Unlock:", err);
       showError(err instanceof UnlockProblem ? err.message : t("unlock_err_failed"), err.code);
     } finally {
@@ -299,25 +301,28 @@ const QuickUnlock = (() => {
   }
 
   async function enrollPin() {
-    const pin = checkedPin();
+    const same = sessionGuard(), vaultKey = activeVaultKeyB64, pin = checkedPin();
     const kept = {
       salt: encode(Au1Crypto.randomBytes(16)), secret: encode(Au1Crypto.randomBytes(32)), iterations: Au1Crypto.DEFAULT_KDF_ITERATIONS,
     };
     const [owner, secret] = await Promise.all([ownerProof(), pinSecret(pin, kept)]);
-    const enrolled = await post("/api/unlock/pin/enroll", { ...owner, pin_proof: await pinProof(secret), label: deviceLabel() });
-    const wrapped = await wrapVaultKey(await pinWrapKey(secret, enrolled.server_share));
+    const proof = same(await pinProof(secret));
+    const enrolled = await post("/api/unlock/pin/enroll", { ...owner, pin_proof: proof, label: deviceLabel() });
+    const wrapped = same(await wrapVaultKey(vaultKey, await pinWrapKey(secret, enrolled.server_share)));
     const replaced = readStore().accounts[activeAccountId]?.pin;
     remember(activeAccountId, currentUsername, { pin: { id: enrolled.id, ...kept, wrapped } });
     if (replaced) await post("/api/unlock/remove", { id: replaced.id }).catch(() => {});
   }
 
   async function enrollPasskey() {
-    const options = await post("/api/unlock/passkey/register-options", await ownerProof());
+    const same = sessionGuard(), vaultKey = activeVaultKeyB64;
+    const options = await post("/api/unlock/passkey/register-options", same(await ownerProof()));
     const { credential, secret } = await createPasskey(options);
+    const wrapped = same(await wrapVaultKey(vaultKey, await derive(secret, "au1-passkey-wrap-v1")));
     await post("/api/unlock/passkey/register", {
       challenge: options.challenge, credential_id: encode(credential.rawId), client_data: encode(credential.response.clientDataJSON),
       authenticator_data: encode(credential.response.getAuthenticatorData()), public_key: encode(credential.response.getPublicKey()),
-      wrapped_key: await wrapVaultKey(await derive(secret, "au1-passkey-wrap-v1")), label: deviceLabel(),
+      wrapped_key: wrapped, label: deviceLabel(),
     });
     remember(activeAccountId, currentUsername, { passkey: true });
   }

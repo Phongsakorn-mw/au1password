@@ -1384,6 +1384,7 @@
         <div class="button-row" id="syncActions" hidden>
           <button type="button" class="btn-primary" id="btnSyncPush" onclick="SyncCenter.push()" data-i18n="sync_push_cloud_btn"></button>
           <button type="button" class="btn-secondary" id="btnSyncPull" onclick="SyncCenter.pull()" data-i18n="sync_pull_cloud_btn"></button>
+          <button type="button" class="btn-secondary" id="btnSyncReplace" onclick="SyncCenter.answerConflict('local')" data-i18n="sync_replace_cloud_btn" hidden></button>
         </div>
       </section>
 
@@ -4302,6 +4303,7 @@
       sync_err_remote_unreachable: "GitHub cannot be reached. It will be tried again.",
       sync_err_merge_unavailable: "This session cannot merge. Choose one of the two versions.",
       sync_err_version_missing: "That version is no longer kept.",
+      sync_err_version_unreadable: "That version is damaged and cannot be opened. This vault was not changed.",
       sync_err_token_missing: "Paste a GitHub token.",
       sync_err_other_password: "That vault could not be opened. Check the password.",
       rename: "Rename",
@@ -4350,6 +4352,7 @@
       downloaded: "Downloaded {name}",
       sync_push_cloud_btn: "Send to cloud",
       sync_pull_cloud_btn: "Receive from cloud",
+      sync_replace_cloud_btn: "Replace that file with this vault",
       sync_local_count: "Items in this vault: {count}",
       detail_empty: "Choose an item to see it here."
     },
@@ -4861,6 +4864,7 @@
       sync_err_remote_unreachable: "ติดต่อ GitHub ไม่ได้ ระบบจะลองใหม่ให้",
       sync_err_merge_unavailable: "เซสชันนี้รวมเวอร์ชันไม่ได้ ให้เลือกเวอร์ชันใดเวอร์ชันหนึ่ง",
       sync_err_version_missing: "ไม่มีเวอร์ชันนั้นแล้ว",
+      sync_err_version_unreadable: "เวอร์ชันนั้นเสียหายและเปิดไม่ได้ คลังนี้ไม่ถูกเปลี่ยน",
       sync_err_token_missing: "วาง GitHub token",
       sync_err_other_password: "เปิดคลังนั้นไม่ได้ ตรวจสอบรหัสผ่านอีกครั้ง",
       rename: "เปลี่ยนชื่อ",
@@ -4909,6 +4913,7 @@
       downloaded: "ดาวน์โหลด {name} แล้ว",
       sync_push_cloud_btn: "ส่งขึ้นคลาวด์",
       sync_pull_cloud_btn: "รับจากคลาวด์",
+      sync_replace_cloud_btn: "แทนที่ไฟล์นั้นด้วยคลังนี้",
       sync_local_count: "รายการในคลังนี้: {count}",
       detail_empty: "เลือกรายการเพื่อดูรายละเอียดที่นี่"
     }
@@ -5682,6 +5687,11 @@
     if (el) el.classList.add("active");
     closeSidebarDrawer();
     renderVaultItems();
+  }
+
+  function showAllItems() {
+    document.getElementById("vaultSearchInput").value = "";
+    filterCategory("all", document.querySelector('.nav-item[onclick*="filterCategory(\'all\'"]'));
   }
 
   function getFilteredItems(query = "") {
@@ -7091,8 +7101,16 @@
     vaultItems = [];
     userFolders = ["Personal", "Work", "Finance", "Social"];
     activeItemId = null;
+    editingItem = null;
+    modalCurrentAttachments = [];
+    parsedImportItems = [];
+    parsedGoogleAuthAccounts = [];
     detailCopyEntries = [];
     selectedItemIds.clear();
+    userOrganizations = [];
+    activeOrg = activeOrgKey = activeOrgKeyRaw = null;
+    activeOrgSharedItems = [];
+    activeOrgVaultEtag = "";
     sessionStorage.removeItem("au1_session_token");
     sessionStorage.removeItem("au1_account_id");
     sessionStorage.removeItem("au1_vault_key_b64");
@@ -7102,18 +7120,41 @@
     }
   }
 
-  function lockDueToKeyRotation() {
-    clearClientVaultSession();
+  class SessionEnded extends Error {}
+
+  /** Work that one session started must not go on in the next one, which can be someone else's. Returns a check that throws then. */
+  function sessionGuard() {
+    const token = activeSessionToken;
+    return value => {
+      if (token !== activeSessionToken) throw new SessionEnded("The session that started this has ended");
+      return value;
+    };
+  }
+
+  window.addEventListener("unhandledrejection", e => e.reason instanceof SessionEnded && e.preventDefault());
+
+  const FILLED_FROM_VAULT = "#sidebarOrgsList, #manageFoldersList, #healthIssuesList, #modalUrlsList, #modalCustomFieldsList, #modalAttachmentsList, "
+    + "#importEncFileSummary, #importPreviewDetails, #sendFileNameDisplay, #sendQrCodeBox, #genModalResult, "
+    + "#orgWsTitle, #orgWsStorageBadge, #orgItemsList, #orgFilesList, #orgMembersList";
+
+  /** Lock the page and take everything of this vault off it: the next person here can be someone else. */
+  function leaveVault(message, options) {
+    clearClientVaultSession(options);
     setVaultLockedState(true);
     renderUserBadge();
     updateBadges();
-    renderFoldersList();
-    renderVaultItems("");
-    const detailPane = document.getElementById("itemDetailPane");
-    if (detailPane) {
-      detailPane.innerHTML = emptyState("", t("detail_empty"));
+    document.getElementById("itemDetailPane").innerHTML = emptyState("", t("detail_empty"));
+    for (const part of document.querySelectorAll(FILLED_FROM_VAULT)) part.replaceChildren();
+    for (const field of document.querySelectorAll(":is(.app-window, .modal-overlay:not(#unlockModal)) :is(input, textarea)")) {
+      if (["text", "search", "password", "url", "email", "textarea"].includes(field.type)) field.value = field.defaultValue;
     }
-    showToast(t("key_changed_elsewhere"));
+    showAllItems();
+    renderFoldersList();
+    showToast(message);
+  }
+
+  function lockDueToKeyRotation() {
+    leaveVault(t("key_changed_elsewhere"));
   }
 
   function extractVaultExtraProps(vaultObj) {
@@ -7208,13 +7249,13 @@
 
   /** Save the edit on the screen. If that fails, take back what changed since `before`, and only that. */
   async function saveEdit(before) {
-    const edited = buildVaultSnapshot();
+    const edited = buildVaultSnapshot(), token = activeSessionToken;
     if (await saveVaultItems()) return true;
-    if (activeSessionToken) showVault(VaultMerge.mergeVaults({ base: edited, mine: buildVaultSnapshot(), theirs: before, copyOf: conflictCopy }).vault);
+    if (token && token === activeSessionToken) showVault(VaultMerge.mergeVaults({ base: edited, mine: buildVaultSnapshot(), theirs: before, copyOf: conflictCopy }).vault);
     return false;
   }
 
-  async function _performSaveVaultItems() {
+  async function _performSaveVaultItems(same) {
     const urlParams = new URLSearchParams(window.location.search);
     if (urlParams.get("preview") === "1" || urlParams.get("test") === "1") {
       return true;
@@ -7234,17 +7275,17 @@
           salt_base64: Au1Crypto.bytesToBase64(Au1Crypto.randomBytes(32)),
           iterations: Au1Crypto.DEFAULT_KDF_ITERATIONS
         };
-        const newEnvelope = await Au1Crypto.encryptVaultEnvelope(buildVaultSnapshot(), activeVaultKey, kdfParams);
+        const newEnvelope = same(await Au1Crypto.encryptVaultEnvelope(buildVaultSnapshot(), activeVaultKey, kdfParams));
         const putPayload = { envelope: newEnvelope };
         if (activeVaultEtag) {
           putPayload.expected_etag = activeVaultEtag;
         }
 
-        const res = await fetch("/api/vault/blob", {
+        const res = same(await fetch("/api/vault/blob", {
           method: "PUT",
           headers: getAuthHeaders(),
           body: JSON.stringify(putPayload)
-        });
+        }));
         if (res.status === 401) {
           lastVaultSaveError = currentLang === "th" ? "เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง" : "Session expired. Please sign in again.";
           handleSessionUnauthorized();
@@ -7256,13 +7297,13 @@
             showToast(lastVaultSaveError);
             return false;
           }
-          const getRes = await fetch("/api/vault/blob", { headers: getAuthHeaders() });
+          const getRes = same(await fetch("/api/vault/blob", { headers: getAuthHeaders() }));
           if (getRes.status === 401) {
             lastVaultSaveError = currentLang === "th" ? "เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง" : "Session expired. Please sign in again.";
             handleSessionUnauthorized();
             return false;
           }
-          const remoteData = await getRes.json().catch(() => ({}));
+          const remoteData = same(await getRes.json().catch(() => ({})));
           if (!getRes.ok || !remoteData.envelope) {
             lastVaultSaveError = remoteData.error || "Failed to fetch latest vault during conflict merge";
             showToast(lastVaultSaveError);
@@ -7279,14 +7320,16 @@
             remote = await Au1Crypto.decryptVaultEnvelope(remoteData.envelope, activeVaultKey);
           } catch (_) {
             lastVaultSaveError = currentLang === "th" ? "คีย์เข้ารหัสไม่ตรงกับข้อมูลล่าสุด" : "Vault decryption failed against remote envelope.";
+            same();
             lockDueToKeyRotation();
             return false;
           }
+          same();
           adoptVault({ vault: remote.vault, envelope: remoteData.envelope, etag: remoteData.etag || null, saved: saved.vault });
           continue;
         }
 
-        const data = await res.json().catch(() => ({}));
+        const data = same(await res.json().catch(() => ({})));
         if (!res.ok || data.error) {
           const errMsg = data.error || `Save failed (HTTP ${res.status})`;
           lastVaultSaveError = currentLang === "th" ? `บันทึกไม่สำเร็จ: ${errMsg}` : `Error saving vault: ${errMsg}`;
@@ -7304,6 +7347,7 @@
       }
       return false;
     } catch (e) {
+      if (e instanceof SessionEnded) return false;
       console.error("Save error:", e);
       lastVaultSaveError = currentLang === "th" ? "ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ได้ กรุณาลองใหม่" : "Network error while saving vault. Please try again.";
       showToast(lastVaultSaveError);
@@ -7312,7 +7356,9 @@
   }
 
   function saveVaultItems() {
-    vaultSaveChain = vaultSaveChain.then(_performSaveVaultItems, _performSaveVaultItems);
+    const same = sessionGuard(), token = activeSessionToken;
+    const save = () => token === activeSessionToken && _performSaveVaultItems(same);
+    vaultSaveChain = vaultSaveChain.then(save, save);
     return vaultSaveChain;
   }
 
@@ -7321,6 +7367,7 @@
       handleSessionUnauthorized();
       return false;
     }
+    const token = activeSessionToken;
     try {
       const res = await fetch("/api/vault/blob", {
         headers: getAuthHeaders()
@@ -7335,7 +7382,7 @@
       }
       const decrypted = await Au1Crypto.decryptVaultEnvelope(data.envelope, passwordOrKey);
       commitUnlockedClientVault({
-        token: activeSessionToken,
+        token,
         accountId: accountIdOverride || activeAccountId,
         username: usernameOverride || currentUsername,
         vault: decrypted.vault,
@@ -7388,13 +7435,7 @@
   }
 
   function handleSessionUnauthorized() {
-    clearClientVaultSession();
-    setVaultLockedState(true);
-    renderUserBadge();
-    updateBadges();
-    renderFoldersList();
-    renderVaultItems();
-    showToast(currentLang === "th" ? "เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง" : "Session expired. Please sign in again.");
+    leaveVault(currentLang === "th" ? "เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง" : "Session expired. Please sign in again.");
   }
 
   function openSyncHub() {
@@ -7434,6 +7475,7 @@
 
   async function ensureUserSharingKeypair() {
     if (!activeSessionToken || !activeVaultKey) return null;
+    const same = sessionGuard();
     let kp = vaultExtraProps?._sharingKeypair;
     let createdNew = false;
     if (!kp || !kp.publicJwk || !kp.privateJwk) {
@@ -7443,7 +7485,7 @@
         ["deriveKey", "deriveBits"]
       );
       const publicJwk = await crypto.subtle.exportKey("jwk", pair.publicKey);
-      const privateJwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
+      const privateJwk = same(await crypto.subtle.exportKey("jwk", pair.privateKey));
       kp = { publicJwk, privateJwk };
       vaultExtraProps._sharingKeypair = kp;
       createdNew = true;
@@ -7455,9 +7497,8 @@
         body: JSON.stringify({ public_key_jwk: kp.publicJwk })
       });
     } catch (_) {}
-    if (createdNew && typeof _performSaveVaultItems === "function") {
-      await _performSaveVaultItems().catch(() => {});
-    }
+    same();
+    if (createdNew) await saveVaultItems();
     return kp;
   }
 
@@ -7551,10 +7592,11 @@
 
   async function loadOrganizationsList() {
     if (!activeSessionToken) return;
+    const same = sessionGuard();
     try {
       const res = await fetch("/api/orgs", { headers: getAuthHeaders() });
       if (!res.ok) return;
-      const data = await res.json();
+      const data = same(await res.json());
       userOrganizations = Array.isArray(data.organizations) ? data.organizations : [];
       renderSidebarOrganizations();
     } catch (_) {}
@@ -7637,10 +7679,11 @@
   async function openOrgWorkspace(orgId) {
     const org = userOrganizations.find((o) => o.org_id === orgId);
     if (!org) return;
+    const same = sessionGuard();
     try {
       const kp = await ensureUserSharingKeypair();
       if (!kp) throw new Error("Sharing keypair unavailable");
-      const unwrapped = await unwrapOrgKeyWithPrivateJwk(org.wrapped_org_key, kp.privateJwk);
+      const unwrapped = same(await unwrapOrgKeyWithPrivateJwk(org.wrapped_org_key, kp.privateJwk));
       activeOrg = org;
       activeOrgKey = unwrapped.aesKey;
       activeOrgKeyRaw = unwrapped.raw;
@@ -7662,12 +7705,14 @@
       openModal("orgWorkspaceModal");
       await Promise.all([loadOrgSharedVault(), loadOrgSharedFiles(), loadOrgMembers()]);
     } catch (e) {
+      if (e instanceof SessionEnded) return;
       showToast((currentLang === "th" ? "เปิดคีย์ของทีมไม่สำเร็จ: " : "Could not open the team key: ") + e.message, "error");
     }
   }
 
   async function loadOrgSharedVault() {
     if (!activeOrg || !activeOrgKey) return;
+    const same = sessionGuard();
     let problem = "org_load_failed";
     try {
       const res = await fetch(`/api/orgs/${encodeURIComponent(activeOrg.org_id)}/vault`, { headers: getAuthHeaders() });
@@ -7675,6 +7720,7 @@
       if (data.code === "team_paused") problem = "org_paused";
       if (!res.ok || !data.success) throw new Error(data.error);
       const shared = data.ciphertext ? JSON.parse(new TextDecoder().decode(await orgDecryptBytes(JSON.parse(data.ciphertext), activeOrgKey))) : {};
+      same();
       activeOrgVaultEtag = data.etag || "";
       activeOrgSharedItems = Array.isArray(shared.items) ? shared.items : [];
       renderOrgSharedItems();
@@ -7708,13 +7754,14 @@
       { id: "oi_" + Date.now(), title, url, username, password, shared_by: currentUsername, updated_at: Math.floor(Date.now() / 1000) },
       ...activeOrgSharedItems
     ];
-    const enc = await orgEncryptBytes(new TextEncoder().encode(JSON.stringify({ version: 1, items: nextItems })), activeOrgKey);
+    const same = sessionGuard();
+    const enc = same(await orgEncryptBytes(new TextEncoder().encode(JSON.stringify({ version: 1, items: nextItems })), activeOrgKey));
     const res = await fetch(`/api/orgs/${encodeURIComponent(activeOrg.org_id)}/vault`, {
       method: "PUT",
       headers: getAuthHeaders(),
       body: JSON.stringify({ ciphertext: JSON.stringify(enc), if_match: activeOrgVaultEtag || undefined })
     });
-    const data = await res.json();
+    const data = same(await res.json());
     if (!res.ok || !data.success) {
       showToast(data.error || "Failed to share item", "error");
       return;
@@ -7731,8 +7778,9 @@
 
   async function loadOrgSharedFiles() {
     if (!activeOrg || !activeOrgKey) return;
+    const same = sessionGuard();
     const res = await fetch(`/api/orgs/${encodeURIComponent(activeOrg.org_id)}/files`, { headers: getAuthHeaders() });
-    const data = await res.json();
+    const data = same(await res.json());
     const list = document.getElementById("orgFilesList");
     const files = Array.isArray(data.files) ? data.files : [];
     const manages = activeOrg.role === "owner" || activeOrg.role === "admin";
@@ -7746,6 +7794,7 @@
         ...(manages || mine ? [[t("delete"), () => orgDeleteFile(f.file_id), "btn-danger-text"]] : [])
       ]);
     }));
+    same();
     list.replaceChildren(...rows);
     if (!rows.length) list.innerHTML = emptyState(t("org_files_empty"));
   }
@@ -7760,13 +7809,14 @@
     }
     const btn = document.getElementById("btnOrgUploadFile");
     if (btn) btn.disabled = true;
+    const same = sessionGuard();
     try {
       const buf = new Uint8Array(await file.arrayBuffer());
       const encMeta = await orgEncryptBytes(
         new TextEncoder().encode(JSON.stringify({ name: file.name, mime: file.type || "application/octet-stream" })),
         activeOrgKey
       );
-      const encContent = await orgEncryptBytes(buf, activeOrgKey);
+      const encContent = same(await orgEncryptBytes(buf, activeOrgKey));
       const res = await fetch(`/api/orgs/${encodeURIComponent(activeOrg.org_id)}/files`, {
         method: "POST",
         headers: getAuthHeaders(),
@@ -7781,6 +7831,7 @@
       showToast(currentLang === "th" ? `อัปโหลดไฟล์ ${file.name} แล้ว` : `Uploaded ${file.name}`, "success");
       await loadOrgSharedFiles();
     } catch (e) {
+      if (e instanceof SessionEnded) return;
       showToast(e.message || "Upload failed", "error");
     } finally {
       inputEl.value = "";
@@ -7826,8 +7877,9 @@
 
   async function loadOrgMembers() {
     if (!activeOrg) return;
+    const same = sessionGuard();
     const res = await fetch(`/api/orgs/${encodeURIComponent(activeOrg.org_id)}/members`, { headers: getAuthHeaders() });
-    const data = await res.json();
+    const data = same(await res.json());
     const canManage = activeOrg.role === "owner" || activeOrg.role === "admin";
     document.getElementById("orgMembersList").replaceChildren(...(data.members || []).map(m => orgListRow(m.username, t(`org_role_${m.role}`),
       canManage && m.role !== "owner" ? [[t("remove"), () => orgRemoveMember(m.username), "btn-danger-text"]] : [])));
@@ -8076,6 +8128,7 @@
       if (btnLogout) btnLogout.style.display = "inline-flex";
     } else {
       if (badge) badge.style.display = "none";
+      if (nameEl) nameEl.textContent = "";
       if (btnLogout) btnLogout.style.display = "none";
     }
   }
@@ -9637,7 +9690,8 @@
       closeModal("twoFactorSetupModal");
       await check2faStatus();
       await refreshRecoveryAndBackupSettings();
-      showToast(currentLang === "th" ? "เปิดใช้งาน 2FA Authenticator สำเร็จแล้ว!" : "2FA Authenticator enabled successfully!");
+      showToast(currentLang === "th" ? "เปิด 2FA แล้ว อุปกรณ์อื่นถูกออกจากระบบ และต้องตั้ง PIN กับ passkey ใหม่"
+        : "2FA is on. Other devices were signed out, and PINs and passkeys must be set up again");
     } catch (ex) {
       if (errEl) {
         errEl.textContent = ex.message;
@@ -9694,15 +9748,9 @@
         headers: getAuthHeaders()
       });
     } catch (_) {}
-    clearClientVaultSession({ clearUsername: true });
     document.getElementById("authUsernameInput").value = "";
-    setVaultLockedState(true);
-    renderUserBadge();
-    updateBadges();
-    renderFoldersList();
-    renderVaultItems();
+    leaveVault(currentLang === "th" ? "ออกจากระบบแล้ว" : "Signed out", { clearUsername: true });
     switchAuthTab("login");
-    showToast(currentLang === "th" ? "ออกจากระบบแล้ว" : "Signed out");
   }
 
   async function lockVault() {
@@ -9710,13 +9758,7 @@
     try {
       await fetch("/api/vault/lock", { method: "POST", headers: getAuthHeaders() });
     } catch (_) {}
-    clearClientVaultSession();
-    setVaultLockedState(true);
-    renderUserBadge();
-    updateBadges();
-    renderFoldersList();
-    renderVaultItems();
-    showToast(t("vault_locked_toast"));
+    leaveVault(t("vault_locked_toast"));
   }
 
   // Strict Event Interception & Focus Trap while vault is locked (Prevents click/tap bleed-through on sticky/fixed elements)
@@ -10854,14 +10896,7 @@
         } else if (action === "empty-import") {
           openImportModal("auto");
         } else if (action === "empty-clear-filters") {
-          const searchEl = document.getElementById("vaultSearchInput");
-          if (searchEl) searchEl.value = "";
-          activeFolder = null;
-          activeCategory = "all";
-          document.querySelectorAll(".nav-item").forEach(i => i.classList.remove("active"));
-          const allItemNav = document.querySelector('.nav-item[onclick*="filterCategory(\'all\'"]');
-          if (allItemNav) allItemNav.classList.add("active");
-          renderVaultItems("");
+          showAllItems();
         }
       });
     }

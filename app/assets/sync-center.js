@@ -4,6 +4,7 @@ const SyncCenter = (() => {
 
   const FAST_POLL = 1000, SLOW_POLL = 60000, FAST_POLLS = 25;
   const RECONNECT = new Set(["auth_failed", "repo_missing"]);
+  const DAMAGED = new Set(["remote_invalid", "remote_unreadable"]);
   const NOTHING_TAKEN = new Set(["sync_toast_same", "sync_toast_kept", "sync_toast_kept_policy"]);
   const el = id => document.getElementById(id);
 
@@ -17,30 +18,33 @@ const SyncCenter = (() => {
   }
 
   async function api(method, path, body) {
-    const token = activeSessionToken;
+    const same = sessionGuard();
     let res;
     try {
       res = await fetch(path, { method, headers: getAuthHeaders(), body: body && JSON.stringify(body) });
     } catch (_) {
       throw new SyncProblem("offline", t("sync_err_offline"));
     }
-    const data = await res.json().catch(() => ({}));
-    if (token !== activeSessionToken) throw new SyncProblem("locked", "");
-    if (res.status === 401) {
-      handleSessionUnauthorized();
-      throw new SyncProblem("locked", "");
-    }
+    const data = same(await res.json().catch(() => ({})));
+    if (res.status === 401) handleSessionUnauthorized();
+    same();
     if (!res.ok) throw new SyncProblem(data.code, data.error || `HTTP ${res.status}`, data);
     return data;
   }
 
   const explain = problem => (I18N.en[`sync_err_${problem.code}`] ? t(`sync_err_${problem.code}`) : problem.message);
 
-  const openEnvelope = async (envelope, secret = activeVaultKey) => (await Au1Crypto.decryptVaultEnvelope(envelope, secret)).vault;
+  /** Null when the envelope does not open. */
+  async function openEnvelope(envelope, secret = activeVaultKey) {
+    const same = sessionGuard();
+    const opened = same(await Au1Crypto.decryptVaultEnvelope(envelope, secret).catch(() => null));
+    return opened && opened.vault;
+  }
 
   /** Run after the saves already queued, and before the next one. */
   function inSaveOrder(work) {
-    const result = vaultSaveChain.then(work, work);
+    const same = sessionGuard(), next = () => work(same());
+    const result = vaultSaveChain.then(next, next);
     vaultSaveChain = result.catch(() => false);
     return result;
   }
@@ -70,24 +74,23 @@ const SyncCenter = (() => {
   }
 
   async function receiveOnce(resolution) {
+    const same = sessionGuard();
     const pulled = await api("POST", "/api/sync/pull", { protocol: 2, resolution });
     if (pulled.status === "up_to_date") return "sync_toast_same";
     if (pulled.status !== "ready") return pulled.reason === "local_wins" ? "sync_toast_kept_policy" : "sync_toast_kept";
     if (pulled.expected_etag !== activeVaultEtag) await loadServerVersion();
 
     const saved = await openEnvelope(activeVaultEnvelope);
-    let vault, envelope = pulled.envelope;
-    try {
-      vault = await openEnvelope(envelope);
-    } catch (_) {
+    let envelope = pulled.envelope, vault = await openEnvelope(envelope);
+    if (!VaultMerge.isVault(vault)) {
       await api("POST", "/api/sync/unreadable", { revision: pulled.revision });
       throw new SyncProblem("stale_pull", t("sync_err_stale_pull"));
     }
     if (pulled.mode === "merge") {
-      const base = pulled.base && await openEnvelope(pulled.base).catch(() => null);
+      const base = pulled.base && await openEnvelope(pulled.base);
       const merged = VaultMerge.mergeVaults({ base, mine: buildVaultSnapshot(), theirs: vault, copyOf: conflictCopy });
       vault = { ...merged.vault, updated_at: Math.floor(Date.now() / 1000) };
-      envelope = await Au1Crypto.encryptVaultEnvelope(vault, activeVaultKey, activeVaultEnvelope.kdf);
+      envelope = same(await Au1Crypto.encryptVaultEnvelope(vault, activeVaultKey, activeVaultEnvelope.kdf));
       announceCopies(merged.copies);
     }
     const stored = await api("POST", "/api/sync/commit", { envelope, revision: pulled.revision, expected_etag: pulled.expected_etag });
@@ -97,8 +100,12 @@ const SyncCenter = (() => {
 
   async function loadServerVersion() {
     const saved = await openEnvelope(activeVaultEnvelope);
+    const same = sessionGuard();
     const { envelope, etag } = await api("GET", "/api/vault/blob");
-    adoptVault({ vault: await openEnvelope(envelope), envelope, etag, saved });
+    const vault = await openEnvelope(envelope);
+    if (!vault) lockDueToKeyRotation();
+    same();
+    adoptVault({ vault, envelope, etag, saved });
   }
 
   async function bringIn(vault) {
@@ -115,11 +122,11 @@ const SyncCenter = (() => {
   function run(work) {
     if (!activeSessionToken) return showToast(t("need_unlock_first"));
     const token = activeSessionToken;
-    queue = queue.then(() => token === activeSessionToken && perform(work));
+    queue = queue.then(() => token === activeSessionToken && perform(work, token));
     return queue;
   }
 
-  async function perform(work) {
+  async function perform(work, token) {
     const focused = document.activeElement;
     busy = true;
     say("");
@@ -131,8 +138,8 @@ const SyncCenter = (() => {
     } catch (err) {
       problem = err;
     }
+    if (token !== activeSessionToken) return;
     busy = false;
-    if (problem?.code === "locked") return;
     await refresh();
     if (document.activeElement === document.body) focused.focus();
     if (problem && problem.code !== "sync_conflict") {
@@ -193,15 +200,11 @@ const SyncCenter = (() => {
   const openOtherFile = event => {
     event.preventDefault();
     return run(async () => {
+      const password = el("syncOtherPassword").value;
+      el("syncOtherPassword").value = "";
       const { envelope } = await api("GET", "/api/sync/other-file");
-      let vault;
-      try {
-        vault = await openEnvelope(envelope, el("syncOtherPassword").value);
-      } catch (_) {
-        throw new SyncProblem("other_password", t("sync_err_other_password"));
-      } finally {
-        el("syncOtherPassword").value = "";
-      }
+      const vault = await openEnvelope(envelope, password);
+      if (!VaultMerge.isVault(vault)) throw new SyncProblem("other_password", t("sync_err_other_password"));
       const added = await bringIn(vault);
       el("syncOtherText").textContent = t("sync_other_done", { count: added });
       el("syncOtherForm").hidden = true;
@@ -209,10 +212,10 @@ const SyncCenter = (() => {
   };
 
   const useVersion = (action, id) => run(async () => {
-    if (action === "merge") {
-      const { envelope } = await api("GET", `/api/sync/snapshots/${encodeURIComponent(id)}`);
-      return bringIn(await openEnvelope(envelope));
-    }
+    const { envelope } = await api("GET", `/api/sync/snapshots/${encodeURIComponent(id)}`);
+    const vault = await openEnvelope(envelope);
+    if (!VaultMerge.isVault(vault)) throw new SyncProblem("version_unreadable", t("sync_err_version_unreadable"));
+    if (action === "merge") return bringIn(vault);
     await inSaveOrder(async () => {
       await api("POST", "/api/sync/snapshots/restore", { id, expected_etag: activeVaultEtag });
       await loadServerVersion();
@@ -230,7 +233,7 @@ const SyncCenter = (() => {
         showToast(t("sync_toast_connected"));
       }
     } catch (problem) {
-      if (problem.code === "locked") return;
+      if (problem instanceof SessionEnded) return;
       status = status && { ...status, state: "unknown" };
     }
     render();
@@ -266,11 +269,16 @@ const SyncCenter = (() => {
     status = null;
     waitingForGitHub = false;
     busy = false;
-    el("syncOtherPassword").value = "";
-    el("syncTokenInput").value = "";
+    queue = Promise.resolve();
     el("syncTokenForm").hidden = true;
     el("syncOtherForm").hidden = false;
+    el("syncOtherText").textContent = t("sync_other_body");
+    el("syncOpenGitHubLink").removeAttribute("href");
+    el("syncVersions").open = false;
+    for (const id of ["syncVersionsList", "syncConflictDevice", "syncConflictCloud", "syncNoticeText"]) el(id).replaceChildren();
     say("");
+    say("", "syncOtherError");
+    render();
   }
 
   function vaultSaved() {
@@ -315,6 +323,7 @@ const SyncCenter = (() => {
 
     el("syncHubLocalCount").textContent = t("sync_local_count", { count: vaultItems.length });
     el("syncActions").hidden = needsSignIn;
+    el("btnSyncReplace").hidden = !DAMAGED.has(status?.last_error?.code);
     el("btnSyncPush").className = state === "behind" ? "btn-secondary" : "btn-primary";
     el("btnSyncPull").className = state === "behind" ? "btn-primary" : "btn-secondary";
     for (const button of document.querySelectorAll("#syncHubModal .modal-body button")) button.disabled = busy;

@@ -1192,6 +1192,18 @@ def validate_cloud_envelope(env) -> dict:
         raise ValueError("The envelope has invalid numbers")
     return env
 
+def is_vault(vault) -> bool:
+    """A file can open with the right key and still hold no vault. Such a file must not replace one."""
+    folders = vault.get("folders") if isinstance(vault, dict) else None
+    return (isinstance(vault, dict) and isinstance(vault.get("items"), list) and all(isinstance(i, dict) for i in vault["items"])
+            and (folders is None or isinstance(folders, list) and all(isinstance(f, str) for f in folders)))
+
+def _has_another_key(envelope, stored) -> bool:
+    """A save that does so must name the version it replaces. Otherwise a mix-up of two vaults would go unnoticed."""
+    return any(envelope["kdf"][field] != stored["kdf"][field] for field in ("salt_base64", "iterations"))
+
+ANOTHER_KEY_ERROR = {"error": "This vault was locked with another key. Name the version it replaces.", "code": "another_key"}
+
 def _compute_envelope_etag(env_or_str) -> str:
     if isinstance(env_or_str, str):
         try:
@@ -2361,7 +2373,10 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         return bool(self._get_active_session().get("unlocked"))
 
     def _get_active_session(self) -> dict:
-        token = self._extract_token()
+        return self._session_of(self._extract_token())
+
+    @staticmethod
+    def _session_of(token) -> dict:
         if not token:
             return {}
         now = time.time()
@@ -2594,12 +2609,16 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                     elif expected_etag:
                         conflict_etag = ""
 
+                    another_key = bool(row[0]) and _has_another_key(envelope, json.loads(row[0]))
+                    if another_key and expected_etag is None:
+                        self._send_json(ANOTHER_KEY_ERROR, 409, origin)
+                        return
                     if conflict_etag is None:
                         conn.execute(
                             "UPDATE users SET salt = ?, envelope = ?, updated_at = ? WHERE LOWER(username) = LOWER(?)",
                             (envelope["kdf"]["salt_base64"], json.dumps(envelope), now, username)
                         )
-                        if row[0] and json.loads(row[0])["kdf"]["salt_base64"] != envelope["kdf"]["salt_base64"]:
+                        if another_key:
                             _forget_old_vault_key(conn, username)
                         conn.commit()
 
@@ -2630,6 +2649,9 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
                 server_etag = _compute_envelope_etag(cur_env)
                 if expected_etag is not None and not secrets.compare_digest(expected_etag.strip(), server_etag):
                     conflict_etag = server_etag
+                elif expected_etag is None and _has_another_key(envelope, cur_env):
+                    self._send_json(ANOTHER_KEY_ERROR, 409, origin)
+                    return
             elif expected_etag:
                 conflict_etag = ""
 
@@ -3465,12 +3487,15 @@ button{{font:inherit;font-weight:600;padding:10px 18px;border:0;border-radius:9p
             "expires_in": CHALLENGE_TTL_SECONDS,
         }, 200, origin)
 
-    def _purge_account_sessions(self, account_id, username):
+    def _purge_account_sessions(self, account_id, username, keep=None):
         with state_lock:
+            kept = active_sessions.get(keep) if keep else None
             for session_token, session in list(active_sessions.items()):
                 if session.get("account_id") == account_id or (username and session.get("username") == username):
                     active_sessions.pop(session_token, None)
             active_sessions.purge_account(account_id=account_id, username=username)
+            if kept:
+                active_sessions[keep] = kept
             for temp_token, session in list(temp_2fa_sessions.items()):
                 if session.get("account_id") == account_id or (username and session.get("username") == username):
                     temp_2fa_sessions.pop(temp_token, None)
@@ -4322,7 +4347,10 @@ button{{font:inherit;font-weight:600;padding:10px 18px;border:0;border-radius:9p
         opened = {}
 
         def check(envelope):
-            opened["vault"], _, _ = decrypt_vault(envelope, key=sess["derived_key"])
+            vault, _, _ = decrypt_vault(envelope, key=sess["derived_key"])
+            if not is_vault(vault):
+                raise ValueError("The file holds no vault")
+            opened["vault"] = vault
 
         res = sync_engine.pull(key, resolution, check)
         updated = res["status"] == "ready"
@@ -4425,6 +4453,7 @@ button{{font:inherit;font-weight:600;padding:10px 18px;border:0;border-radius:9p
                 "provider": "github",
                 "account_key": key,
                 "username": sess.get("username") or "",
+                "session_token": self._extract_token(),
                 "browser": browser,
                 "lang": "th" if req.get("lang") == "th" else "en",
                 "redirect_uri": callback_url,
@@ -4438,7 +4467,9 @@ button{{font:inherit;font-weight:600;padding:10px 18px;border:0;border-radius:9p
     def _github_oauth_state(self, state, take: bool):
         with state_lock:
             record = oauth_states.pop(state, None) if take else oauth_states.get(state)
-        return record if record and record.get("provider") == "github" and record["expires_at"] > time.time() else None
+        if not record or record.get("provider") != "github" or record["expires_at"] <= time.time():
+            return None
+        return record if self._session_of(record["session_token"]).get("unlocked") else None
 
     def _handle_github_callback(self, params: dict, origin) -> None:
         state, code = params.get("state", [""])[0], params.get("code", [""])[0]
@@ -4471,8 +4502,7 @@ document.getElementById("go").onclick = async () => {{
         title, text, result = self._finish_github_oauth(state, code)
         done = ""
         if result:
-            message = json.dumps({"type": "au1_github_oauth_success", **result}).replace("<", "\\u003c")
-            done = f"<script>new BroadcastChannel('au1_sync').postMessage({message}); setTimeout(() => window.close(), 800);</script>"
+            done = "<script>new BroadcastChannel('au1_sync').postMessage('connected'); setTimeout(() => window.close(), 800);</script>"
         self._send_html(title, text, 200 if result else 502, origin, done)
 
     def _confirm_github_oauth(self, req: dict, origin) -> None:
@@ -4497,6 +4527,8 @@ document.getElementById("go").onclick = async () => {{
             if not answer.get("access_token"):
                 raise ValueError(answer.get("error_description") or "GitHub did not return an access token")
             created = github_create_private_repo(answer["access_token"], record["repo_name"])
+            if not self._session_of(record["session_token"]).get("unlocked"):
+                raise ValueError("ออกจากระบบ Au1Password ไปแล้ว ให้เริ่มใหม่จาก Sync Center" if thai else "You signed out of Au1Password in the meantime. Start again from the Sync Center.")
             sync_engine.connect_github(record["account_key"], answer["access_token"], created)
             _resume_teams(record["username"], answer["access_token"], created["login"])
         except Exception as e:
@@ -4519,21 +4551,31 @@ document.getElementById("go").onclick = async () => {{
         init_db()
         return sess
 
-    def _confirm_owner(self, sess: dict, body: dict) -> None:
-        """Ask again for the master password proof, and for the second factor when the account has one."""
+    @staticmethod
+    def _owner_credentials(conn, account_id: str) -> tuple:
+        verifier, totp_secret, totp_enabled = conn.execute(
+            "SELECT auth_verifier, totp_secret, totp_enabled FROM users WHERE account_id = ?", (account_id,)).fetchone()
+        return verifier, totp_secret if totp_enabled else None
+
+    def _require_same_owner(self, conn, account_id: str, confirmed: tuple) -> None:
+        """Call in the transaction that adds a PIN or passkey: the password or 2FA may have changed since the owner was asked."""
+        if self._owner_credentials(conn, account_id) != confirmed:
+            raise UnlockError("challenge_expired", "The master password or 2FA changed in the meantime. Try again.", 409)
+
+    def _confirm_owner(self, sess: dict, body: dict) -> tuple:
+        """Ask again for the master password proof, and for the second factor when the account has one. Returns what was asked for."""
         login_key, totp_key = (f"{kind}:{sess['username'].lower()}" for kind in ("user", "2fa"))
         for key in (login_key, totp_key):
             wait = check_rate_limit(key)
             if wait:
                 raise UnlockError("rate_limited", f"Too many attempts. Try again in {wait}s.", 429, retry_after=wait)
         with get_db() as conn:
-            verifier, totp_secret, totp_enabled = conn.execute(
-                "SELECT auth_verifier, totp_secret, totp_enabled FROM users WHERE account_id = ?", (sess["account_id"],)).fetchone()
+            verifier, totp_secret = confirmed = self._owner_credentials(conn, sess["account_id"])
         proof = quick_unlock.decode(str(body.get("auth_proof") or "").replace("+", "-").replace("/", "_").rstrip("="), "auth_proof", 32)
         if not _verify_auth_proof(proof, verifier):
             record_failed_attempt(login_key)
             raise UnlockError("wrong_password", "The master password is not correct.", 403)
-        if totp_enabled and totp_secret:
+        if totp_secret:
             code = str(body.get("totp_code") or "").strip()
             if not code:
                 raise UnlockError("totp_required", "Enter the code from your authenticator app.", 403)
@@ -4542,6 +4584,7 @@ document.getElementById("go").onclick = async () => {{
                 raise UnlockError("wrong_totp", "The authenticator code is not correct.", 403)
             reset_rate_limit(totp_key)
         reset_rate_limit(login_key)
+        return confirmed
 
     def _passkey_site(self) -> tuple:
         """(relying party id, origin) of the page that talks to this request's host."""
@@ -4550,23 +4593,25 @@ document.getElementById("go").onclick = async () => {{
         return name, f"{scheme}://{self.headers.get('Host', '').strip().lower()}"
 
     @staticmethod
-    def _new_passkey_challenge(purpose: str, account_id=None) -> str:
+    def _new_passkey_challenge(purpose: str, account_id=None, confirmed=None) -> str:
         challenge, now = quick_unlock.encode(secrets.token_bytes(32)), time.time()
         with state_lock:
             for old in [k for k, v in passkey_challenges.items() if v["expires_at"] < now]:
                 del passkey_challenges[old]
             if len(passkey_challenges) >= 10_000:
                 raise UnlockError("busy", "Too many sign-ins at once. Try again shortly.", 503)
-            passkey_challenges[challenge] = {"purpose": purpose, "account_id": account_id, "expires_at": now + quick_unlock.CHALLENGE_SECONDS}
+            passkey_challenges[challenge] = {"purpose": purpose, "account_id": account_id, "confirmed": confirmed,
+                                             "expires_at": now + quick_unlock.CHALLENGE_SECONDS}
         return challenge
 
     @staticmethod
-    def _take_passkey_challenge(challenge, purpose: str, account_id=None) -> bytes:
+    def _take_passkey_challenge(challenge, purpose: str, account_id=None) -> tuple:
+        """Returns (challenge bytes, what the owner was asked for)."""
         with state_lock:
             record = passkey_challenges.pop(challenge, None) if isinstance(challenge, str) else None
         if not record or (record["purpose"], record["account_id"]) != (purpose, account_id) or record["expires_at"] < time.time():
             raise UnlockError("challenge_expired", "This passkey request has expired. Try again.", 409)
-        return quick_unlock.decode(challenge, "challenge")
+        return quick_unlock.decode(challenge, "challenge"), record["confirmed"]
 
     def _open_quick_session(self, account_id: str, method: str) -> dict:
         with get_db() as conn:
@@ -4595,7 +4640,7 @@ document.getElementById("go").onclick = async () => {{
             self._send_json({"challenge": self._new_passkey_challenge("unlock"), "rp_id": self._passkey_site()[0]}, 200, origin)
             return
         if path == "/api/unlock/passkey":
-            challenge = self._take_passkey_challenge(body.get("challenge"), "unlock")
+            challenge, _ = self._take_passkey_challenge(body.get("challenge"), "unlock")
             rp_id, page_origin = self._passkey_site()
             with _db_lock, get_db() as conn, _db_transaction(conn):
                 account_id, wrapped_key = quick_unlock.use_passkey(conn, body, challenge, page_origin, rp_id)
@@ -4607,22 +4652,24 @@ document.getElementById("go").onclick = async () => {{
             return
         account_id = sess["account_id"]
         if path == "/api/unlock/pin/enroll":
-            self._confirm_owner(sess, body)
+            confirmed = self._confirm_owner(sess, body)
             with _db_lock, get_db() as conn, _db_transaction(conn):
+                self._require_same_owner(conn, account_id, confirmed)
                 enrolled = quick_unlock.enroll_pin(conn, account_id, body.get("pin_proof"), body.get("label"))
             self._send_json({"success": True, **enrolled}, 200, origin)
         elif path == "/api/unlock/passkey/register-options":
-            self._confirm_owner(sess, body)
+            confirmed = self._confirm_owner(sess, body)
             with get_db() as conn:
                 existing = [m["id"] for m in quick_unlock.methods(conn, account_id) if m["kind"] == "passkey"]
             self._send_json({
-                "challenge": self._new_passkey_challenge("register", account_id), "rp_id": self._passkey_site()[0],
+                "challenge": self._new_passkey_challenge("register", account_id, confirmed), "rp_id": self._passkey_site()[0],
                 "user_id": quick_unlock.encode(uuid.UUID(account_id).bytes), "username": sess["username"], "existing": existing,
             }, 200, origin)
         elif path == "/api/unlock/passkey/register":
-            challenge = self._take_passkey_challenge(body.get("challenge"), "register", account_id)
+            challenge, confirmed = self._take_passkey_challenge(body.get("challenge"), "register", account_id)
             rp_id, page_origin = self._passkey_site()
             with _db_lock, get_db() as conn, _db_transaction(conn):
+                self._require_same_owner(conn, account_id, confirmed)
                 added = quick_unlock.register_passkey(conn, account_id, body, challenge, page_origin, rp_id)
             self._send_json({"success": True, **added}, 200, origin)
         elif path == "/api/unlock/remove":
@@ -7256,8 +7303,7 @@ document.getElementById("go").onclick = async () => {{
                     if sess.get("account_id"):
                         quick_unlock.remove_all(conn, sess["account_id"])
 
-            with state_lock:
-                temp_2fa_setups.pop(username, None)
+            self._purge_account_sessions(sess.get("account_id"), username, keep=self._extract_token())
 
             self._send_json({
                 "success": True,

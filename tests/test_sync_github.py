@@ -170,13 +170,13 @@ def s1_machine_vault_cannot_be_replaced_by_a_stranger():
     assert request(srv.url, "POST", "/api/vault/unlock", {"password": "owner password"})[0] == 200, "the owner cannot open the vault any more"
 
 
-def s1_a_vault_cannot_be_replaced_by_one_with_another_key():
-    """A page that mixes up two sessions sends alice's file with bob's sign-in. bob could never open it."""
+def s1_a_vault_with_another_key_needs_the_version_it_replaces():
+    """A client that mixes up two sessions sends alice's file with bob's sign-in. bob could never open it."""
     fresh_github()
     srv = server()
     alice, bob = Device(srv, "alice").register([item("a1", "Alice bank")]), Device(srv, "bob").register([item("b1", "Bob mail")])
     before = bob.blob()
-    for etag in ({"expected_etag": before["etag"]}, {}):
+    for etag in ({"expected_etag": alice.blob()["etag"]}, {}):
         st, res = bob.call("PUT", "/api/vault/blob", {"envelope": alice.blob()["envelope"], **etag})
         assert bob.blob() == before, f"bob's vault was replaced by alice's: {st}"
         assert st == 409, f"expected a rejection, got {st} {res}"
@@ -677,7 +677,7 @@ CHECKS = [
     ("S1 a lookalike user name is another account", s1_lookalike_name_is_another_account),
     ("S1 a visitor without an account gets no machine vault or token", s1_visitor_gets_no_machine_vault),
     ("S1 a stranger cannot replace the vault of this machine", s1_machine_vault_cannot_be_replaced_by_a_stranger),
-    ("S1 a vault cannot be replaced by one with another key", s1_a_vault_cannot_be_replaced_by_one_with_another_key),
+    ("S1 a vault with another key must name the version it replaces", s1_a_vault_with_another_key_needs_the_version_it_replaces),
     ("S1 disconnecting also ends the team's use of the token", s1_disconnect_also_ends_the_teams_use_of_the_token),
     ("S1 two accounts sharing one repository keep separate files", s1_shared_repo_keeps_two_files),
     ("S1 GitHub sign-in connects only the account that started it", s1_oauth_connects_only_the_account_that_started_it),

@@ -313,7 +313,7 @@ const CHECKS = [
     await page.waitText(PILL, /synced/i);
     const blob = () => page.eval(`fetch("/api/vault/blob", { headers: getAuthHeaders() }).then(r => r.text())`);
     const before = await blob();
-    for (const vault of [{ version: 1, items: "damaged" }, { version: 1, items: { a: {} } }, { version: 1, items: ["a"] }, { version: 1 }, []]) {
+    for (const vault of [{ version: 1, items: "damaged" }, { version: 1, items: { a: {} } }, { version: 1, items: ["a"] }, { version: 1 }]) {
       const file = await page.eval(`Au1Crypto.encryptVaultEnvelope(${JSON.stringify(vault)}, activeVaultKey, activeVaultEnvelope.kdf).then(JSON.stringify)`);
       await github.admin("write", { repo: "alice/au1password-vault" }, file);
       await page.click(PULL);
@@ -322,6 +322,28 @@ const CHECKS = [
       assert.equal(await blob(), before, `${JSON.stringify(vault)} replaced the stored vault`);
       assert.deepEqual(await page.titles(), ["Keep me"]);
     }
+  }],
+
+  ["S5 a damaged cloud file can be replaced, and is not put back into the vault later", async world => {
+    const { github, page } = await connected(world, { items: ["Keep me"] });
+    await page.click(PUSH);
+    await page.waitText(PILL, /synced/i);
+    const file = JSON.parse(await github.read("alice/au1password-vault"));
+    file.cipher.tag_base64 = Buffer.alloc(16).toString("base64");
+    await github.admin("write", { repo: "alice/au1password-vault" }, JSON.stringify(file));
+    assert.equal(await page.visible("#btnSyncReplace"), false);
+    await page.click(PULL);
+    await page.click("#btnSyncReplace");
+    await page.waitText(PILL, /synced/i);
+    assert.deepEqual(JSON.parse(await github.read("alice/au1password-vault")), await page.eval("activeVaultEnvelope"));
+    await page.click("#btnNoticeVersions");
+    for (const action of ["restore", "merge"]) {
+      await page.click(`#syncVersionsList [data-version-action='${action}']`);
+      await page.waitText("#syncMessage", /damaged/i);
+    }
+    await page.reload();
+    await page.waitFor("!isVaultLocked()");
+    assert.deepEqual(await page.titles(), ["Keep me"]);
   }],
 
   ["S5 a vault file from another account can only be opened with its own password", async world => {

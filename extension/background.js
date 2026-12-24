@@ -974,7 +974,11 @@ async function derivePinWrappingKey(pin, salt, usage) {
 }
 
 async function handleSetPinLock(request) {
-  await ensureUnlockedSession({ refreshTimer: false });
+  try {
+    await ensureUnlockedSession({ refreshTimer: false });
+  } catch (err) {
+    return { success: false, locked: true, error: err?.message || "Vault is locked" };
+  }
   const pin = request?.pin;
   if (typeof pin !== "string" || !PIN_PATTERN.test(pin)) {
     return { success: false, error: "invalid_pin_format" };
@@ -982,6 +986,15 @@ async function handleSetPinLock(request) {
   const { vaultKeyB64 } = await sessionGet(["vaultKeyB64"]);
   if (!vaultKeyB64) {
     return { success: false, error: "Vault is locked" };
+  }
+  // The server ends sign-ins from before 2FA was turned on. Such a session must not leave a PIN behind.
+  const answer = await fetchWithTimeout(`${await getServerUrl()}/api/vault/blob`, { headers: await getAuthHeaders() });
+  if (answer.status === 401) {
+    await clearSessionSecrets("session_expired", { clearPin: true });
+    return { success: false, locked: true, error: "Vault session expired. Please unlock again." };
+  }
+  if (!answer.ok) {
+    return { success: false, error: "The server could not confirm this session. Try again." };
   }
 
   const salt = crypto.getRandomValues(new Uint8Array(16));
@@ -2546,11 +2559,17 @@ async function fetchWithFallback(serverUrl, primaryPath, fallbackPath, options =
   return { res: fbRes, data: fbData };
 }
 
-// The server cannot open the vault, so this device proves that the cloud file opens before it replaces anything.
+function isVault(vault) {
+  const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
+  return isObject(vault) && Array.isArray(vault.items) && vault.items.every(isObject)
+    && (vault.folders == null || (Array.isArray(vault.folders) && vault.folders.every(name => typeof name === "string")));
+}
+
+// The server cannot open the vault, so this device proves that the cloud file holds one before it replaces anything.
 async function commitPulledVault(serverUrl, pulled) {
   const session = await ensureUnlockedSession({ refreshTimer: false });
   const { envelope, expected_etag, revision } = pulled;
-  const opens = await Au1Crypto.decryptVaultEnvelope(envelope, session.key).then(() => true, () => false);
+  const opens = await Au1Crypto.decryptVaultEnvelope(envelope, session.key).then(({ vault }) => isVault(vault), () => false);
   const res = await fetchWithTimeout(`${serverUrl}/api/sync/${opens ? "commit" : "unreadable"}`, {
     method: "POST",
     headers: { ...(await getAuthHeaders()), "Content-Type": "application/json" },

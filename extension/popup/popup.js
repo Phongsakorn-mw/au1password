@@ -1946,8 +1946,9 @@ function showSyncStatus(status) {
 
 function loadSyncStatus(receiveNewer = false) {
   if (!window.chrome?.runtime?.sendMessage) return;
+  const askedIn = vaultStateVersion;
   chrome.runtime.sendMessage({ action: "getSyncStatus" }, (res) => {
-    if (!res?.success || !res.data) return;
+    if (!res?.success || !res.data || askedIn !== vaultStateVersion) return;
     showSyncStatus(res.data);
     if (receiveNewer && !receivedOnOpen && res.data.state === "behind" && res.data.sync_mode !== "manual") {
       receivedOnOpen = true;
@@ -2605,6 +2606,8 @@ function setExtensionLockedState(locked) {
     popupSettingsRecKeyString = "";
     popupStagedBackup = null;
     popupBackupRevealed = false;
+    receivedOnOpen = false;
+    showSyncStatus({});
   }
 
   const badge = document.getElementById("vaultStatusBadge");
@@ -3877,6 +3880,11 @@ document.addEventListener("DOMContentLoaded", () => {
         btnSavePin.disabled = false;
         btnSavePin.textContent = extT("pin_save_btn");
         const runtimeErr = chrome.runtime.lastError;
+        if (res?.locked) {
+          showUnlockError(extT("err_session_expired"));
+          setExtensionLockedState(true);
+          return;
+        }
         if (runtimeErr || !res || !res.success) {
           showToast(res?.error || runtimeErr?.message || extT("settings_update_failed"), true);
           return;

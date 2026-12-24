@@ -63,5 +63,12 @@
     return { vault, copies };
   }
 
-  root.VaultMerge = { mergeVaults };
+  /** A file can open with the right key and still hold no vault. Such a file must not replace one. */
+  function isVault(vault) {
+    const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
+    return isObject(vault) && Array.isArray(vault.items) && vault.items.every(isObject)
+      && (vault.folders == null || (Array.isArray(vault.folders) && vault.folders.every(name => typeof name === "string")));
+  }
+
+  root.VaultMerge = { mergeVaults, isVault };
 })(typeof window === "undefined" ? globalThis : window);

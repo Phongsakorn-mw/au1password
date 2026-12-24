@@ -106,6 +106,11 @@ async function tour(world, page, github, show) {
     await page.click("#syncVersions summary");
     await page.waitVisible("[data-version-action]");
   });
+  await github.admin("write", { repo: REPO }, "not a vault");
+  await sync("sync-damaged-file", async () => {
+    await run("await SyncCenter.pull();");
+    await state("error");
+  });
   await github.admin("revoke-token", { login: "alice" });
   await sync("sync-error", async () => {
     await run(`await saveVaultItems(); await fetch("/api/sync/config", { method: "POST", headers: getAuthHeaders(), body: JSON.stringify({ sync_mode: "auto" }) });`);
@@ -153,7 +158,7 @@ for (const [size, box] of Object.entries(SIZES)) for (const lang of ["en", "th"]
         await page.eval("new Promise(done => requestAnimationFrame(() => setTimeout(done, 40)))");
         if (SHOTS) await page.screenshot(path.join(SHOTS, look, `${String(screens).padStart(2, "0")}-${name}.png`));
         for (const finding of await page.eval(`(${inspect})(${JSON.stringify(lang)}, ${JSON.stringify(OWN_TEXT)})`)) findings.push(`${name}: ${finding}`);
-        for (const problem of page.problems.splice(0)) if (!/status of 40[0-9]/.test(problem)) findings.push(`${name}: ${problem}`);
+        for (const problem of page.problems.splice(0)) if (!/status of (40[0-9]|422)/.test(problem)) findings.push(`${name}: ${problem}`);
         await close?.();
       } catch (err) {
         findings.push(`${name}: ${err.message}`);
