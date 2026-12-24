@@ -138,6 +138,7 @@ const CHECKS = [
     await page.click("#btnSaveItemModal");
     await page.waitFor("window.__holding", "the save to start");
     await page.eval("lockVault()");
+    await page.click("#tabAuthLogin");
     await page.signIn("bob");
     await page.release();
     await new Promise(r => setTimeout(r, 1500));
