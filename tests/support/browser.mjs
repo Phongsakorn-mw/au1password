@@ -399,6 +399,7 @@ export class Page {
   async connectGitHub(profile, github, login) {
     const question = await this.comeBackFromGitHub(profile, github, login);
     if (await question.visible("#go")) await question.click("#go");
+    await until(() => this.eval(`fetch("/api/sync/status", { headers: getAuthHeaders() }).then(r => r.json()).then(s => s.state !== "disconnected")`), "GitHub to be connected");
   }
 
   titles() { return this.eval("vaultItems.filter(i => !i.trashed).map(i => i.title).sort()"); }
