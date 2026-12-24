@@ -7133,7 +7133,7 @@
 
   window.addEventListener("unhandledrejection", e => e.reason instanceof SessionEnded && e.preventDefault());
 
-  const FILLED_FROM_VAULT = "#sidebarOrgsList, #manageFoldersList, #healthIssuesList, #modalUrlsList, #modalCustomFieldsList, #modalAttachmentsList, "
+  const FILLED_FROM_VAULT = "#sidebarOrgsList, #manageFoldersList, #healthIssuesList, #quickUnlockList, #modalUrlsList, #modalCustomFieldsList, #modalAttachmentsList, "
     + "#importEncFileSummary, #importPreviewDetails, #sendFileNameDisplay, #sendQrCodeBox, #genModalResult, "
     + "#orgWsTitle, #orgWsStorageBadge, #orgItemsList, #orgFilesList, #orgMembersList";
 
@@ -7367,11 +7367,11 @@
       handleSessionUnauthorized();
       return false;
     }
-    const token = activeSessionToken;
+    const token = activeSessionToken, same = sessionGuard();
     try {
-      const res = await fetch("/api/vault/blob", {
+      const res = same(await fetch("/api/vault/blob", {
         headers: getAuthHeaders()
-      });
+      }));
       if (res.status === 401) {
         handleSessionUnauthorized();
         return false;
@@ -7380,7 +7380,7 @@
       if (!res.ok || !data.envelope) {
         throw new Error(data.error || "Failed to load encrypted vault blob");
       }
-      const decrypted = await Au1Crypto.decryptVaultEnvelope(data.envelope, passwordOrKey);
+      const decrypted = same(await Au1Crypto.decryptVaultEnvelope(data.envelope, passwordOrKey));
       commitUnlockedClientVault({
         token,
         accountId: accountIdOverride || activeAccountId,
@@ -7401,6 +7401,7 @@
       ensureUserSharingKeypair().then(() => loadOrganizationsList()).catch(() => {});
       return true;
     } catch (e) {
+      same();
       console.error("Load vault items error:", e);
       return false;
     }
@@ -7725,6 +7726,7 @@
       activeOrgSharedItems = Array.isArray(shared.items) ? shared.items : [];
       renderOrgSharedItems();
     } catch (_) {
+      same();
       // Sharing an item sends the whole list, so it would replace the items that could not be loaded.
       document.getElementById("orgAddItemBox").style.display = "none";
       document.getElementById("orgItemsList").innerHTML = emptyState(t(problem));
@@ -8063,6 +8065,7 @@
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     const timeoutId = controller ? setTimeout(() => controller.abort(), 25000) : null;
 
+    const same = sessionGuard();
     try {
       const fetchOpts = { headers: getAuthHeaders() };
       if (controller) fetchOpts.signal = controller.signal;
@@ -8070,7 +8073,7 @@
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
-      const st = await res.json();
+      const st = same(await res.json());
       setBootBannerState("hidden");
       const savedKeyB64 = sessionStorage.getItem("au1_vault_key_b64");
       if (st.unlocked && activeSessionToken && savedKeyB64) {
@@ -8091,7 +8094,8 @@
             }
             return;
           }
-        } catch (_) {
+        } catch (e) {
+          if (e instanceof SessionEnded) return;
           // Fall through to locked state on decrypt/import failure
         }
       }
@@ -8102,6 +8106,7 @@
         openLegacyMigrationView();
       }
     } catch (e) {
+      same();
       setBootBannerState("error", t("auth_connection_failed"));
       clearClientVaultSession();
       setVaultLockedState(true);
@@ -8341,6 +8346,7 @@
         }
       }
 
+      const same = sessionGuard();
       authInFlight = true;
       if (btnSubmit) {
         btnSubmit.disabled = true;
@@ -8399,7 +8405,7 @@
 
         clearSensitiveWebAuthInputs();
 
-        const regUser = data.username || username;
+        const regUser = same(data.username || username);
         commitUnlockedClientVault({
           token: data.token || data.session_token,
           accountId: data.account_id || null,
@@ -8420,6 +8426,7 @@
         if (typeof checkPendingImportFromSend === "function") checkPendingImportFromSend();
         showToast(currentLang === "th" ? `ยินดีต้อนรับคุณ ${regUser}! สร้างคลังสำเร็จ` : `Welcome ${regUser}! Vault created`);
       } catch (ex) {
+        if (ex instanceof SessionEnded) return;
         showAuthError(ex.message, usernameInput);
       } finally {
         authInFlight = false;
@@ -8429,6 +8436,7 @@
         }
       }
     } else {
+      const same = sessionGuard();
       authInFlight = true;
       if (btnSubmit) {
         btnSubmit.disabled = true;
@@ -8454,7 +8462,7 @@
             show2faPrompt();
             return;
           }
-          activeSessionToken = data.token || data.session_token;
+          activeSessionToken = same(data.token || data.session_token);
           const resolvedUser = data.username || fallbackUsername;
           const loadedOk = await loadVaultItems(unlockPassword, resolvedUser, data.account_id || null);
           if (!loadedOk) {
@@ -8499,6 +8507,7 @@
         }
       } catch (ex) {
         if (passInput) passInput.value = "";
+        if (ex instanceof SessionEnded) return;
         showAuthError(ex.message, passInput);
       } finally {
         authInFlight = false;
@@ -8597,6 +8606,7 @@
   async function handle2faSubmit(e) {
     if (e && e.preventDefault) e.preventDefault();
     if (twofaInFlight) return;
+    const same = sessionGuard();
     const codeInput = document.getElementById("auth2faCodeInput");
     const backupInput = document.getElementById("auth2faBackupInput");
     const btnSubmit = document.getElementById("btnSubmit2fa");
@@ -8674,7 +8684,7 @@
           throw new Error(useData.error || t("twofa_invalid_backup"));
         }
 
-        activeSessionToken = useData.token || useData.session_token;
+        activeSessionToken = same(useData.token || useData.session_token);
         const resolvedUser = useData.username || pending2faUsername;
         const resolvedAccountId = useData.account_id || pending2faAccountId;
         const loadedOk = await loadVaultItems(unlockPassword, resolvedUser, resolvedAccountId);
@@ -8695,7 +8705,7 @@
           ? `ยืนยันด้วยรหัสสำรองสำเร็จ (เหลือ ${useData.remaining_count ?? "?"} รหัส)`
           : `Signed in with backup code (${useData.remaining_count ?? "?"} remaining)`);
       } catch (ex) {
-        show2faModalError(ex.message, backupInput);
+        if (!(ex instanceof SessionEnded)) show2faModalError(ex.message, backupInput);
       } finally {
         zeroBytesArray(parsedBackup?.scalarBytes);
         twofaInFlight = false;
@@ -8741,7 +8751,7 @@
         throw new Error(data.error || (currentLang === "th" ? "รหัส 2FA ไม่ถูกต้อง กรุณาลองใหม่" : "Invalid 2FA code"));
       }
 
-      activeSessionToken = data.token || data.session_token;
+      activeSessionToken = same(data.token || data.session_token);
       const resolvedUser = data.username || pending2faUsername;
       const resolvedAccountId = data.account_id || pending2faAccountId;
       const loadedOk = await loadVaultItems(unlockPassword, resolvedUser, resolvedAccountId);
@@ -8760,7 +8770,7 @@
       if (typeof checkPendingImportFromSend === "function") checkPendingImportFromSend();
       showToast(currentLang === "th" ? "ยืนยัน 2FA สำเร็จ เข้าสู่ระบบเรียบร้อย" : "2FA verified! Signed in successfully");
     } catch (ex) {
-      show2faModalError(ex.message, codeInput);
+      if (!(ex instanceof SessionEnded)) show2faModalError(ex.message, codeInput);
     } finally {
       twofaInFlight = false;
       if (btnSubmit) {
@@ -9108,6 +9118,7 @@
 
   async function uploadPendingMigratedVault() {
     if (!legacyMigPendingUpload) return false;
+    const same = sessionGuard();
     showLegacyMigBannerError("legacyMigStep2Error", "");
     const btnRetry = document.getElementById("btnLegacyMigRetryUpload");
     const btnSubmit = document.getElementById("btnLegacyMigSubmit");
@@ -9133,7 +9144,7 @@
         headers,
         body: JSON.stringify(putPayload)
       });
-      const putData = await putRes.json().catch(() => ({}));
+      const putData = same(await putRes.json().catch(() => ({})));
       if (!putRes.ok || putData.error) {
         throw new Error(putData.error || `HTTP ${putRes.status}`);
       }
@@ -9479,6 +9490,7 @@
 
   async function handleRecoveryCompleteStep() {
     if (recoveryActionInFlight || !recoveryFlowSession) return;
+    const same = sessionGuard();
     showRecoveryBannerError("recStep2Error", "");
     const newPass = document.getElementById("recNewPasswordInput")?.value || "";
     const confirmPass = document.getElementById("recConfirmPasswordInput")?.value || "";
@@ -9580,7 +9592,7 @@
         return;
       }
 
-      activeSessionToken = loginData.token || loginData.session_token;
+      activeSessionToken = same(loginData.token || loginData.session_token);
       const loadedOk = await loadVaultItems(derivedNewVault.key, recoveredUsername, recoveredAccountId);
       if (!loadedOk) {
         clearClientVaultSession();
@@ -9592,7 +9604,7 @@
       refreshVaultAccountSecurityBanner();
       showToast(t("rec_success_toast"));
     } catch (ex) {
-      showRecoveryBannerError("recStep2Error", ex.message || "Recovery completion failed");
+      if (!(ex instanceof SessionEnded)) showRecoveryBannerError("recStep2Error", ex.message || "Recovery completion failed");
     } finally {
       recoveryActionInFlight = false;
       if (btn) { btn.disabled = false; btn.textContent = t("rec_complete_btn"); }

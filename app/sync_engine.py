@@ -119,15 +119,17 @@ class SyncEngine:
     read_remote(settings) returns the bytes of the cloud file, or None when there is none.
     write_remote(settings, raw, previous) stores raw, and must fail with a 409 or 422 HTTPError
     when the provider can tell that the file is no longer `previous`.
+    github_token_ended(key, token) is called when an account's GitHub token was replaced or removed.
     """
 
     def __init__(self, *, db, transaction, db_lock, validate, etag, load_local, store_local,
-                 load_local_settings, update_local_settings, read_remote, write_remote, interval=900):
+                 load_local_settings, update_local_settings, read_remote, write_remote, github_token_ended, interval=900):
         self._db, self._transaction, self._db_lock = db, transaction, db_lock
         self._validate, self._etag = validate, etag
         self._load_local, self._store_local = load_local, store_local
         self._load_local_settings, self._update_local_settings = load_local_settings, update_local_settings
         self._read_remote, self._write_remote = read_remote, write_remote
+        self._github_token_ended = github_token_ended
         self._interval = interval
         self._guard = threading.Lock()
         self._account_locks, self._busy_keys, self._offers = {}, set(), {}
@@ -157,6 +159,9 @@ class SyncEngine:
             self._offers.pop(key, None)
         elif settings["conflict_policy"] != before["conflict_policy"]:
             self._update_state(key, conflict=None)
+        old_token, new_token = (s.get("github", {}).get("token") for s in (before, settings))
+        if old_token and old_token != new_token:
+            self._github_token_ended(key, old_token)
         self.vault_changed(key)
         return settings
 
@@ -170,12 +175,11 @@ class SyncEngine:
         self._update_state(key, last_error=None, conflict=None)
 
     def disconnect(self, key):
+        """Forget every provider: the page shows one connection, so none may stay usable behind it."""
         def change(settings):
-            provider = settings[settings["active_provider"]]
-            for name in ("token", "auth_token", "repo", "gist_id", "project_id", "endpoint_url"):
-                if name in provider:
-                    provider[name] = ""
-            provider["enabled"] = False
+            for provider in (settings[name] for name in ("github", "gitlab", "safehost") if name in settings):
+                provider.update({name: "" for name in ("token", "auth_token", "repo", "gist_id", "project_id", "endpoint_url") if name in provider})
+                provider["enabled"] = False
         self.update_settings(key, change)
         self._update_state(key, last_error=None, conflict=None, notice=None)
 

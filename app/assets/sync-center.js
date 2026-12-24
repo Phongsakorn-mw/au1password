@@ -275,6 +275,7 @@ const SyncCenter = (() => {
     el("syncOtherText").textContent = t("sync_other_body");
     el("syncOpenGitHubLink").removeAttribute("href");
     el("syncVersions").open = false;
+    for (const id of ["syncModeSelect", "syncConflictSelect"]) el(id).selectedIndex = 0;
     for (const id of ["syncVersionsList", "syncConflictDevice", "syncConflictCloud", "syncNoticeText"]) el(id).replaceChildren();
     say("");
     say("", "syncOtherError");

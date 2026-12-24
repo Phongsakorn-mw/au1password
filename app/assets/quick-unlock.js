@@ -147,11 +147,12 @@ const QuickUnlock = (() => {
     return { credential, secret };
   }
 
-  async function enter(session, rawKey) {
-    activeSessionToken = session.token;
-    activeVaultKeyB64 = Au1Crypto.bytesToBase64(rawKey);
+  async function enter(session, rawKey, same) {
+    const vaultKey = Au1Crypto.bytesToBase64(rawKey);
     zeroBytesArray(rawKey);
-    const key = await Au1Crypto.importVaultKeyFromB64(activeVaultKeyB64, false);
+    const key = same(await Au1Crypto.importVaultKeyFromB64(vaultKey, false));
+    activeSessionToken = session.token;
+    activeVaultKeyB64 = vaultKey;
     if (!await loadVaultItems(key, session.username, session.account_id)) {
       clearClientVaultSession();
       throw new UnlockProblem("stale_key");
@@ -181,12 +182,12 @@ const QuickUnlock = (() => {
 
   function unlockWithPin(event) {
     event.preventDefault();
-    const account = lastAccount(), input = el("quickPinInput"), pin = input.value;
+    const same = sessionGuard(), account = lastAccount(), input = el("quickPinInput"), pin = input.value;
     if (!account?.pin) return showPassword(t("unlock_err_pin_disabled"));
     return attempt(el("btnQuickPin"), showQuickError, async () => {
       if (!pin) throw new UnlockProblem("pin_missing");
       input.value = "";
-      const secret = await pinSecret(pin, account.pin);
+      const secret = same(await pinSecret(pin, account.pin));
       let session;
       try {
         session = await post("/api/unlock/pin", { id: account.pin.id, pin_proof: await pinProof(secret) });
@@ -199,22 +200,23 @@ const QuickUnlock = (() => {
         }
         throw problem;
       }
-      await enter(session, await unwrapVaultKey(await pinWrapKey(secret, session.server_share), account.pin.wrapped));
+      await enter(session, await unwrapVaultKey(await pinWrapKey(secret, session.server_share), account.pin.wrapped), same);
     });
   }
 
   function unlockWithPasskey(button) {
+    const same = sessionGuard();
     const showError = button.id === "btnSignInPasskey" ? text => (text ? showAuthError(text) : clearAuthValidation()) : showQuickError;
     return attempt(button, showError, async () => {
       const options = await post("/api/unlock/passkey/options");
-      const credential = await getPasskey(options);
+      const credential = same(await getPasskey(options));
       const secret = prfOutput(credential);
       if (!secret) throw new UnlockProblem("passkey_no_prf");
       const session = await post("/api/unlock/passkey", {
         challenge: options.challenge, credential_id: encode(credential.rawId), client_data: encode(credential.response.clientDataJSON),
         authenticator_data: encode(credential.response.authenticatorData), signature: encode(credential.response.signature),
       });
-      await enter(session, await unwrapVaultKey(await derive(secret, "au1-passkey-wrap-v1"), session.wrapped_key));
+      await enter(session, await unwrapVaultKey(await derive(secret, "au1-passkey-wrap-v1"), session.wrapped_key), same);
       remember(session.account_id, session.username, { passkey: true });
     });
   }
@@ -349,11 +351,11 @@ const QuickUnlock = (() => {
   }
 
   async function renderMethods() {
-    const obstacle = passkeyObstacle();
+    const same = sessionGuard(), obstacle = passkeyObstacle();
     el("btnAddPasskey").disabled = Boolean(obstacle);
     el("passkeySupportNote").hidden = !obstacle;
     if (obstacle) el("passkeySupportNote").textContent = obstacleText(obstacle);
-    const methods = activeSessionToken ? await fetchMethods().catch(() => []) : [];
+    const methods = activeSessionToken ? same(await fetchMethods().catch(() => [])) : [];
     const here = readStore().accounts[activeAccountId]?.pin?.id;
     el("btnAddPin").textContent = t(methods.some(m => m.id === here) ? "quick_change_pin" : "quick_add_pin");
     el("quickUnlockEmpty").hidden = methods.length > 0;

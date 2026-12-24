@@ -1958,6 +1958,7 @@ function loadSyncStatus(receiveNewer = false) {
 }
 
 function showSyncFeedback(text, isError = false) {
+  if (popupVaultLocked) return;
   const feedback = document.getElementById("syncFeedbackBox");
   feedback.className = isError ? "notice error" : "notice ok";
   feedback.style.display = "flex";
@@ -2608,6 +2609,7 @@ function setExtensionLockedState(locked) {
     popupBackupRevealed = false;
     receivedOnOpen = false;
     showSyncStatus({});
+    document.getElementById("syncFeedbackBox").style.display = "none";
   }
 
   const badge = document.getElementById("vaultStatusBadge");

@@ -2011,13 +2011,17 @@ def _sync_db():
     return get_db()
 
 
-def _pause_teams(username, token) -> int:
-    """Forget the token of a GitHub connection that ended in the teams this account owns. Returns how many stop."""
-    if not username or not token:
-        return 0
+def _pause_teams(key, token) -> None:
+    """Forget a GitHub token that this account replaced or removed in the teams it owns."""
     with _db_lock, _sync_db() as conn:
-        return conn.execute("UPDATE organizations SET github_token = '' WHERE LOWER(owner_username) = LOWER(?) AND github_token = ?",
-                            (username, token)).rowcount
+        conn.execute("UPDATE organizations SET github_token = '' WHERE LOWER(owner_username) = LOWER(?) AND github_token = ?",
+                     (key.partition(":")[2], token))
+
+
+def _paused_teams(username) -> int:
+    with _sync_db() as conn:
+        return conn.execute("SELECT COUNT(*) FROM organizations WHERE LOWER(owner_username) = LOWER(?) AND github_repo <> '' AND github_token = ''",
+                            (username or "",)).fetchone()[0]
 
 
 def _resume_teams(username, token, login) -> None:
@@ -2040,6 +2044,7 @@ sync_engine = SyncEngine(
     update_local_settings=_update_local_sync_settings,
     read_remote=_sync_read_remote,
     write_remote=lambda settings, raw, previous: sync_push_active(_sync_config(settings), raw, previous),
+    github_token_ended=_pause_teams,
     interval=float(os.environ.get("AU1_SYNC_INTERVAL_SECONDS") or 900),
 )
 
@@ -2375,8 +2380,15 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
     def _get_active_session(self) -> dict:
         return self._session_of(self._extract_token())
 
+    def _session_of(self, token) -> dict:
+        sess = self._stored_session(token)
+        # A local session is given out without a password while the machine has no accounts. It ends with the first one.
+        if sess.get("zk_only") and not sess.get("username") and self._get_user_count() > 0:
+            return {}
+        return sess
+
     @staticmethod
-    def _session_of(token) -> dict:
+    def _stored_session(token) -> dict:
         if not token:
             return {}
         now = time.time()
@@ -2507,9 +2519,6 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         user_count = self._get_user_count()
         if user_count > 0 or has_valid_token:
             if not has_valid_token or not sess.get("unlocked"):
-                self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
-                return False, "", {}
-            if sess.get("zk_only") and not sess.get("username") and user_count > 0:
                 self._send_json({"error": "Unauthorized: valid session token required"}, 401, origin)
                 return False, "", {}
             mode = "multi_user" if sess.get("username") else "single_user"
@@ -4294,9 +4303,8 @@ button{{font:inherit;font-weight:600;padding:10px 18px;border:0;border-radius:9p
                 done = sync_engine.restore(key, str(req.get("id")), str(req.get("expected_etag") or ""))
                 self._send_json({"success": True, **done}, 200, origin)
             elif path == "/api/sync/disconnect":
-                token = sync_engine.settings(key).get("github", {}).get("token")
                 sync_engine.disconnect(key)
-                self._send_json({"success": True, "paused_teams": _pause_teams(sess.get("username"), token)}, 200, origin)
+                self._send_json({"success": True, "paused_teams": _paused_teams(sess.get("username"))}, 200, origin)
             elif path == "/api/sync/notice/dismiss":
                 sync_engine.dismiss_notice(key)
                 self._send_json({"success": True}, 200, origin)
