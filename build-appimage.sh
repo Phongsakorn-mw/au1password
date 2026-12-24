@@ -38,6 +38,7 @@ cp "target/release/otter-cli" "$APPDIR/usr/bin/otter-cli"
 # Copy App files
 cp app/*.py "$APPDIR/usr/share/otter-vault/app/"
 cp "app/index.html" "$APPDIR/usr/share/otter-vault/app/index.html"
+cp -r app/assets "$APPDIR/usr/share/otter-vault/app/assets"
 
 # Copy Desktop Entry and Icons
 cp "resources/otter-vault.desktop" "$APPDIR/otter-vault.desktop"

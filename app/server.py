@@ -89,6 +89,11 @@ DEFAULT_TOKEN_PATH = DEFAULT_DATA_DIR / "token.json"
 DEFAULT_VAULT_PATH = DEFAULT_DATA_DIR / "vault.enc"
 DEFAULT_BACKUP_DIR = DEFAULT_DATA_DIR / "backups"
 APP_DIR = Path(__file__).resolve().parent
+WEB_FILES = {
+    "/": ("index.html", "text/html"),
+    "/index.html": ("index.html", "text/html"),
+    **{f"/assets/{name}.js": (f"assets/{name}.js", "text/javascript") for name in ("vault-merge", "sync-center", "quick-unlock")},
+}
 
 DEFAULT_CONFIG = {
     "vault": {
@@ -5901,12 +5906,12 @@ document.getElementById("go").onclick = async () => {{
         elif url.path == "/api/users/public-key" or url.path == "/api/orgs" or url.path.startswith("/api/orgs/"):
             self._handle_orgs_get(url, params, origin)
 
-        elif url.path == "/" or url.path == "/index.html":
-            html_path = APP_DIR / "index.html"
-            with open(html_path, "rb") as f:
-                content = f.read()
+        elif url.path in WEB_FILES:
+            file_name, content_type = WEB_FILES[url.path]
+            content = (APP_DIR / file_name).read_bytes()
             self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Type", f"{content_type}; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
             self._apply_security_headers(origin)
             self.end_headers()
             self.wfile.write(content)
