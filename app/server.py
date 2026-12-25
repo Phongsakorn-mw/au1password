@@ -8,6 +8,7 @@ Multi-Cloud Sync (GitHub, GitLab, SafeHost), and local REST API.
 import os
 import copy
 import secrets
+import selectors
 import sys
 import json
 import base64
@@ -388,8 +389,12 @@ class DBWrapper:
                 self.conn.commit()
             except Exception:
                 pass
+        conn, self.conn = self.conn, None
+        if self.is_pg:
+            _idle_connections.give_back(conn)
+            return
         try:
-            self.conn.close()
+            conn.close()
         except Exception:
             pass
 
@@ -410,6 +415,42 @@ class DBWrapper:
     def cursor(self):
         return self.conn.cursor()
 
+class IdleConnections:
+    """PostgreSQL connections kept for the next request. Opening one takes about eight round trips, a query takes one."""
+    KEEP = 8
+    MAX_IDLE_SECONDS = 240
+
+    def __init__(self):
+        self._lock, self._idle = threading.Lock(), []
+
+    def take(self):
+        while True:
+            with self._lock:
+                if not self._idle:
+                    return None
+                conn, since = self._idle.pop()
+            if time.monotonic() - since < self.MAX_IDLE_SECONDS and not self._has_ended(conn):
+                return conn
+            conn.close()
+
+    def give_back(self, conn):
+        """Only a connection with nothing left open on it is kept."""
+        if not conn.closed and conn.autocommit and conn.get_transaction_status() == 0:
+            with self._lock:
+                if len(self._idle) < self.KEEP:
+                    self._idle.append((conn, time.monotonic()))
+                    return
+        conn.close()
+
+    @staticmethod
+    def _has_ended(conn):
+        """An idle connection has nothing to read, unless the database closed it, as Neon does when it goes to sleep."""
+        with selectors.DefaultSelector() as selector:
+            selector.register(conn, selectors.EVENT_READ)
+            return bool(selector.select(0))
+
+
+_idle_connections = IdleConnections()
 state_lock = threading.RLock()
 _config_lock = threading.RLock()
 _db_lock = threading.RLock()
@@ -419,13 +460,17 @@ def get_db():
     """Returns database connection wrapped in DBWrapper (PostgreSQL if DATABASE_URL is set, else SQLite)."""
     db_url = os.environ.get("DATABASE_URL")
     if db_url:
+        conn = _idle_connections.take()
+        if conn:
+            return DBWrapper(conn, is_pg=True)
         import psycopg2
         if db_url.startswith("postgres://"):
             db_url = "postgresql://" + db_url[len("postgres://"):]
         last_err = None
         for attempt in range(3):
             try:
-                conn = psycopg2.connect(db_url, connect_timeout=10)
+                conn = psycopg2.connect(db_url, connect_timeout=10, keepalives_idle=30, keepalives_interval=10,
+                                        keepalives_count=3, tcp_user_timeout=15000)
                 conn.autocommit = True
                 return DBWrapper(conn, is_pg=True)
             except Exception as e:
@@ -633,6 +678,21 @@ try:
 except Exception as e:
     sys.stderr.write(f"[DB] Startup init_db warning (will retry on first request): {e}\n")
 
+_account_count = 0
+
+def count_accounts() -> int:
+    """Accounts are only ever added, so a count above zero holds until accounts_changed()."""
+    global _account_count
+    if not _account_count:
+        init_db()
+        with get_db() as conn:
+            _account_count = int(conn.execute("SELECT count(*) FROM users").fetchone()[0])
+    return _account_count
+
+def accounts_changed() -> None:
+    global _account_count
+    _account_count = 0
+
 def save_ephemeral_send(send_id, ciphertext, expires_at, views_left, created_at):
     init_db()
     with _db_lock:
@@ -827,16 +887,26 @@ def redact_config(cfg: dict) -> dict:
     """Return a deep-copied config with all secrets masked and *_configured flags added."""
     return _redact_dict_secrets(copy.deepcopy(cfg))
 
+_stored_config = None  # The settings row of PostgreSQL as text, "" when there is none, None until it was read.
+
+def _read_stored_config() -> str:
+    """Every request needs the settings and the database can be far away, so they are read once. One process serves an installation."""
+    global _stored_config
+    if _stored_config is None:
+        init_db()
+        with get_db() as conn:
+            row = conn.execute("SELECT value_json FROM app_config WHERE key = ?", ("global_config",)).fetchone()
+        _stored_config = (row and row[0]) or ""
+    return _stored_config
+
 def load_config():
     with _config_lock:
         cfg = copy.deepcopy(DEFAULT_CONFIG)
         if os.environ.get("DATABASE_URL"):
             try:
-                init_db()
-                with get_db() as conn:
-                    row = conn.execute("SELECT value_json FROM app_config WHERE key = ?", ("global_config",)).fetchone()
-                if row and row[0]:
-                    db_cfg = json.loads(row[0])
+                stored = _read_stored_config()
+                if stored:
+                    db_cfg = json.loads(stored)
                     if isinstance(db_cfg, dict):
                         _deep_merge_config(cfg, db_cfg, preserve_secrets=False)
                         return cfg
@@ -854,8 +924,10 @@ def load_config():
         return cfg
 
 def save_config(cfg):
+    global _stored_config
     with _config_lock:
         if os.environ.get("DATABASE_URL"):
+            text, _stored_config = json.dumps(cfg), None
             try:
                 init_db()
                 with get_db() as conn:
@@ -867,8 +939,9 @@ def save_config(cfg):
                             value_json = EXCLUDED.value_json,
                             updated_at = EXCLUDED.updated_at
                         """,
-                        ("global_config", json.dumps(cfg), time.time()),
+                        ("global_config", text, time.time()),
                     )
+                _stored_config = text
             except Exception as e:
                 print(f"[Config] Error saving DB config: {e}")
         cfg_dir = DEFAULT_CONFIG_PATH.parent
@@ -2303,21 +2376,17 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         host_header = self._normalize_host_header()
 
         # 1. Host Validation (Prevent DNS Rebinding attacks)
-        if host_header and host_header not in ("127.0.0.1", "localhost", "0.0.0.0", "::1"):
+        hosting = (".onrender.com", ".hf.space", ".huggingface.co")
+        if host_header and host_header not in ("127.0.0.1", "localhost", "0.0.0.0", "::1", "huggingface.co") and not host_header.endswith(hosting):
             cfg = load_config()
             allowed_hosts = set(cfg.get("server", {}).get("allowed_hosts", []))
             env_allowed_hosts = os.environ.get("ALLOWED_HOSTS", "")
             if env_allowed_hosts:
                 allowed_hosts.update([h.strip().lower() for h in env_allowed_hosts.split(",") if h.strip()])
 
-            # Built-in safe hosting domains and wildcards
             is_allowed = (
                 "*" in allowed_hosts
                 or host_header in allowed_hosts
-                or host_header.endswith(".onrender.com")
-                or host_header.endswith(".hf.space")
-                or host_header == "huggingface.co"
-                or host_header.endswith(".huggingface.co")
                 or any(h.startswith("*.") and host_header.endswith(h[1:]) for h in allowed_hosts)
             )
 
@@ -2527,11 +2596,8 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
         return len(vault.get("items", []))
 
     def _get_user_count(self) -> int:
-        init_db()
         try:
-            with get_db() as conn:
-                row = conn.execute("SELECT count(*) FROM users").fetchone()
-                return int(row[0]) if row else 0
+            return count_accounts()
         except Exception:
             return 0
 
@@ -5839,16 +5905,7 @@ document.getElementById("go").onclick = async () => {{
             exists = vault_path.exists()
             sess = self._get_active_session()
 
-            # Check multi-user accounts
-            init_db()
-            user_count = 0
-            try:
-                with get_db() as conn:
-                    c = conn.execute("SELECT count(*) FROM users")
-                    user_count = c.fetchone()[0]
-            except Exception:
-                pass
-
+            user_count = self._get_user_count()
             if user_count > 0:
                 tokens, token_scopes = None, []
                 cfg["gdrive"].update(account_email=None, last_sync=None)
@@ -6531,6 +6588,7 @@ document.getElementById("go").onclick = async () => {{
                         "INSERT INTO users (username, salt, envelope, created_at, updated_at, auth_salt, auth_verifier) VALUES (?, ?, ?, ?, ?, ?, ?)",
                         (username, salt, json.dumps(envelope), now, now, auth_salt_b64, auth_verifier)
                     )
+            accounts_changed()
 
             prune_expired_sessions()
             session_token = secrets.token_hex(32)
@@ -6792,6 +6850,7 @@ document.getElementById("go").onclick = async () => {{
             if recovery_conflict:
                 self._send_recovery_error(409, origin)
                 return
+            accounts_changed()
 
             prune_expired_sessions()
             session_token = secrets.token_hex(32)
@@ -7462,6 +7521,7 @@ document.getElementById("go").onclick = async () => {{
                             (username, salt, json.dumps(envelope), now, now, auth_salt_b64, auth_verifier)
                         )
                         conn.commit()
+                accounts_changed()
 
                 session_token = secrets.token_hex(32)
                 sess = {
