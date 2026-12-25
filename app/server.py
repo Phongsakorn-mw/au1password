@@ -2591,6 +2591,7 @@ class Au1RequestHandler(BaseHTTPRequestHandler):
             raise ValueError("The cloud file is locked with a different key")
         vault, _, _ = decrypt_vault(envelope, key=sess["derived_key"])
         write_envelope_atomically(_local_vault_path(), envelope)
+        sync_engine.vault_changed(LOCAL)
         with state_lock:
             sess["vault"] = vault
         return len(vault.get("items", []))
@@ -6317,6 +6318,7 @@ document.getElementById("go").onclick = async () => {{
             if config_error is not None:
                 self._send_json({"error": config_error}, 400, origin)
                 return
+            sync_engine.vault_changed(LOCAL)
             self._send_json({"success": True, "config": redact_config(cfg)}, 200, origin)
 
         elif url.path == "/api/gdrive/auth-url":
@@ -7565,6 +7567,7 @@ document.getElementById("go").onclick = async () => {{
             if taken:
                 self._send_json({"error": "This machine already has a vault. Unlock it with its master password."}, 409, origin)
                 return
+            sync_engine.vault_changed(LOCAL)
 
             session_token = secrets.token_hex(32)
             sess = {

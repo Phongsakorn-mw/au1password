@@ -20,7 +20,6 @@ MODES = ("auto", "periodic", "manual")
 POLICIES = ("prompt", "cloud", "local")
 KEEP_SNAPSHOTS = 10
 PUSH_DELAY_SECONDS = 1.0
-SWEEP_SECONDS = 60
 RETRY_SECONDS = (30, 60, 300, 900)
 NEEDS_USER = {"auth_failed", "repo_missing", "remote_foreign", "remote_invalid", "remote_unreadable"}
 
@@ -136,10 +135,16 @@ class SyncEngine:
         self._wake, self._due = threading.Condition(), {}
 
     def settings(self, key):
-        if key == LOCAL:
-            return self._load_local_settings()
+        return self._load_local_settings() if key == LOCAL else self._with_defaults(self._row(key)[0])
+
+    def _settings_and_state(self, key):
+        stored, state = self._row(key)
+        return (self._load_local_settings() if key == LOCAL else self._with_defaults(stored)), state
+
+    @staticmethod
+    def _with_defaults(stored):
         merged = copy.deepcopy(ACCOUNT_DEFAULTS)
-        for name, value in self._row(key)[0].items():
+        for name, value in stored.items():
             merged[name] = {**merged[name], **value} if isinstance(merged.get(name), dict) else value
         return merged
 
@@ -175,6 +180,7 @@ class SyncEngine:
                 login=repository["login"], html_url=repository["html_url"], file_path="vault.enc")
         self.update_settings(key, change)
         self._update_state(key, last_error=None, conflict=None)
+        self.vault_changed(key)
 
     def disconnect(self, key):
         """Forget every provider: the page shows one connection, so none may stay usable behind it."""
@@ -206,9 +212,9 @@ class SyncEngine:
         with self._db_lock:
             self._write_row(key, state_json={**self._state(key), **changes})
 
-    def _base(self, key, settings):
+    @staticmethod
+    def _base(settings, state):
         """The version both sides had after the last sync, as (cloud revision, local etag)."""
-        state = self._state(key)
         if state.get("base_target") != sync_target(settings):
             return None, None
         return state.get("base_rev"), state.get("base_etag")
@@ -225,7 +231,7 @@ class SyncEngine:
         return json.loads(row[0]) if row and row[0] else None
 
     def status(self, key):
-        settings, state = self.settings(key), self._state(key)
+        settings, state = self._settings_and_state(key)
         local = self._load_local(key)
         if not sync_target(settings):
             name = "disconnected"
@@ -237,7 +243,7 @@ class SyncEngine:
             name = "error"
         elif state.get("cloud_newer"):
             name = "behind"
-        elif local is None or self._etag(local) == self._base(key, settings)[1]:
+        elif local is None or self._etag(local) == self._base(settings, state)[1]:
             name = "synced"
         else:
             name = "pending"
@@ -262,7 +268,7 @@ class SyncEngine:
             raise SyncError("no_vault", "There is no vault to sync yet.")
         self._update_state(key, last_attempt_at=time.time())
         settings, remote = self._fetch(key, local)
-        base_rev, base_etag = self._base(key, settings)
+        base_rev, base_etag = self._base(settings, self._state(key))
 
         raw, etag = local.encode("utf-8"), self._etag(local)
         revision = file_revision(raw)
@@ -296,9 +302,9 @@ class SyncEngine:
 
     def _fetch(self, key, local):
         """Read the cloud file, first moving this account to a file of its own if another account's is in the way."""
-        settings = self.settings(key)
+        settings, state = self._settings_and_state(key)
         remote = self._read_remote(settings)
-        base_rev, _ = self._base(key, settings)
+        base_rev, _ = self._base(settings, state)
         if remote is None or local is None or file_revision(remote) == base_rev or self._same_key(remote, local):
             return settings, remote
         provider = settings.get(settings["active_provider"]) or {}
@@ -326,7 +332,7 @@ class SyncEngine:
     def _offer(self, key, settings, remote, envelope, local, resolution):
         revision, remote_etag = file_revision(remote), self._etag(envelope)
         local_etag = self._etag(local) if local is not None else ""
-        base_rev, base_etag = self._base(key, settings)
+        base_rev, base_etag = self._base(settings, self._state(key))
         now = time.time()
         if remote_etag == local_etag:
             self._synced(key, settings, revision, local_etag, local, last_pull_at=now)
@@ -491,6 +497,7 @@ class SyncEngine:
             except Exception as err:
                 failure = _provider_error(err)
                 self._record_failure(key, failure)
+                self._look_at(key, time.time() + RETRY_SECONDS[0])
                 raise failure from err
             finally:
                 self._busy_keys.discard(key)
@@ -508,59 +515,71 @@ class SyncEngine:
         threading.Thread(target=self._run, name="sync-worker", daemon=True).start()
 
     def vault_changed(self, key):
+        """Call after every change to a vault or its sync settings: nothing else makes the worker look."""
+        self._look_at(key, time.time() + PUSH_DELAY_SECONDS, changed=True)
+
+    def _look_at(self, key, at, changed=False):
+        """Have the worker decide at that time whether to push. A change does not wait for the retry of an earlier failure."""
         with self._wake:
-            self._due[key] = time.time() + PUSH_DELAY_SECONDS
+            due, was_changed = self._due.get(key, (at, False))
+            self._due[key] = (at if changed else min(due, at), changed or was_changed)
             self._wake.notify()
 
     def _run(self):
-        pool, next_sweep = ThreadPoolExecutor(4, thread_name_prefix="sync"), 0
+        """Look at every account once, for what an earlier run left unpushed. After that the database is left alone
+        until something is due, because a hosted database only sleeps when nobody asks it anything."""
+        while True:
+            try:
+                accounts = self._accounts()
+                break
+            except Exception as err:
+                sys.stderr.write(f"[Sync] accounts cannot be read: {type(err).__name__}\n")
+                time.sleep(60)
+        for key in accounts:
+            self._look_at(key, 0, changed=True)
+        pool = ThreadPoolExecutor(4, thread_name_prefix="sync")
         while True:
             with self._wake:
-                now = time.time()
-                wait = min([next_sweep, *self._due.values()]) - now
-                if wait > 0:
-                    self._wake.wait(wait)
-                    now = time.time()
-                changed = [key for key, due in self._due.items() if due <= now]
-                for key in changed:
+                while not (ready := {key: changed for key, (at, changed) in self._due.items() if at <= time.time()}):
+                    self._wake.wait(min(at for at, _ in self._due.values()) - time.time() if self._due else None)
+                for key in ready:
                     del self._due[key]
-            try:
-                if now >= next_sweep:
-                    just_started, next_sweep = next_sweep == 0, now + min(SWEEP_SECONDS, self._interval)
-                    for key in set(self._accounts()) - set(changed):
-                        pool.submit(self._push_if_due, key, just_started)
-            except Exception as err:
-                sys.stderr.write(f"[Sync] sweep failed: {type(err).__name__}\n")
-            for key in changed:
-                pool.submit(self._push_if_due, key, True)
+            for key, changed in ready.items():
+                pool.submit(self._push_if_due, key, changed)
 
     def _accounts(self):
         with self._db() as conn:
             return [row[0] for row in conn.execute("SELECT account_key FROM sync_accounts").fetchall()] + [LOCAL]
 
-    def _push_if_due(self, key, just_changed):
+    def _push_if_due(self, key, changed):
         try:
-            if self._push_is_due(key, just_changed):
+            at = self._next_push(key, changed)
+            if at is None:
+                return
+            if at <= time.time():
                 self.push(key)
+            else:
+                self._look_at(key, at)
         except SyncError as err:
             sys.stderr.write(f"[Sync] background push: {err.code}\n")
         except Exception as err:
             sys.stderr.write(f"[Sync] background push failed: {type(err).__name__}\n")
+            self._look_at(key, time.time() + RETRY_SECONDS[-1])
 
-    def _push_is_due(self, key, just_changed):
-        settings, state, now = self.settings(key), self._state(key), time.time()
+    def _next_push(self, key, changed):
+        """When this account wants its next automatic push, or None while there is nothing to do before the next change."""
+        settings, state = self._settings_and_state(key)
         provider = settings.get(settings.get("active_provider")) or {}
-        target = sync_target(settings)
-        if settings.get("sync_mode") not in ("auto", "periodic") or not provider.get("enabled") or target in (None, "gdrive"):
-            return False
+        if settings.get("sync_mode") not in ("auto", "periodic") or not provider.get("enabled") or sync_target(settings) in (None, "gdrive"):
+            return None
         error = state.get("last_error") or {}
         if state.get("conflict") or error.get("code") in NEEDS_USER:
-            return False
-        if settings["sync_mode"] == "periodic":
-            if now - (state.get("last_attempt_at") or 0) < self._interval:
-                return False
-        elif error and not just_changed:
-            if now - error["at"] < RETRY_SECONDS[min(error["count"], len(RETRY_SECONDS)) - 1]:
-                return False
+            return None
         local = self._load_local(key)
-        return local is not None and self._etag(local) != self._base(key, settings)[1]
+        if local is None or self._etag(local) == self._base(settings, state)[1]:
+            return None
+        if settings["sync_mode"] == "periodic":
+            return (state.get("last_attempt_at") or 0) + self._interval
+        if error and not changed:
+            return error["at"] + RETRY_SECONDS[min(error["count"], len(RETRY_SECONDS)) - 1]
+        return 0
