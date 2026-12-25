@@ -51,12 +51,16 @@ def free_port():
 class Server:
     running = []
 
-    def __init__(self, root, github_url, data_dir=None, env=None, copy_of=None):
-        """copy_of starts a second machine from a stopped server's data. AU1_TEST_PG=<admin url> uses PostgreSQL."""
+    def __init__(self, root, github_url, data_dir=None, env=None, copy_of=None, database_proxy=None, public_host=None):
+        """copy_of starts a second machine from a stopped server's data. AU1_TEST_PG=<admin url> uses PostgreSQL.
+
+        public_host is the name devices ask for, as they do when the server runs behind a hosting provider.
+        """
         self.root, self.github_url = Path(root), github_url
         self.data_dir = Path(data_dir or tempfile.mkdtemp(prefix="au1_test_"))
         self.extra_env = dict(env or {})
-        self.database_url = None
+        self.database_url, self.database_proxy = None, database_proxy
+        self.headers = {"Host": public_host} if public_host else {}
         if copy_of:
             shutil.copytree(copy_of.data_dir, self.data_dir, dirs_exist_ok=True)
         if os.environ.get("AU1_TEST_PG"):
@@ -101,7 +105,7 @@ class Server:
         env.update(AU1_DATA_DIR=str(self.data_dir), AU1_FAKE_GITHUB=self.github_url, PORT=str(port),
                    PYTHONUNBUFFERED="1", **self.extra_env)
         if self.database_url:
-            env["DATABASE_URL"] = self.database_url
+            env["DATABASE_URL"] = self.database_proxy.url(self.database_url) if self.database_proxy else self.database_url
         self.log = open(self.log_path, "ab")
         written = self.log_path.stat().st_size
         self.proc = subprocess.Popen([sys.executable, str(SUPPORT / "serve.py"), str(self.root)],
@@ -128,7 +132,7 @@ class Server:
         if self.proc.poll() is None:
             self.stop()
         if self.database_url:
-            self.admin(f"DROP DATABASE {self.database}")
+            self.admin(f"DROP DATABASE {self.database} WITH (FORCE)")
         shutil.rmtree(self.data_dir, ignore_errors=True)
         self.log_path.unlink(missing_ok=True)
 
@@ -165,7 +169,7 @@ class Device:
         self.token = self.account_id = None
 
     def call(self, method, path, body=None):
-        return request(self.server.url, method, path, body, self.token)
+        return request(self.server.url, method, path, body, self.token, self.server.headers)
 
     def derive(self, salt, iterations=ITERATIONS):
         return hashlib.pbkdf2_hmac("sha256", self.password.encode(), salt, iterations, dklen=32)

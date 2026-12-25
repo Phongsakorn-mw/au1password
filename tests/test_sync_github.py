@@ -497,6 +497,32 @@ def s2_pending_change_survives_restart():
     assert eventually(lambda: remote_json("alice/vault") == saved, timeout=15), "the pending change was forgotten after a restart"
 
 
+def s2_failed_push_is_tried_again():
+    fresh_github()
+    srv = server(env={"AU1_SYNC_INTERVAL_SECONDS": "1"})
+    alice = connected_device(srv, "alice", ALICE_GH, [], mode="auto")
+    assert eventually(lambda: gh.read("alice/vault")), "auto mode did not push after connecting"
+    gh.offline = True
+    try:
+        saved = alice.save([item("a1", "Saved while GitHub is down")])
+        assert eventually(lambda: alice.status().get("state") == "error"), f"state is {alice.status().get('state')}"
+    finally:
+        gh.offline = False
+    assert eventually(lambda: remote_json("alice/vault") == saved, timeout=45, every=1), "the failed push was never tried again"
+
+
+def s2_machine_vault_is_pushed_too():
+    fresh_github()
+    srv = server(env={"AU1_SYNC_INTERVAL_SECONDS": "1"})
+    st, res = request(srv.url, "POST", "/api/vault/init", {"password": "owner password"})
+    assert st == 200, res
+    gh.add_repo("alice/vault")
+    github = {"enabled": True, "token": ALICE_GH, "target_type": "repo", "repo": "alice/vault", "branch": "main", "file_path": "vault.enc"}
+    st, res = request(srv.url, "POST", "/api/config", {"sync": {"active_provider": "github", "sync_mode": "auto", "github": github}}, token=res["token"])
+    assert st == 200, res
+    assert eventually(lambda: gh.read("alice/vault")), "the vault of this machine was not pushed after auto mode was turned on"
+
+
 def two_machines(policy, mode="manual"):
     """The same account on two servers that started from one copy of the data, synced through one repository."""
     fresh_github()
@@ -845,6 +871,8 @@ CHECKS = [
     ("S2 auto pushes after a save", s2_auto_pushes_after_save),
     ("S2 manual never pushes by itself", s2_manual_never_pushes_alone),
     ("S2 periodic pushes on schedule and only when something changed", s2_periodic_pushes_on_schedule),
+    ("S2 a push that failed is tried again by itself", s2_failed_push_is_tried_again),
+    ("S2 the vault of the machine itself is pushed too", s2_machine_vault_is_pushed_too),
     ("S2 a pending change is pushed after a restart", s2_pending_change_survives_restart),
     ("S3 prompt: nothing changes until the user answers", s3_prompt_changes_nothing_until_asked),
     ("S3 prompt: merge, cloud and local answers do what they say", s3_prompt_answers),
